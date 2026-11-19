@@ -54,6 +54,11 @@ function quoted(k: string, v: unknown): string | null {
   return typeof v === "string" ? `${k}: "${v}"` : `${k}: ${JSON.stringify(v)}`;
 }
 
+/** Texte coupé à `max` caractères, suivi de « … » s'il dépasse. */
+function clip(x: string, max: number): string {
+  return x.length > max ? x.slice(0, max) + "…" : x;
+}
+
 /** Argument entre parenthèses : chemin, commande, motif… (`03b` : chemin absolu en vue détaillée). */
 export function toolArg(row: ToolCallRow, cwd: string | null, verbose: boolean): string {
   const inp = obj(row.input);
@@ -83,10 +88,21 @@ export function toolArg(row: ToolCallRow, cwd: string | null, verbose: boolean):
       return s(inp.url) ?? "";
     case "WebSearch":
       return s(inp.query) ?? "";
+    case "AskUserQuestion": {
+      // Le JSON complet des questions ferait des dizaines de lignes : le texte
+      // de chaque question suffit (options et réponse sont dans la carte et le résultat).
+      const qs = Array.isArray(inp.questions) ? inp.questions : [];
+      const texts = qs.map((q) => s(obj(q).question) ?? s(obj(q).header) ?? "").filter((x) => x !== "");
+      return clip(texts.join(" · ").replace(/\s+/g, " "), 120);
+    }
     default: {
+      // Valeurs tronquées, y compris les objets et tableaux (JSON sur une ligne).
       const parts = Object.entries(inp)
         .slice(0, 4)
-        .map(([k, v]) => quoted(k, typeof v === "string" && v.length > 80 ? v.slice(0, 80) + "…" : v))
+        .map(([k, v]) => {
+          if (v === undefined || v === null || v === "") return null;
+          return typeof v === "string" ? `${k}: "${clip(v, 80)}"` : `${k}: ${clip(JSON.stringify(v), 80)}`;
+        })
         .filter(Boolean);
       return parts.join(", ");
     }
