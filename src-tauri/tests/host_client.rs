@@ -1,0 +1,616 @@
+//! J17, étape B : client de l'hôte de sessions et backend distant, contre
+//! un faux serveur du pipe écrit ici (le vrai serveur est l'étape A). Le
+//! faux serveur tourne dans le processus de test : son image est l'exe de
+//! test, acceptée par `HostCheck::Exact`, refusée par `HostCheck::UnderRoot`.
+#![cfg(windows)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use orchestrator_lib::api::backend::{BackendKind, SessionBackend};
+use orchestrator_lib::api::commands::AppState;
+use orchestrator_lib::api::events::{CoreEvent, EventBody, NoticeLevel};
+use orchestrator_lib::api::remote::RemoteBackend;
+use orchestrator_lib::api::types::{
+    CoreError, SessionKey, SessionResync, SessionRole, SessionStarted,
+};
+use orchestrator_lib::host::client::{
+    self, read_frame, write_frame, ClientConfig, HelloInfo, HostCheck, HostError, HostStatus,
+};
+use orchestrator_lib::host::proto::{Frame, Push, Request, Response, StartMain, PROTOCOL_VERSION};
+use orchestrator_lib::process::supervisor::Attachment;
+use orchestrator_lib::state::batcher::Sink;
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+fn pipe_name() -> String {
+    format!(r"\\.\pipe\orchestrator-test-{}", uuid::Uuid::new_v4())
+}
+
+fn cfg(pipe: &str, check: HostCheck) -> ClientConfig {
+    ClientConfig {
+        pipe: pipe.to_string(),
+        check,
+        spawn: None,
+        hello: HelloInfo::current(),
+        connect_timeout: Duration::from_secs(2),
+    }
+}
+
+fn me() -> HostCheck {
+    HostCheck::Exact(std::env::current_exe().unwrap())
+}
+
+fn listen(name: &str) -> NamedPipeServer {
+    ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(name)
+        .unwrap()
+}
+
+/// Accepte un client, lit `Hello`, répond `HelloAck` de version `proto`.
+async fn handshake(s: &mut NamedPipeServer, proto: u32) -> Frame {
+    s.connect().await.unwrap();
+    let hello = read_frame(s).await.unwrap();
+    write_frame(
+        s,
+        &Frame::HelloAck {
+            proto,
+            build_commit: "test".into(),
+            host_fp: "0000000000000000".into(),
+            pid: std::process::id(),
+            accepted: proto == PROTOCOL_VERSION,
+            reason: (proto != PROTOCOL_VERSION).then(|| "version différente".into()),
+        },
+    )
+    .await
+    .unwrap();
+    hello
+}
+
+/// Trames reçues jusqu'à `quiet` sans rien.
+async fn drain(s: &mut NamedPipeServer, quiet: Duration) -> Vec<Frame> {
+    let mut out = Vec::new();
+    while let Ok(Ok(f)) = tokio::time::timeout(quiet, read_frame(s)).await {
+        out.push(f);
+    }
+    out
+}
+
+async fn next_request(s: &mut NamedPipeServer) -> (u64, Request) {
+    match read_frame(s).await.unwrap() {
+        Frame::Request { id, req } => (id, req),
+        f => panic!("requête attendue : {f:?}"),
+    }
+}
+
+async fn respond(s: &mut NamedPipeServer, id: u64, res: Response) {
+    write_frame(s, &Frame::Response { id, res: Ok(res) })
+        .await
+        .unwrap();
+}
+
+fn ev(session: &SessionKey, seq: u64) -> CoreEvent {
+    CoreEvent {
+        seq,
+        t: seq,
+        session: session.clone(),
+        body: EventBody::Notice {
+            level: NoticeLevel::Info,
+            code: "test".into(),
+            message: format!("{seq}"),
+            detail: None,
+        },
+    }
+}
+
+async fn push(s: &mut NamedPipeServer, page_gen: u64, batch: Vec<CoreEvent>) {
+    write_frame(s, &Frame::Push(Push::Events { page_gen, batch }))
+        .await
+        .unwrap();
+}
+
+/// Destination qui garde les `seq` reçus.
+fn collector() -> (Attachment, Arc<Mutex<Vec<u64>>>) {
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = got.clone();
+    let sink: Sink = Arc::new(move |batch: Vec<CoreEvent>| {
+        g.lock().unwrap().extend(batch.iter().map(|e| e.seq));
+        true
+    });
+    (Attachment { sink, page_gen: 1 }, got)
+}
+
+async fn wait_status(
+    rx: &mut tokio::sync::watch::Receiver<HostStatus>,
+    f: impl FnMut(&HostStatus) -> bool,
+) -> HostStatus {
+    tokio::time::timeout(Duration::from_secs(3), rx.wait_for(f))
+        .await
+        .expect("état attendu dans le délai")
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_with_unknown_image_is_refused_before_any_frame() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        server.connect().await.unwrap();
+        // Rien ne doit arriver : le client se ferme sans `Hello`.
+        drain(&mut server, Duration::from_millis(500)).await
+    });
+    let root = std::env::temp_dir().join(format!("orch-host-root-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let push: client::PushHandler = Arc::new(|_| {});
+    let err = client::connect(&cfg(&name, HostCheck::UnderRoot(root.clone())), push)
+        .await
+        .err()
+        .expect("serveur refusé");
+    match err {
+        HostError::ImageRefused { pid, image } => {
+            assert_eq!(pid, std::process::id());
+            assert!(image.to_lowercase().ends_with(".exe"), "{image}");
+        }
+        e => panic!("ImageRefused attendu : {e:?}"),
+    }
+    assert!(srv.await.unwrap().is_empty(), "aucune trame envoyée");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_pipe_without_spawn_is_not_found() {
+    let push: client::PushHandler = Arc::new(|_| {});
+    let err = client::connect(&cfg(&pipe_name(), me()), push).await.err();
+    assert!(matches!(err, Some(HostError::NotFound(_))), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_of_another_protocol_gets_only_shutdown_when_idle() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        let hello = handshake(&mut server, PROTOCOL_VERSION + 1).await;
+        let rest = drain(&mut server, Duration::from_millis(800)).await;
+        (hello, rest)
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    assert!(matches!(
+        backend.status(),
+        HostStatus::Incompatible { proto, .. } if proto == PROTOCOL_VERSION + 1
+    ));
+    let key = SessionKey("k".into());
+    let e = backend.send_message(key.clone(), "x".into()).await;
+    assert!(matches!(e, Err(CoreError::Unsupported(_))), "{e:?}");
+    let (page, _) = collector();
+    let e = backend
+        .start_main(
+            StartMain {
+                cwd: ".".into(),
+                resume: None,
+                model: None,
+            },
+            page.clone(),
+        )
+        .await;
+    assert!(matches!(e, Err(CoreError::Unsupported(_))), "{e:?}");
+    assert!(backend.attach_all(page).await.is_err());
+    assert!(backend.all_idle().await.is_err());
+    assert_eq!(backend.detach_all(), 0);
+    backend.stop_all().await;
+    backend.shutdown_when_idle().unwrap();
+    let (hello, rest) = srv.await.unwrap();
+    assert!(matches!(hello, Frame::Hello { proto, .. } if proto == PROTOCOL_VERSION));
+    assert_eq!(rest.len(), 1, "{rest:?}");
+    assert!(matches!(rest[0], Frame::ShutdownWhenIdle));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_state_falls_back_to_local_with_an_incompatible_host() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION + 1).await;
+        drain(&mut server, Duration::from_millis(800)).await
+    });
+    let state = AppState::new(std::env::temp_dir());
+    assert_eq!(
+        state.connect_host(cfg(&name, me())).await,
+        BackendKind::Local
+    );
+    assert!(state.remote().is_none());
+    assert!(matches!(
+        state.host_status(),
+        Some(HostStatus::Incompatible { .. })
+    ));
+    let rest = srv.await.unwrap();
+    assert!(
+        matches!(rest.as_slice(), [Frame::ShutdownWhenIdle]),
+        "{rest:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_pipe_is_detected_and_the_next_request_reconnects() {
+    let name = pipe_name();
+    let mut a = listen(&name);
+    let srv_a = tokio::spawn(async move {
+        handshake(&mut a, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut a).await;
+        assert!(matches!(req, Request::AllIdle));
+        respond(&mut a, id, Response::Idle { idle: true }).await;
+        // Deuxième requête lue, jamais répondue : pipe coupé (hôte planté).
+        let (_, req) = next_request(&mut a).await;
+        assert!(matches!(req, Request::AllIdle));
+        drop(a);
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let mut rx = backend.subscribe();
+    assert_eq!(backend.all_idle().await, Ok(true));
+    // Requête en vol quand le pipe est coupé : échouée, pas suspendue.
+    let e = tokio::time::timeout(Duration::from_secs(3), backend.all_idle())
+        .await
+        .expect("pas d'attente jusqu'au délai de 30 s");
+    assert!(
+        matches!(e, Err(CoreError::Io(ref m)) if m.contains("arrêté")),
+        "{e:?}"
+    );
+    srv_a.await.unwrap();
+    let lost = wait_status(&mut rx, |s| matches!(s, HostStatus::Lost { .. })).await;
+    assert!(matches!(lost, HostStatus::Lost { .. }));
+
+    // Nouvel hôte sur le même pipe : la requête suivante s'y reconnecte.
+    let mut b = listen(&name);
+    let srv_b = tokio::spawn(async move {
+        handshake(&mut b, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut b).await;
+        assert!(matches!(req, Request::AllIdle));
+        respond(&mut b, id, Response::Idle { idle: false }).await;
+        drain(&mut b, Duration::from_millis(300)).await
+    });
+    assert_eq!(backend.all_idle().await, Ok(false));
+    assert!(matches!(backend.status(), HostStatus::Connected { .. }));
+    wait_status(&mut rx, |s| matches!(s, HostStatus::Connected { .. })).await;
+    srv_b.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_client_does_not_reconnect_by_itself() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        write_frame(&mut server, &Frame::Push(Push::Replaced))
+            .await
+            .unwrap();
+        drain(&mut server, Duration::from_millis(500)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let mut rx = backend.subscribe();
+    wait_status(&mut rx, |s| *s == HostStatus::Replaced).await;
+    assert!(backend.all_idle().await.is_err());
+    assert!(
+        srv.await.unwrap().is_empty(),
+        "aucune requête après Replaced"
+    );
+}
+
+/// `start_session` puis `attach_sessions` : les événements de l'hôte
+/// arrivent sans trou ni doublon de `seq`, y compris ceux poussés avant la
+/// réponse `Started` (session encore inconnue) et entre l'instantané et la
+/// suite.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_are_relayed_without_gap_across_start_and_attach() {
+    let name = pipe_name();
+    let key = SessionKey("s1".into());
+    let mut server = listen(&name);
+    let k = key.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        // start_main : 1..=3 avant la réponse, 4..=6 après.
+        let (id, req) = next_request(&mut server).await;
+        assert!(matches!(req, Request::StartMain(ref s) if s.cwd == "C:\\projet"));
+        push(&mut server, 0, (1..=3).map(|n| ev(&k, n)).collect()).await;
+        respond(
+            &mut server,
+            id,
+            Response::Started(SessionStarted {
+                session: k.clone(),
+                pid: 4242,
+                claude_path: "claude.exe".into(),
+            }),
+        )
+        .await;
+        push(&mut server, 0, (4..=6).map(|n| ev(&k, n)).collect()).await;
+        // attach : 7..=8 de l'ancienne génération, arrivés avant la réponse :
+        // écartés (dans l'instantané 1..=8) ; puis 9..=12 vers la nouvelle page.
+        let (id, req) = next_request(&mut server).await;
+        let gen = match req {
+            Request::Attach { page_gen } => page_gen,
+            r => panic!("Attach attendu : {r:?}"),
+        };
+        push(&mut server, 0, (7..=8).map(|n| ev(&k, n)).collect()).await;
+        respond(
+            &mut server,
+            id,
+            Response::Attached {
+                sessions: vec![SessionResync {
+                    session: k.clone(),
+                    role: SessionRole::Main,
+                    cwd: "C:\\projet".into(),
+                    pid: 4242,
+                    resumed_from: None,
+                    history: None,
+                    events: (1..=8).map(|n| ev(&k, n)).collect(),
+                    running: true,
+                }],
+            },
+        )
+        .await;
+        for n in 9..=12 {
+            push(&mut server, gen, vec![ev(&k, n)]).await;
+        }
+        // Page rechargée : `Detach` transmis.
+        let (_, req) = next_request(&mut server).await;
+        assert!(matches!(req, Request::Detach { page_gen } if page_gen == gen + 1));
+        // Fermeture normale de l'app : `StopAll`.
+        let (id, req) = next_request(&mut server).await;
+        assert!(matches!(req, Request::StopAll));
+        respond(&mut server, id, Response::Done).await;
+    });
+
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    assert!(matches!(backend.kind(), BackendKind::Host { pid } if pid == std::process::id()));
+    let (first, got_first) = collector();
+    let started = backend
+        .start_main(
+            StartMain {
+                cwd: "C:\\projet".into(),
+                resume: None,
+                model: None,
+            },
+            first,
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.session, key);
+    // 4..=6 reçus avant d'envoyer `Attach` (sinon écartés, à bon droit :
+    // ils seraient dans l'instantané).
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while got_first.lock().unwrap().len() < 6 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("événements du démarrage");
+    let (page, got_page) = collector();
+    let page = Attachment {
+        page_gen: 2,
+        ..page
+    };
+    let resync = backend.attach_all(page).await.unwrap();
+    assert_eq!(resync.len(), 1);
+    let snap: Vec<u64> = resync[0].events.iter().map(|e| e.seq).collect();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while got_page.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("événements après l'instantané");
+    assert_eq!(*got_first.lock().unwrap(), (1..=6).collect::<Vec<_>>());
+    assert_eq!(*got_page.lock().unwrap(), (9..=12).collect::<Vec<_>>());
+    let mut all = snap.clone();
+    all.extend(got_page.lock().unwrap().iter().copied());
+    assert_eq!(all, (1..=12).collect::<Vec<_>>(), "sans trou ni doublon");
+    assert_eq!(backend.detach_all(), 1);
+    backend.stop_all().await;
+    srv.await.unwrap();
+}
+
+/// Après `hold_for_restart`, la fermeture de l'app n'arrête pas les
+/// sessions de l'hôte.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_all_after_hold_for_restart_keeps_the_sessions() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut server).await;
+        assert!(matches!(req, Request::HoldForRestart { secs: 600 }));
+        respond(&mut server, id, Response::Done).await;
+        drain(&mut server, Duration::from_millis(500)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    backend
+        .hold_for_restart(Duration::from_secs(3600))
+        .await
+        .unwrap();
+    backend.stop_all().await;
+    assert!(srv.await.unwrap().is_empty(), "pas de StopAll");
+}
+
+/// Pipe coupé avec une session routée : `notice` `host.stopped` dans son
+/// fil, au `seq` qui suit le dernier reçu, `detail` en chaîne (bandeau).
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_pipe_emits_host_stopped_on_each_routed_session() {
+    let name = pipe_name();
+    let key = SessionKey("s1".into());
+    let mut server = listen(&name);
+    let k = key.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let (id, _) = next_request(&mut server).await;
+        respond(
+            &mut server,
+            id,
+            Response::Started(SessionStarted {
+                session: k.clone(),
+                pid: 1,
+                claude_path: "claude.exe".into(),
+            }),
+        )
+        .await;
+        push(&mut server, 0, (1..=3).map(|n| ev(&k, n)).collect()).await;
+        // Hôte planté.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(server);
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let got: Arc<Mutex<Vec<CoreEvent>>> = Arc::default();
+    let g = got.clone();
+    let sink: Sink = Arc::new(move |batch: Vec<CoreEvent>| {
+        g.lock().unwrap().extend(batch);
+        true
+    });
+    backend
+        .start_main(
+            StartMain {
+                cwd: ".".into(),
+                resume: None,
+                model: None,
+            },
+            Attachment { sink, page_gen: 1 },
+        )
+        .await
+        .unwrap();
+    srv.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while got.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("notice host.stopped");
+    let evs = got.lock().unwrap().clone();
+    assert_eq!(
+        evs.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    match &evs[3].body {
+        EventBody::Notice { code, detail, .. } => {
+            assert_eq!(code, orchestrator_lib::api::remote::HOST_STOPPED);
+            assert!(
+                matches!(detail, Some(serde_json::Value::String(_))),
+                "{detail:?}"
+            );
+        }
+        b => panic!("notice attendue : {b:?}"),
+    }
+}
+
+/// Client déconnecté par l'hôte (file d'écriture pleine : il ne lisait
+/// plus), l'hôte toujours vivant : reconnexion automatique, `Attach` refait,
+/// les événements manqués sont rendus depuis l'instantané, sans trou ni
+/// doublon de `seq`, et sans `host.stopped`.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_client_reattaches_to_the_same_host_without_gap() {
+    let name = pipe_name();
+    let key = SessionKey("s1".into());
+    let mut first = listen(&name);
+    let k = key.clone();
+    let n2 = name.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut first, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut first).await;
+        let gen = match req {
+            Request::Attach { page_gen } => page_gen,
+            r => panic!("Attach attendu : {r:?}"),
+        };
+        let resync = |upto: u64| SessionResync {
+            session: k.clone(),
+            role: SessionRole::Main,
+            cwd: ".".into(),
+            pid: 7,
+            resumed_from: None,
+            history: None,
+            events: (1..=upto).map(|n| ev(&k, n)).collect(),
+            running: true,
+        };
+        respond(
+            &mut first,
+            id,
+            Response::Attached {
+                sessions: vec![resync(3)],
+            },
+        )
+        .await;
+        push(&mut first, gen, (4..=5).map(|n| ev(&k, n)).collect()).await;
+        // Hôte vivant : nouvelle instance du pipe prête, puis le client trop
+        // lent est déconnecté ; 6..=8 émis pendant la coupure.
+        let mut second = ServerOptions::new().create(&n2).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(first);
+        handshake(&mut second, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut second).await;
+        assert!(
+            matches!(req, Request::Attach { page_gen } if page_gen == gen),
+            "{req:?}"
+        );
+        respond(
+            &mut second,
+            id,
+            Response::Attached {
+                sessions: vec![resync(8)],
+            },
+        )
+        .await;
+        push(&mut second, gen, (9..=10).map(|n| ev(&k, n)).collect()).await;
+        drain(&mut second, Duration::from_millis(300)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let got: Arc<Mutex<Vec<CoreEvent>>> = Arc::default();
+    let g = got.clone();
+    let sink: Sink = Arc::new(move |batch: Vec<CoreEvent>| {
+        g.lock().unwrap().extend(batch);
+        true
+    });
+    let snap = backend
+        .attach_all(Attachment { sink, page_gen: 1 })
+        .await
+        .unwrap();
+    let mut all: Vec<u64> = snap[0].events.iter().map(|e| e.seq).collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while got.lock().unwrap().len() < 7 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("événements après la reconnexion");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let evs = got.lock().unwrap().clone();
+    assert!(
+        evs.iter()
+            .all(|e| !matches!(&e.body, EventBody::Notice { code, .. } if code == "host.stopped")),
+        "pas de host.stopped : {evs:?}"
+    );
+    all.extend(evs.iter().map(|e| e.seq));
+    assert_eq!(all, (1..=10).collect::<Vec<_>>(), "sans trou ni doublon");
+    assert!(matches!(backend.status(), HostStatus::Connected { .. }));
+    assert!(srv.await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hold_for_restart_zero_cancels_the_hold() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        for want in [600, 0] {
+            let (id, req) = next_request(&mut server).await;
+            assert!(matches!(req, Request::HoldForRestart { secs } if secs == want));
+            respond(&mut server, id, Response::Done).await;
+        }
+        let (id, req) = next_request(&mut server).await;
+        assert!(matches!(req, Request::StopAll), "{req:?}");
+        respond(&mut server, id, Response::Done).await;
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    backend
+        .hold_for_restart(Duration::from_secs(600))
+        .await
+        .unwrap();
+    backend.hold_for_restart(Duration::ZERO).await.unwrap();
+    backend.stop_all().await;
+    srv.await.unwrap();
+}

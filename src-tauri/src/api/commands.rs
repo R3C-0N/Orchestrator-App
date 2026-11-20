@@ -2,6 +2,12 @@
 //!
 //! J11 : `list_projects`, `list_sessions` et `load_history` lisent les
 //! transcripts du CLI (module `sessions`, lecture seule).
+//!
+//! J17 (étape B) : les commandes de sessions principales passent par
+//! [`SessionBackend`] : l'hôte de sessions ([`RemoteBackend`]) s'il est
+//! branché ([`AppState::choose_backend`]), sinon l'app elle-même
+//! ([`AppState`], mode local : secours et développement). Les sessions
+//! d'amélioration restent dans l'app. Contrat vu du JS inchangé.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,12 +19,16 @@ use serde_json::json;
 use tauri::ipc::Channel;
 use tauri::State;
 
+use super::backend::{BackendKind, SessionBackend};
 use super::events::{CoreEvent, EventBody, NoticeLevel};
+use super::remote::RemoteBackend;
 use super::types::{
     Answers, CoreError, Diagnostics, ExitInfo, HistoryLoaded, InterruptAck, LaunchInfo,
     ProjectSummary, SessionKey, SessionResync, SessionRole, SessionStarted, SessionSummary,
     SkipReason,
 };
+use crate::host::client::{ClientConfig, HostStatus};
+use crate::host::proto::StartMain;
 use crate::process::locate::{display_path, locate_claude, EXPECTED_CLAUDE_VERSION};
 use crate::process::spawn::LaunchOptions;
 use crate::process::supervisor::{now_ms, Attachment, Outlet, Session, SessionConfig, TurnWait};
@@ -251,6 +261,56 @@ pub struct AppState {
     /// Jalon J16 : conversations des cycles d'amélioration, par clé stable
     /// (l'`id` du cycle), jusqu'à `improve_dismiss`.
     improve: Mutex<HashMap<SessionKey, Arc<ImproveConversation>>>,
+    /// J17 : hôte de sessions branché ; `None` : mode local.
+    remote: Mutex<Option<Arc<RemoteBackend>>>,
+    /// J17 : faux pendant le choix du backend ([`AppState::begin_backend_choice`]) ;
+    /// les commandes de sessions l'attendent.
+    backend_ready: tokio::sync::watch::Sender<bool>,
+    /// J17 : état de l'hôte quand il n'a pas été branché (incompatible,
+    /// injoignable), pour le bandeau.
+    host_note: Mutex<Option<HostStatus>>,
+}
+
+/// J17 : variable d'environnement qui force le mode des sessions
+/// (`local` ou `host`) ; sans elle : hôte en release, local en debug.
+pub const SESSIONS_ENV: &str = "ORCHESTRATOR_SESSIONS";
+
+/// J17 : où vivent les sessions principales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendPolicy {
+    /// Dans l'app (comme avant J17).
+    Local,
+    /// Dans l'hôte de sessions, lancé au besoin ; repli local s'il est
+    /// injoignable ou incompatible.
+    Host,
+}
+
+impl BackendPolicy {
+    /// D'après [`SESSIONS_ENV`], sinon hôte en release et local en debug
+    /// (`tauri dev`, tests).
+    pub fn from_env() -> Self {
+        match std::env::var(SESSIONS_ENV).ok().as_deref() {
+            Some("local") => BackendPolicy::Local,
+            Some("host") => BackendPolicy::Host,
+            _ if cfg!(debug_assertions) => BackendPolicy::Local,
+            _ => BackendPolicy::Host,
+        }
+    }
+}
+
+/// Backend choisi pour une commande.
+pub enum Backend<'a> {
+    Local(&'a AppState),
+    Remote(Arc<RemoteBackend>),
+}
+
+impl Backend<'_> {
+    pub fn get(&self) -> &dyn SessionBackend {
+        match self {
+            Backend::Local(s) => *s,
+            Backend::Remote(r) => r,
+        }
+    }
 }
 
 /// Attente du repos d'une session principale remplacée avant de la fermer.
@@ -298,7 +358,109 @@ impl AppState {
             protected: Arc::default(),
             main_start: tokio::sync::Mutex::new(()),
             improve: Mutex::new(HashMap::new()),
+            remote: Mutex::new(None),
+            backend_ready: tokio::sync::watch::channel(true).0,
+            host_note: Mutex::new(None),
         }
+    }
+
+    /// J17 : hôte de sessions branché.
+    pub fn remote(&self) -> Option<Arc<RemoteBackend>> {
+        self.remote.lock().unwrap().clone()
+    }
+
+    /// J17 : branche (ou débranche) l'hôte de sessions.
+    pub fn set_remote(&self, remote: Option<Arc<RemoteBackend>>) {
+        *self.remote.lock().unwrap() = remote;
+    }
+
+    /// J17 : les commandes de sessions attendent la fin du choix du backend
+    /// ([`AppState::choose_backend`]). À appeler avant que la page puisse
+    /// appeler une commande (`setup`).
+    pub fn begin_backend_choice(&self) {
+        self.backend_ready.send_replace(false);
+    }
+
+    async fn ready(&self) {
+        let mut rx = self.backend_ready.subscribe();
+        let _ = rx.wait_for(|r| *r).await;
+    }
+
+    /// J17 : choisit où vivent les sessions principales et lève l'attente
+    /// des commandes. `Host` : connexion à l'hôte (lancé au besoin) ;
+    /// injoignable : local ; incompatible : `ShutdownWhenIdle`, local, et
+    /// l'état reste dans [`AppState::host_status`] (bandeau).
+    pub async fn choose_backend(&self, policy: BackendPolicy) -> BackendKind {
+        let kind = match policy {
+            BackendPolicy::Local => BackendKind::Local,
+            BackendPolicy::Host => match ClientConfig::for_current_user() {
+                Ok(cfg) => self.connect_host(cfg).await,
+                Err(e) => {
+                    tracing::warn!("hôte de sessions indisponible ({e}) : sessions dans l'app");
+                    BackendKind::Local
+                }
+            },
+        };
+        self.backend_ready.send_replace(true);
+        tracing::info!(?kind, "sessions principales");
+        kind
+    }
+
+    /// J17 : connexion à l'hôte `cfg` ; branché s'il est compatible.
+    pub async fn connect_host(&self, cfg: ClientConfig) -> BackendKind {
+        match RemoteBackend::connect(cfg).await {
+            Ok(r) => match r.status() {
+                HostStatus::Connected { pid } => {
+                    self.set_remote(Some(r));
+                    *self.host_note.lock().unwrap() = None;
+                    BackendKind::Host { pid }
+                }
+                s => {
+                    tracing::warn!(?s, "hôte de sessions inutilisable : sessions dans l'app");
+                    if matches!(s, HostStatus::Incompatible { .. }) {
+                        if let Err(e) = r.shutdown_when_idle() {
+                            tracing::warn!("ShutdownWhenIdle non transmis : {e}");
+                        }
+                    }
+                    *self.host_note.lock().unwrap() = Some(s);
+                    BackendKind::Local
+                }
+            },
+            Err(e) => {
+                tracing::warn!("hôte de sessions injoignable ({e}) : sessions dans l'app");
+                *self.host_note.lock().unwrap() = Some(HostStatus::Lost {
+                    reason: e.to_string(),
+                });
+                BackendKind::Local
+            }
+        }
+    }
+
+    /// J17 : état de l'hôte (branché, ou raison du mode local) ; `None` :
+    /// mode local choisi.
+    pub fn host_status(&self) -> Option<HostStatus> {
+        match self.remote() {
+            Some(r) => Some(r.status()),
+            None => self.host_note.lock().unwrap().clone(),
+        }
+    }
+
+    /// J17 : backend des sessions principales (après le choix).
+    pub async fn backend(&self) -> Backend<'_> {
+        self.ready().await;
+        match self.remote() {
+            Some(r) => Backend::Remote(r),
+            None => Backend::Local(self),
+        }
+    }
+
+    /// J17 : backend de la session `key` : une session d'amélioration
+    /// reste dans l'app (qui refuse les commandes ordinaires).
+    pub async fn backend_for(&self, key: &SessionKey) -> Backend<'_> {
+        if self.is_improve(key) {
+            return Backend::Local(self);
+        }
+        self.backend().await
     }
 
     /// Session de la table.
@@ -311,8 +473,17 @@ impl AppState {
             .ok_or(CoreError::NotRunning)
     }
 
-    /// Arrête toutes les sessions (fermeture de l'app, plan 1.9).
+    /// Arrête toutes les sessions (fermeture de l'app, plan 1.9) : celles de
+    /// l'app, puis celles de l'hôte s'il est branché (`StopAll` ; rien
+    /// après `hold_for_restart`, J17).
     pub async fn stop_all(&self) {
+        self.stop_all_local().await;
+        if let Some(r) = self.remote() {
+            r.stop_all().await;
+        }
+    }
+
+    async fn stop_all_local(&self) {
         let all: Vec<_> = self
             .sessions
             .lock()
@@ -360,6 +531,8 @@ impl AppState {
             }
         }
         let n = self.reaper().detach_before(gen);
+        // J17 : routes des sessions de l'hôte retirées, hôte prévenu.
+        let n = n + self.remote().map_or(0, |r| r.detach_before(gen));
         // Conversations d'amélioration, même entre deux tours (aucun
         // processus dans la table) : détachées aussi, jamais fermées par le
         // délai (elles vivent jusqu'à `improve_dismiss`).
@@ -826,10 +999,25 @@ impl AppState {
     /// Attend que toutes les sessions principales soient au repos
     /// ([`AppState::main_idle`]) ; vérifié toutes les 250 ms. Sans fin
     /// propre : l'appelant borne ou annule (cycle d'amélioration).
+    /// J17 : avec l'hôte branché, ses sessions aussi (`AllIdle`) ; hôte
+    /// arrêté : ses sessions sont mortes, donc au repos.
     pub async fn wait_main_idle(&self) {
-        while !self.main_idle() {
+        loop {
+            if self.main_idle() && self.remote_idle().await {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+
+    async fn remote_idle(&self) -> bool {
+        let Some(r) = self.remote() else {
+            return true;
+        };
+        if !matches!(r.status(), HostStatus::Connected { .. }) {
+            return true;
+        }
+        r.all_idle().await.unwrap_or(true)
     }
 
     /// Vrai si toutes les sessions principales vivantes sont au repos (pas de
@@ -1004,10 +1192,49 @@ pub async fn start_session(
     events: Channel<Vec<CoreEvent>>,
 ) -> Result<SessionStarted, CoreError> {
     let page = channel_sink(events, state.page_gen.clone(), state.reaper());
-    state.start_main(&cwd, resume, model, page).await
+    let started = state
+        .backend()
+        .await
+        .get()
+        .start_main(StartMain { cwd, resume, model }, page)
+        .await?;
+    state.announce_host_note(&started.session);
+    Ok(started)
 }
 
 impl AppState {
+    /// J17 : en mode local après un refus d'hôte incompatible, `notice`
+    /// `host.incompatible` (bandeau, `detail` : « proto 2 ≠ 1 ») dans le fil
+    /// de chaque session lancée : rien ne la porterait sinon (aucune session
+    /// au moment du choix du backend). Vrai si émise.
+    pub fn announce_host_note(&self, key: &SessionKey) -> bool {
+        if self.remote().is_some() {
+            return false;
+        }
+        let Some(HostStatus::Incompatible { proto, .. }) = self.host_note.lock().unwrap().clone()
+        else {
+            return false;
+        };
+        let Ok(s) = self.get(key) else {
+            return false;
+        };
+        s.outlet().emit(
+            EventBody::Notice {
+                level: NoticeLevel::Error,
+                code: super::remote::HOST_INCOMPATIBLE.into(),
+                message: "hôte de sessions d'une autre version : sessions dans l'app, \
+                          elles ne survivront pas à un redémarrage"
+                    .into(),
+                detail: Some(serde_json::Value::String(format!(
+                    "proto {proto} ≠ {}",
+                    crate::host::proto::PROTOCOL_VERSION
+                ))),
+            },
+            now_ms(),
+        );
+        true
+    }
+
     /// Corps de `start_session` (J17 : aussi `SessionBackend::start_main`).
     pub async fn start_main(
         &self,
@@ -1069,13 +1296,21 @@ impl AppState {
     }
 }
 
+/// J17 : `async` (l'hôte répond par le pipe) ; images collées écrites par
+/// l'app avant l'envoi à l'hôte.
 #[tauri::command(rename_all = "snake_case")]
-pub fn send_message(
+pub async fn send_message(
     state: State<'_, AppState>,
     session: SessionKey,
     text: String,
 ) -> Result<(), CoreError> {
-    state.send_message(&session, &text)
+    match state.backend_for(&session).await {
+        Backend::Local(s) => s.send_message(&session, &text),
+        Backend::Remote(r) => {
+            let text = super::pasted::materialize(&text, &super::pasted::paste_dir())?;
+            r.send_message(session, text).await
+        }
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1084,7 +1319,8 @@ pub async fn interrupt(
     session: SessionKey,
     cancel_queued: bool,
 ) -> Result<InterruptAck, CoreError> {
-    state.interrupt(&session, cancel_queued).await
+    let b = state.backend_for(&session).await;
+    b.get().interrupt(session, cancel_queued).await
 }
 
 impl AppState {
@@ -1163,7 +1399,8 @@ pub async fn set_model(
     session: SessionKey,
     model: String,
 ) -> Result<String, CoreError> {
-    state.set_model(&session, &model).await
+    let b = state.backend_for(&session).await;
+    b.get().set_model(session, model).await
 }
 
 /// Même règle que l'argument `--model` du lancement
@@ -1179,24 +1416,28 @@ pub fn validate_model(model: &str) -> Result<(), CoreError> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn answer_question(
+pub async fn answer_question(
     state: State<'_, AppState>,
     session: SessionKey,
     request_id: String,
     answers: Answers,
     response: Option<String>,
 ) -> Result<(), CoreError> {
-    state.answer_question(&session, &request_id, &answers, response.as_deref())
+    let b = state.backend_for(&session).await;
+    b.get()
+        .answer_question(session, request_id, answers, response)
+        .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn skip_question(
+pub async fn skip_question(
     state: State<'_, AppState>,
     session: SessionKey,
     request_id: String,
     reason: SkipReason,
 ) -> Result<(), CoreError> {
-    state.skip_question(&session, &request_id, reason)
+    let b = state.backend_for(&session).await;
+    b.get().skip_question(session, request_id, reason).await
 }
 
 fn projects_root() -> Result<PathBuf, CoreError> {
@@ -1240,7 +1481,8 @@ pub async fn load_history(
     session: SessionKey,
     session_id: String,
 ) -> Result<HistoryLoaded, CoreError> {
-    state.history(&session, session_id).await
+    let b = state.backend_for(&session).await;
+    b.get().history(session, session_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1248,7 +1490,8 @@ pub async fn stop_session(
     state: State<'_, AppState>,
     session: SessionKey,
 ) -> Result<ExitInfo, CoreError> {
-    state.stop_session(&session).await
+    let b = state.backend_for(&session).await;
+    b.get().stop_session(session).await
 }
 
 /// J14 (spec décision 15) : une interface (re)chargée se rattache aux
@@ -1268,8 +1511,19 @@ pub async fn attach_sessions(
     state: State<'_, AppState>,
     events: Channel<Vec<CoreEvent>>,
 ) -> Result<Vec<SessionResync>, CoreError> {
+    state.ready().await;
     let page = channel_sink(events, state.page_gen.clone(), state.reaper());
-    Ok(state.attach_all(page))
+    // J17 : sessions principales de l'hôte d'abord (onglets), puis celles
+    // de l'app (amélioration, ou toutes en mode local).
+    let mut out = match state.remote() {
+        Some(r) => r.attach_all(page.clone()).await.unwrap_or_else(|e| {
+            tracing::warn!("rattachement aux sessions de l'hôte : {e}");
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+    out.extend(state.attach_all(page));
+    Ok(out)
 }
 
 #[tauri::command(rename_all = "snake_case")]
