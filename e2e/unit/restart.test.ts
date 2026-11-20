@@ -12,7 +12,13 @@ import {
   RESTART_IDLE_LABEL,
   RESTART_LABEL,
   RETRY_LABEL,
+  CORE_IDLE_SLOW_POLL_MS,
+  CORE_POLL_MS,
   buildRestartState,
+  corePollDelay,
+  coreStalledView,
+  cutCodePoints,
+  hostResumeTargets,
   capRestartState,
   coreUpdateView,
   forceOf,
@@ -323,5 +329,81 @@ describe("envoi de `main` (ligne du fil)", () => {
     const l = mainPushLine(s, null);
     expect(l).not.toBeNull();
     expect(mainPushLine(s, l)).toBeNull();
+  });
+});
+
+const LONE = /[�-�](?![�-�])|(?<![�-�])[�-�]/;
+
+describe("coupe sur une frontière de point de code", () => {
+  it("emoji à la frontière : jamais de surrogate isolé", () => {
+    expect(cutCodePoints("ab😀cd", 3)).toBe("ab");
+    expect(cutCodePoints("ab😀cd", 4)).toBe("ab😀");
+    expect(cutCodePoints("abc", 9)).toBe("abc");
+    // Saisie et envoi coupés au plafond par caractère, au milieu d'un emoji.
+    const s = "x".repeat(9) + "😀" + "y";
+    const st = capRestartState(
+      { tabs: [{ session: "a", cli_session_id: null, cwd: null, draft: s, sent: [s] }], active: 0, ui: "{}" },
+      { bytes: 1_000_000, entry: 10 },
+    );
+    expect(st.tabs[0].draft).toBe("x".repeat(9));
+    expect(st.tabs[0].sent[0]).toBe("x".repeat(9));
+    expect(LONE.test(JSON.stringify(st.tabs[0]))).toBe(false);
+  });
+
+  it("un texte unique de plus de 1 Mo : sous le plafond, sans surrogate isolé", () => {
+    const huge = "a" + "😀".repeat(400_000); // ≈ 1,6 Mo en UTF-8
+    const st = capRestartState(
+      { tabs: [{ session: "a", cli_session_id: "s", cwd: "C:\a", draft: huge, sent: [] }], active: 0, ui: "{}" },
+      { bytes: 1_000_000, entry: 2_000_000 },
+    );
+    expect(jsonBytes(st)).toBeLessThanOrEqual(1_000_000);
+    expect(st.tabs[0].draft.length).toBeGreaterThan(100_000);
+    expect(LONE.test(st.tabs[0].draft)).toBe(false);
+    // Le plafond par défaut aussi : coupé à 100 000 unités, frontière respectée.
+    const d = buildRestartState([{ id: 1, kind: "conversation", session: "k", cliSessionId: null, cwd: null, draft: huge, sent: [] }], 1, null, "{}");
+    expect(LONE.test(d.tabs[0].draft)).toBe(false);
+    expect(jsonBytes(d)).toBeLessThanOrEqual(1_000_000);
+  });
+});
+
+describe("relecture de core_update", () => {
+  const idle = { state: "idle" as const };
+  it("relance requise sans compilation : 2 s pendant 60 s, puis 15 s, puis arrêt après 10 min", () => {
+    expect(corePollDelay(idle, "c", 0)).toBe(CORE_POLL_MS);
+    expect(corePollDelay(idle, "c", 59_999)).toBe(CORE_POLL_MS);
+    expect(corePollDelay(idle, "c", 60_000)).toBe(CORE_IDLE_SLOW_POLL_MS);
+    expect(corePollDelay(idle, "c", 599_999)).toBe(CORE_IDLE_SLOW_POLL_MS);
+    expect(corePollDelay(idle, "c", 600_000)).toBeNull();
+    expect(coreStalledView().text).toBe("✗ Compilation du cœur non démarrée, voir le journal");
+  });
+  it("compilation, attente, installation : 2 s quel que soit le temps passé ; rien au repos", () => {
+    expect(corePollDelay({ state: "building", commit: "c", since: 0 }, "c", 9e9)).toBe(CORE_POLL_MS);
+    expect(corePollDelay({ state: "waiting_idle", commit: "c", since: 0, force_after_ms: 1 }, null, 9e9)).toBe(CORE_POLL_MS);
+    expect(corePollDelay(idle, null, 0)).toBeNull();
+    expect(corePollDelay({ state: "ready", commit: "c", reattach: true }, "c", 0)).toBeNull();
+  });
+});
+
+describe("« Reprendre » après l'arrêt de l'hôte", () => {
+  const probe = (over: Partial<Parameters<typeof hostResumeTargets>[0][number]> & { id: number }) => ({
+    kind: "conversation" as const,
+    sessionId: "s" + over.id,
+    cwd: "C:\p",
+    status: "Exited",
+    stoppedByUser: false,
+    resuming: false,
+    ...over,
+  });
+  it("seulement les conversations mortes, sauf arrêt voulu, reprise en cours ou sans session_id", () => {
+    const t = hostResumeTargets([
+      probe({ id: 1 }),
+      probe({ id: 2, status: "Idle" }),
+      probe({ id: 3, stoppedByUser: true }),
+      probe({ id: 4, resuming: true }),
+      probe({ id: 5, sessionId: null }),
+      probe({ id: 6, kind: "improve" }),
+      probe({ id: 7, cwd: null }),
+    ]);
+    expect(t).toEqual([{ id: 1, cwd: "C:\p", sessionId: "s1" }]);
   });
 });

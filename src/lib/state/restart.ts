@@ -126,6 +126,42 @@ export function shouldPollCore(s: CoreUpdateStatus | null | undefined, restartRe
   return s.state === "idle" && restartRequired !== null;
 }
 
+/** Relecture rapide (compilation, attente, installation, début d'une relance requise). */
+export const CORE_POLL_MS = 2000;
+/** Relance requise sans compilation annoncée : relecture rapide pendant 60 s… */
+export const CORE_IDLE_FAST_MS = 60_000;
+/** …puis toutes les 15 s… */
+export const CORE_IDLE_SLOW_POLL_MS = 15_000;
+/** …et arrêt après 10 min : la compilation n'a pas démarré. */
+export const CORE_IDLE_GIVE_UP_MS = 600_000;
+
+/**
+ * Délai avant la prochaine relecture de `get_ui_info`, ou `null` : plus de
+ * relecture. `idleWaitedMs` : temps passé avec une relance requise sans
+ * compilation annoncée (`idle`).
+ */
+export function corePollDelay(
+  s: CoreUpdateStatus | null | undefined,
+  restartRequired: string | null,
+  idleWaitedMs: number,
+): number | null {
+  if (!shouldPollCore(s, restartRequired)) return null;
+  if (s && s.state !== "idle") return CORE_POLL_MS;
+  if (idleWaitedMs < CORE_IDLE_FAST_MS) return CORE_POLL_MS;
+  if (idleWaitedMs < CORE_IDLE_GIVE_UP_MS) return CORE_IDLE_SLOW_POLL_MS;
+  return null;
+}
+
+/** Relance requise, compilation jamais annoncée après `CORE_IDLE_GIVE_UP_MS`. */
+export function coreStalledView(): CoreUpdateView {
+  return {
+    tone: "err",
+    text: "✗ Compilation du cœur non démarrée, voir le journal",
+    title: "Une relance est requise mais aucune compilation n'a été annoncée en 10 min ; la relecture est arrêtée.",
+    action: null,
+  };
+}
+
 /** Durée affichée qui avance : horloge à la seconde utile. */
 export function needsClock(s: CoreUpdateStatus | null | undefined): boolean {
   return s?.state === "building" || s?.state === "waiting_idle";
@@ -157,7 +193,46 @@ export function isBusy(s: IdleProbe): boolean {
   return s.agents.some((a) => a.status === "Running" || a.status === "Starting");
 }
 
+/** Onglet vu par « Reprendre » (bandeau « hôte arrêté »). */
+export type ResumeProbe = {
+  id: number;
+  kind: TabKind;
+  /** `session_id` du CLI et dossier : sans eux, rien à reprendre. */
+  sessionId: string | null;
+  cwd: string | null;
+  status: string;
+  /** Arrêt demandé par l'interface (session arrêtée exprès) : pas une victime de l'hôte. */
+  stoppedByUser: boolean;
+  /** Reprise déjà lancée pour cet onglet (double clic). */
+  resuming: boolean;
+};
+
+/**
+ * Onglets à reprendre après l'arrêt de l'hôte : conversations dont le magasin
+ * n'est plus vivant (`Exited`), sauf arrêt voulu, avec un `session_id` et
+ * un dossier, et pas déjà en reprise. Les conversations fermées ne sont plus
+ * dans la barre ; celles encore vivantes ne sont pas touchées.
+ */
+export function hostResumeTargets(tabs: readonly ResumeProbe[]): { id: number; cwd: string; sessionId: string }[] {
+  return tabs
+    .filter((t) => t.kind === "conversation" && t.status === "Exited" && !t.stoppedByUser && !t.resuming)
+    .filter((t) => !!t.sessionId && !!t.cwd)
+    .map((t) => ({ id: t.id, cwd: t.cwd!, sessionId: t.sessionId! }));
+}
+
 // --- construction de RestartState ----------------------------------------------
+
+/**
+ * Coupe `s` à `n` unités UTF-16 au plus, sur une frontière de point de code :
+ * jamais de surrogate isolé (`serde_json` le refuserait dans `prepare_restart`).
+ */
+export function cutCodePoints(s: string, n: number): string {
+  if (s.length <= n) return s;
+  let end = Math.max(0, n);
+  const c = s.charCodeAt(end - 1);
+  if (end > 0 && c >= 0xd800 && c <= 0xdbff) end--;
+  return s.slice(0, end);
+}
 
 /** Onglet tel que l'interface le connaît au clic sur « Redémarrer ». */
 export type RestartTabInput = {
@@ -228,7 +303,7 @@ export function buildRestartState(
  * retirés.
  */
 export function capRestartState(s: RestartState, limits: RestartLimits = RESTART_LIMITS): RestartState {
-  const cut = (x: string) => (x.length > limits.entry ? x.slice(0, limits.entry) : x);
+  const cut = (x: string) => cutCodePoints(x, limits.entry);
   const out: RestartState = {
     ...s,
     tabs: s.tabs.map((t) => ({ ...t, draft: cut(t.draft), sent: t.sent.map(cut) })),
@@ -263,7 +338,7 @@ export function capRestartState(s: RestartState, limits: RestartLimits = RESTART
     });
     if (k < 0) break;
     const t = out.tabs[k];
-    out.tabs[k] = { ...t, draft: t.draft.slice(0, Math.floor(t.draft.length / 2)) };
+    out.tabs[k] = { ...t, draft: cutCodePoints(t.draft, Math.floor(t.draft.length / 2)) };
     size = jsonBytes(out);
   }
   return out;

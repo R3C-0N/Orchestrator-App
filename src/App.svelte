@@ -102,7 +102,9 @@
     parseRestartUi,
     planRestore,
     restartUiJson,
-    shouldPollCore,
+    corePollDelay,
+    coreStalledView,
+    hostResumeTargets,
     type HostBanner,
     type RestartAction,
   } from "./lib/state/restart";
@@ -874,8 +876,15 @@
 
   // --- J17 : compilation du cœur et redémarrage --------------------------------
 
-  /** Relecture de `core_update` (le cœur n'émet pas d'événement pour lui). */
-  const CORE_POLL_MS = 2000;
+  /**
+   * Relecture de `core_update` (le cœur n'émet pas d'événement pour lui) :
+   * réarmée après chaque relecture, réussie ou non (`coreTicks`).
+   */
+  let coreTicks = $state(0);
+  /** Début d'une relance requise sans compilation annoncée (`idle`), ou `null`. */
+  let coreIdleSince: number | null = $state(null);
+  /** Relance requise, compilation jamais annoncée en 10 min : relecture arrêtée. */
+  let coreStalled = $state(false);
   /** Horloge des durées affichées (compilation, attente du repos). */
   let now = $state(Date.now());
   /** Commande de redémarrage en cours, et l'échec de la dernière. */
@@ -894,7 +903,7 @@
         ...tabs.filter((t) => t.id !== activeTab && t.kind === "conversation").map((t) => t.store),
       ].filter((s) => isBusy(s)).length,
   );
-  const coreView = $derived(coreUpdateView(uiInfo?.core_update, now, busySessions));
+  const coreView = $derived(coreStalled ? coreStalledView() : coreUpdateView(uiInfo?.core_update, now, busySessions));
 
   $effect(() => {
     if (!needsClock(uiInfo?.core_update)) return;
@@ -904,28 +913,74 @@
   });
 
   $effect(() => {
-    if (!shouldPollCore(uiInfo?.core_update, uiInfo?.restart_required ?? null)) return;
-    const t = setTimeout(() => void tickCore(), CORE_POLL_MS);
+    void coreTicks;
+    const s = uiInfo?.core_update;
+    const rr = uiInfo?.restart_required ?? null;
+    const idleWait = s?.state === "idle" && rr !== null;
+    // Compteur du temps sans compilation annoncée (remis à zéro dès qu'elle l'est).
+    if (!idleWait) {
+      if (coreIdleSince !== null) coreIdleSince = null;
+      if (coreStalled) coreStalled = false;
+    } else if (coreIdleSince === null) coreIdleSince = Date.now();
+    const waited = idleWait && coreIdleSince !== null ? Date.now() - coreIdleSince : 0;
+    const delay = corePollDelay(s, rr, waited);
+    if (delay === null) {
+      if (idleWait && !coreStalled) coreStalled = true;
+      return;
+    }
+    const t = setTimeout(() => void tickCore(), delay);
     return () => clearTimeout(t);
   });
 
+  /** Clé du `sessionStorage` : JSON du dernier état confié au cœur (survit au rechargement de la page). */
+  const PREPARED_KEY = "orchestrator.restart.prepared.v1";
+  function readPrepared(): string | null {
+    try {
+      return sessionStorage.getItem(PREPARED_KEY);
+    } catch {
+      return null;
+    }
+  }
+  function notePrepared(json: string): void {
+    lastPrepared = json;
+    try {
+      sessionStorage.setItem(PREPARED_KEY, json);
+    } catch {
+      // Stockage refusé : comparaison à la page seulement.
+    }
+  }
+
   /**
-   * Relecture de `core_update` ; pendant l'attente du repos, l'état confié au
-   * cœur est remplacé s'il a changé (saisies tapées entre-temps) : c'est lui
-   * que la nouvelle app rouvrira.
+   * Relecture de `core_update`, réarmée même en cas d'échec ; pendant
+   * l'attente du repos, l'état confié au cœur est remplacé s'il a changé
+   * (saisies tapées entre-temps) : c'est lui que la nouvelle app rouvrira.
+   * Page rechargée pendant l'attente : comparaison au dernier état confié
+   * (`sessionStorage`), sinon à l'état de la page à la première relecture.
    */
   async function tickCore(): Promise<void> {
-    await refreshUiInfo();
-    const su = selfUpdate;
-    if (!su || uiInfo?.core_update.state !== "waiting_idle" || lastPrepared === null) return;
-    const st = restartState();
-    const json = JSON.stringify(st);
-    if (json === lastPrepared) return;
     try {
-      await su.prepareRestart(st);
-      lastPrepared = json;
-    } catch (err) {
-      console.warn("prepare_restart", describeError(err));
+      await refreshUiInfo();
+      const su = selfUpdate;
+      if (!su || uiInfo?.core_update.state !== "waiting_idle") return;
+      const json = JSON.stringify(restartState());
+      const prev = lastPrepared ?? readPrepared();
+      if (prev === null) {
+        // Rien de connu : la référence est l'état de maintenant.
+        lastPrepared = json;
+        return;
+      }
+      if (json === prev) {
+        lastPrepared = prev;
+        return;
+      }
+      try {
+        await su.prepareRestart(JSON.parse(json) as RestartState);
+        notePrepared(json);
+      } catch (err) {
+        console.warn("prepare_restart", describeError(err));
+      }
+    } finally {
+      coreTicks++;
     }
   }
 
@@ -973,7 +1028,7 @@
       else {
         const st = restartState();
         await su.prepareRestart(st);
-        lastPrepared = JSON.stringify(st);
+        notePrepared(JSON.stringify(st));
         next = await su.restartNow(force);
       }
       if (next && uiInfo) uiInfo = { ...uiInfo, core_update: next };
@@ -1007,23 +1062,46 @@
     return null;
   });
 
+  /** Magasins dont l'interface a arrêté la session exprès (pas des victimes de l'hôte). */
+  const stoppedStores = new WeakSet<SessionStore>();
+  /** Onglets dont la reprise est en cours (« Reprendre » cliqué deux fois). */
+  const resumingTabs = new Set<number>();
+  /** « Reprendre » en cours : bouton grisé. */
+  let hostResuming = $state(false);
+
   /**
-   * « Reprendre » après l'arrêt de l'hôte : chaque conversation qui a un
-   * `session_id` du CLI est reprise par `--resume` dans son onglet (saisie
-   * gardée) ; le bandeau se ferme.
+   * « Reprendre » après l'arrêt de l'hôte : seules les conversations dont le
+   * magasin n'est plus vivant (`Exited`, sauf arrêt voulu) sont reprises par
+   * `--resume` dans leur onglet (saisie gardée) ; les autres ne sont pas
+   * touchées. Le bandeau se ferme ; un second clic ne relance rien.
    */
   function resumeAfterHostStop(key: string): void {
+    if (hostResuming || hostDismissed.includes(key)) return;
+    hostResuming = true;
     hostDismissed = [...hostDismissed, key];
     const current = captureTab();
     const all = tabs.map((x) => (x.id === current.id ? current : x));
-    for (const t of all) {
-      if (t.kind !== "conversation") continue;
-      const id = t.store.meta.sessionId;
-      const dir = t.store.meta.cwd ?? t.cwd;
-      if (!id || !dir) continue;
-      if (mockMode) mockCalls.push({ cmd: "host_resume", args: { tab: t.id, session_id: id, cwd: dir } });
-      else void resumeTab(t.id, dir, id);
-    }
+    const targets = hostResumeTargets(
+      all.map((t) => ({
+        id: t.id,
+        kind: t.kind,
+        sessionId: t.store.meta.sessionId,
+        cwd: t.store.meta.cwd ?? (t.cwd || null),
+        status: t.store.status,
+        stoppedByUser: stoppedStores.has(t.store),
+        resuming: resumingTabs.has(t.id),
+      })),
+    );
+    const runs = targets.map(async (x) => {
+      resumingTabs.add(x.id);
+      try {
+        if (mockMode) mockCalls.push({ cmd: "host_resume", args: { tab: x.id, session_id: x.sessionId, cwd: x.cwd } });
+        else await resumeTab(x.id, x.cwd, x.sessionId);
+      } finally {
+        resumingTabs.delete(x.id);
+      }
+    });
+    void Promise.allSettled(runs).then(() => (hostResuming = false));
   }
 
   /**
@@ -1033,6 +1111,8 @@
   async function resumeTab(tabId: number, path: string, id: string): Promise<void> {
     const s = newStore();
     const old = tabId === activeTab ? session : (tabs.find((t) => t.id === tabId)?.session ?? null);
+    const oldStore = tabId === activeTab ? store : tabs.find((t) => t.id === tabId)?.store;
+    if (oldStore) stoppedStores.add(oldStore);
     if (tabId === activeTab) {
       store = s;
       session = null;
@@ -1638,6 +1718,20 @@
     //    l'était (la bascule recharge la page pendant le cycle).
     reopenImprove(live, saved);
     settleDismissed();
+    // Hôte simulé arrêté (`?host=stopped`) : la conversation affichée est
+    // morte avec lui, comme ses `claude.exe` (Job Object de l'hôte).
+    if (mockMode && mockHost === "stopped" && store.status !== "Exited")
+      store.push([
+        {
+          kind: "exited",
+          code: null,
+          during_turn: false,
+          stderr_tail: [],
+          seq: store.lastSeq + 1,
+          t: Date.now(),
+          session: "mock-1",
+        } as CoreEvent,
+      ]);
     booted = true;
     saveUi();
   }
@@ -1718,6 +1812,7 @@
           try {
             sessionStorage.removeItem(UI_SNAPSHOT_KEY);
             sessionStorage.removeItem(RESTORED_APPLIED_KEY);
+            sessionStorage.removeItem(PREPARED_KEY);
           } catch {
             // Stockage refusé : la page suivante repart de l'état gardé.
           }
@@ -1792,6 +1887,7 @@
    * la ligne « Début de l'historique omis » en tête du fil.
    */
   async function resume(path: string, id: string): Promise<void> {
+    stoppedStores.add(store);
     const s = switchStore(path);
     const current = session;
     session = null;
@@ -1981,6 +2077,7 @@
       if (target) loadTab(target);
     }
     tabs = tabs.filter((t) => t.id !== id);
+    if (closing) stoppedStores.add(closing.store);
     if (closing?.session && closing.kind !== "improve" && !mockMode) void stopSession(closing.session).catch(() => {});
   }
 
@@ -2049,10 +2146,10 @@
   {#if hostShown}
     {@const hb = hostShown}
     <!-- J17 : hôte des sessions arrêté (reprise proposée) ou incompatible. -->
-    <div class="banner error host" data-testid="host-banner" data-kind={hb.kind}>
+    <div class="banner error host" data-testid="host-banner" data-kind={hb.kind} role="alert">
       <span>{hb.text}</span>
       {#if hb.kind === "stopped"}
-        <button data-testid="host-resume" onclick={() => resumeAfterHostStop(hb.key)}>Reprendre</button>
+        <button data-testid="host-resume" disabled={hostResuming} onclick={() => resumeAfterHostStop(hb.key)}>Reprendre</button>
       {:else}
         <button data-testid="host-dismiss" onclick={() => (hostDismissed = [...hostDismissed, hb.key])}>Fermer</button>
       {/if}

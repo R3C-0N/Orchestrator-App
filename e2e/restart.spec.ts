@@ -20,14 +20,14 @@ type W = {
 };
 
 /** Ouvre l'app simulée ; compte les `dialog` du navigateur (il ne doit y en avoir aucun). */
-async function open(page: Page, query: string) {
+async function open(page: Page, query: string, status = "Idle") {
   const dialogs: string[] = [];
   page.on("dialog", (d) => {
     dialogs.push(d.type());
     void d.dismiss();
   });
   await page.goto(`/?mock=demo&rows=0&rate=400&step=80${query}`);
-  await page.waitForFunction(() => (window as unknown as W).__orch?.store.status === "Idle");
+  await page.waitForFunction((st) => (window as unknown as W).__orch?.store.status === st, status);
   return dialogs;
 }
 
@@ -198,10 +198,13 @@ test("envoi de `main` : une ligne du fil à côté de celle de la branche", asyn
 });
 
 test("hôte arrêté : bandeau et « Reprendre » ; hôte incompatible : bandeau", async ({ page }) => {
-  const dialogs = await open(page, "&host=stopped");
+  // La conversation meurt avec l'hôte (`exited`).
+  const dialogs = await open(page, "&host=stopped", "Exited");
   await expect(page.getByTestId("host-banner")).toContainText("Hôte des sessions arrêté");
   await expect(page.getByTestId("host-banner")).toHaveAttribute("data-kind", "stopped");
-  await page.getByTestId("host-resume").click();
+  await expect(page.getByTestId("host-banner")).toHaveAttribute("role", "alert");
+  // Double clic : une seule reprise, et seulement de la conversation morte avec l'hôte.
+  await page.getByTestId("host-resume").dblclick();
   await expect(page.getByTestId("host-banner")).toHaveCount(0);
   const calls = await page.evaluate(() => (window as unknown as W).__orch!.calls.filter((c) => c.cmd === "host_resume"));
   expect(calls).toHaveLength(1);
@@ -211,4 +214,53 @@ test("hôte arrêté : bandeau et « Reprendre » ; hôte incompatible : bandeau
   await expect(page.getByTestId("host-banner")).toContainText("Hôte des sessions incompatible");
   await page.getByTestId("host-dismiss").click();
   await expect(page.getByTestId("host-banner")).toHaveCount(0);
+});
+
+test("sondage : un échec de get_ui_info ne l'arrête pas", async ({ page }) => {
+  await open(page, "&core=building&coreMs=3000");
+  await expect(core(page).getByTestId("core-update-text")).toHaveAttribute("role", "status");
+  await expect(core(page).getByTestId("core-update-text")).toHaveAttribute("aria-live", "polite");
+  await page.evaluate(() => {
+    const ms = (window as unknown as { __orchSelfUpdate: { getUiInfo: () => Promise<unknown> } }).__orchSelfUpdate;
+    const orig = ms.getUiInfo.bind(ms);
+    let fails = 1;
+    (window as unknown as { __fails: number }).__fails = 0;
+    ms.getUiInfo = () => {
+      if (fails-- > 0) {
+        (window as unknown as { __fails: number }).__fails++;
+        return Promise.reject({ kind: "internal", message: "get_ui_info refusé (simulé)" });
+      }
+      return orig();
+    };
+  });
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __fails: number }).__fails), { timeout: 6000 }).toBe(1);
+  // La relecture reprend : la compilation finie est vue.
+  await expect(button(page)).toHaveText("Redémarrer", { timeout: 10_000 });
+});
+
+test("bouton tronqué : libellé complet en infobulle", async ({ page }) => {
+  await open(page, "&core=waiting&force=0");
+  const label = "Redémarrer quand même (les tours en cours seront perdus)";
+  await expect(button(page)).toHaveAttribute("title", label);
+});
+
+test("attente du repos après un rechargement : la saisie modifiée est renvoyée à prepare_restart", async ({ page }) => {
+  await open(page, "&core=waiting&force=600000");
+  await page.reload();
+  await page.waitForFunction(() => (window as unknown as W).__orch?.store.status === "Idle");
+  await expect(core(page)).toContainText("en attente du repos");
+  // Première relecture : référence ; puis la saisie change.
+  await page.waitForTimeout(2600);
+  await page.locator(PROMPT).fill("tapé après le rechargement");
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() =>
+          (window as unknown as W).__orchSelfUpdate!.calls
+            .filter((c) => c.cmd === "prepare_restart")
+            .map((c) => (c.args.state as { tabs: { draft: string }[] }).tabs[0].draft),
+        ),
+      { timeout: 8000 },
+    )
+    .toContain("tapé après le rechargement");
 });

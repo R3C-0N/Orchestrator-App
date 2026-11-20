@@ -25,13 +25,14 @@
 </script>
 
 <span class="restart {view.tone}" data-testid="core-update" data-state={view.tone} title={view.title}>
-  <span class="text" data-testid="core-update-text">{view.text}</span>
+  <span class="text" data-testid="core-update-text" role="status" aria-live="polite">{view.text}</span>
   {#if view.action}
     {@const kind = view.action.kind}
     <button
       type="button"
       data-testid="restart-button"
       data-action={kind}
+      title={view.action.label}
       disabled={pending}
       onclick={() => onaction(kind)}>{view.action.label}</button
     >
@@ -74,7 +75,11 @@
     text-overflow: ellipsis;
   }
   button {
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 4ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     background: var(--t-bg);
     color: var(--t-fg);
     border: 1px solid var(--tree);
