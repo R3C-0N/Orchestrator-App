@@ -23,4 +23,10 @@
     color: var(--t-dim);
     white-space: pre;
   }
+  /* Seul enfant de la grille `.l` (2ch + texte) : sans ceci, le texte tombe
+     dans la colonne du glyphe (2ch) et se casse à chaque caractère (étapes
+     de l'agent d'amélioration). Il porte lui-même son retrait « ⎿ ». */
+  .plain > .x {
+    grid-column: 1 / -1;
+  }
 </style>
