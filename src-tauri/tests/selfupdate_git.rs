@@ -2481,6 +2481,26 @@ async fn push_main_refuses_non_head_and_diverged_remote() {
         c2,
         "main distant rangé dans la référence privée"
     );
+    // Référence privée transformée en lien symbolique vers `main` (par une
+    // session) : sa suppression avant la récupération ne touche pas `main`.
+    sh(
+        &cfg.dir,
+        &["symbolic-ref", push::REMOTE_MAIN_REF, "refs/heads/main"],
+    );
+    assert_eq!(
+        push::fetch_main(&cfg.dir, &cfg.url, &cfg.url, &env, t)
+            .await
+            .expect("récupération"),
+        Some(c2.clone())
+    );
+    assert_eq!(main_of(&cfg), c1, "main du clone intact");
+    assert_eq!(sh(&cfg.dir, &["rev-parse", push::REMOTE_MAIN_REF]), c2);
+    assert!(
+        !sh_out(&cfg.dir, &["symbolic-ref", "-q", push::REMOTE_MAIN_REF])
+            .status
+            .success(),
+        "plus un lien symbolique"
+    );
     // Panne : `Failed` (passager), pas `Rejected`.
     set_down(&host, true);
     assert!(

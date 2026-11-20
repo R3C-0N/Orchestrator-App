@@ -268,3 +268,37 @@ fn identity_with_space_survives_shell_and_real_ssh() {
     assert!(text.contains("hostname github.com"), "{text}");
     assert!(text.contains("stricthostkeychecking true"), "{text}");
 }
+
+/// Commande de l'envoi : messages de git en anglais quelle que soit la
+/// langue héritée (détections par le texte : refus, référence absente).
+#[test]
+fn push_command_forces_english_messages() {
+    let pid = std::process::id();
+    let root = TempRoot(std::env::temp_dir().join(format!("orch-c-push-lang-{pid}")));
+    let env = PushEnv {
+        dir: root.0.clone(),
+        git_program: "git".into(),
+        ssh_program: "ssh".into(),
+        host: "github.com".into(),
+        identities: Vec::new(),
+    };
+    let cmd = env.command(&root.0, &["--version"]).unwrap();
+    let envs: Vec<(String, Option<String>)> = cmd
+        .as_std()
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|v| v.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    let get = |k: &str| envs.iter().find(|(n, _)| n.eq_ignore_ascii_case(k));
+    assert_eq!(get("LC_ALL").map(|e| e.1.as_deref()), Some(Some("C")));
+    assert_eq!(get("LANG").map(|e| e.1.as_deref()), Some(Some("C")));
+    assert_eq!(
+        get("LANGUAGE").map(|e| e.1.as_deref()),
+        Some(None),
+        "retirée"
+    );
+}

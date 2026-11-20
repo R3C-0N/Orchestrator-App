@@ -491,8 +491,12 @@ pub async fn fetch_main(
         .await
         .map_err(CheckError::Refused)?;
     // Supprimée d'abord : la refspec reste sans `+` même si le distant a été
-    // réécrit depuis la récupération précédente.
-    let _ = env.git(clone, &["update-ref", "-d", REMOTE_MAIN_REF]).await;
+    // réécrit depuis la récupération précédente. `--no-deref` : si une
+    // session en a fait une référence symbolique (vers `refs/heads/main`),
+    // seule la référence privée est supprimée, jamais sa cible.
+    let _ = env
+        .git(clone, &["update-ref", "--no-deref", "-d", REMOTE_MAIN_REF])
+        .await;
     let args = fetch_main_args(url);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if let Err(e) = git_timeout_out(env, clone, &args, timeout).await {
@@ -711,7 +715,8 @@ impl PushEnv {
     /// configuration globale ni système, sans variables git héritées
     /// ([`PUSH_ENV_REMOVED`]), avec le ssh de [`PushEnv::ssh_command`] et
     /// `safe.directory` = le clone (la configuration globale de
-    /// l'utilisateur, qui pouvait l'autoriser, n'est plus lue).
+    /// l'utilisateur, qui pouvait l'autoriser, n'est plus lue), messages en
+    /// anglais (`LC_ALL=C`, `LANG=C`, sans `LANGUAGE`).
     pub fn command(&self, clone: &Path, args: &[&str]) -> Result<tokio::process::Command, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("{} : {e}", self.dir.display()))?;
         let global = self.dir.join("empty.gitconfig");
@@ -732,6 +737,11 @@ impl PushEnv {
                 c.env_remove(&k);
             }
         }
+        // Messages de git et de ssh en anglais : les détections par le texte
+        // (`is_denied`, `is_ref_rejected`, « couldn't find remote ref ») ne
+        // dépendent pas de la langue de l'utilisateur.
+        c.env_remove("LANGUAGE");
+        c.env("LC_ALL", "C").env("LANG", "C");
         c.env("GIT_CONFIG_GLOBAL", &global)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_SSH_VARIANT", "ssh")
