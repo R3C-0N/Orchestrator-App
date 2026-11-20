@@ -118,13 +118,13 @@ describe("textes de l'amélioration (state/improve.ts, ex-bandeau)", () => {
     };
     expect(pushText(base)).toBeNull();
     expect(pushText({ ...base, push: { state: "pushing", branch: base.branch } })).toContain("envoi sur GitHub");
-    expect(pushText({ ...base, push: { state: "pushed", branch: base.branch } })).toBe(
+    expect(pushText({ ...base, push: { state: "pushed", branch: base.branch, main: null } })).toBe(
       "poussé sur GitHub : auto/20261117-1200-x",
     );
     const failed = pushText({ ...base, push: { state: "failed", branch: base.branch, reason: "délai dépassé" } });
     expect(failed).toContain("fusionné localement, envoi échoué : délai dépassé");
     // Le texte principal ne change pas.
-    expect(bannerText({ ...base, push: { state: "pushed", branch: base.branch } }, null)).toBe(bannerText(base, null));
+    expect(bannerText({ ...base, push: { state: "pushed", branch: base.branch, main: null } }, null)).toBe(bannerText(base, null));
   });
 
   it("envoi simulé : désactivé par défaut, sinon « en cours » puis son issue après la fusion", async () => {
@@ -151,7 +151,7 @@ describe("textes de l'amélioration (state/improve.ts, ex-bandeau)", () => {
       expect(seen.at(-2)?.push).toEqual({ state: "pushing", branch: first.branch });
       expect(last.push).toEqual(
         outcome === "pushed"
-          ? { state: "pushed", branch: first.branch }
+          ? { state: "pushed", branch: first.branch, main: null }
           : { state: "failed", branch: first.branch, reason: MOCK_PUSH_FAIL },
       );
     }

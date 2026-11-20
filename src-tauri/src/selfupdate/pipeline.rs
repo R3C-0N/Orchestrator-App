@@ -1297,6 +1297,7 @@ impl Pipeline {
                 tracing::info!(branch, "branche envoyée");
                 PushResult::Pushed {
                     branch: branch.to_string(),
+                    main: None,
                 }
             }
             Err(reason) => {

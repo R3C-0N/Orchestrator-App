@@ -28,8 +28,8 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use super::commands::AppState;
 use super::events::NoticeLevel;
 use super::types::{
-    CoreError, ImproveStatus, ImproveStep, PushStatus, RepoStatus, SessionKey, UiInfo, UiSource,
-    IMPROVE_EVENT,
+    CoreError, CoreUpdateStatus, ImproveStatus, ImproveStep, PushStatus, RepoStatus, RestartState,
+    SessionKey, UiInfo, UiSource, IMPROVE_EVENT,
 };
 use crate::process::locate::{display_path, locate_claude};
 use crate::process::spawn::LaunchOptions;
@@ -876,7 +876,34 @@ fn ui_info(ui: &UiHost, su: &SelfUpdate, improver: Option<&Improver>) -> UiInfo 
         push: improver
             .map(|i| i.pipeline.push_status())
             .unwrap_or(PushStatus::Off),
+        // J17 (étape 0) : compilation en arrière-plan pas encore branchée.
+        core_update: CoreUpdateStatus::Idle,
     }
+}
+
+/// J17 : l'interface confie son état (onglets, saisies) avant un
+/// redémarrage ; rendu par `LaunchInfo::restored` au lancement suivant.
+/// Étape 0 : provisoire (`NotImplemented`).
+#[tauri::command(rename_all = "snake_case")]
+pub fn prepare_restart(state: RestartState) -> Result<(), CoreError> {
+    let _ = state;
+    Err(CoreError::NotImplemented("prepare_restart (J17)".into()))
+}
+
+/// J17 : redémarrer sur l'exe compilé (`CoreUpdateStatus::Ready`) ;
+/// `force` : sans attendre le repos (repli, après 10 min d'attente).
+/// Étape 0 : provisoire (`NotImplemented`).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn restart_now(force: bool) -> Result<CoreUpdateStatus, CoreError> {
+    let _ = force;
+    Err(CoreError::NotImplemented("restart_now (J17)".into()))
+}
+
+/// J17 : relancer une compilation du cœur en échec.
+/// Étape 0 : provisoire (`NotImplemented`).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn core_build_retry() -> Result<CoreUpdateStatus, CoreError> {
+    Err(CoreError::NotImplemented("core_build_retry (J17)".into()))
 }
 
 /// Interface affichée, état du clone et de l'amélioration en cours.

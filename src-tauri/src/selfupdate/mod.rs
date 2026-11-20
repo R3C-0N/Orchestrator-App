@@ -10,6 +10,7 @@
 //! implémenté à l'étape 5 (intégration) ; npm, node, Playwright et cargo
 //! passent par [`pipeline::Toolchain`] ([`pipeline::NpmToolchain`] en vrai).
 
+pub mod corebuild;
 pub mod feedback;
 pub mod git;
 pub mod pipeline;

@@ -38,6 +38,7 @@ mockIPC((cmd, payload) => {
         launch_error: cfg.launchError,
         claude_path: null,
         expected_version: "2.1.325",
+        restored: null,
       };
     case "list_projects":
       return [

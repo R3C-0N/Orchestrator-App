@@ -10,6 +10,15 @@
 // - `ORCH_CONTRACT` : empreinte du contrat interface <-> cœur (FNV-1a 64 bits
 //   des fichiers de `CONTRACT_FILES`, fins de ligne `\r` retirées). Le même
 //   calcul est fait côté interface par `tools/contract-fingerprint.mjs`.
+//
+// J17 (hôte de sessions) : deux constantes de plus :
+// - `ORCH_HOST_FP` : empreinte du code de l'hôte (même FNV-1a, fichiers `.rs`
+//   des dossiers de `HOST_FILES`, récursivement, et fichiers cités). Deux exe
+//   de même empreinte ont le même hôte : la nouvelle app se rattache à
+//   l'hôte en cours ; sinon repli (attente du repos, puis `--resume`) ;
+// - `ORCH_HOST_FILES` : la liste elle-même, séparée par `;`, lue par le
+//   test qui vérifie que le code de l'hôte n'importe rien d'autre
+//   (`build_info::tests`).
 use std::path::{Path, PathBuf};
 
 const COMMANDS: &[&str] = &[
@@ -37,6 +46,10 @@ const COMMANDS: &[&str] = &[
     "improve_validate",
     "improve_interrupt",
     "improve_dismiss",
+    // J17 : mise à jour du cœur en arrière-plan et redémarrage.
+    "prepare_restart",
+    "restart_now",
+    "core_build_retry",
 ];
 
 /// Fichiers du contrat, relatifs à la racine du dépôt. Un dossier compte pour
@@ -45,6 +58,25 @@ const CONTRACT_FILES: &[&str] = &[
     "src-tauri/build.rs",
     "src-tauri/capabilities/default.json",
     "src/lib/core/bindings",
+];
+
+/// Code de l'hôte de sessions (J17), relatif à la racine du dépôt : un
+/// dossier compte pour ses fichiers `.rs`, récursivement. Garder en accord
+/// avec les `use crate::…` de ces modules (test `host_files_are_closed`).
+const HOST_FILES: &[&str] = &[
+    "src-tauri/src/host",
+    "src-tauri/src/process",
+    "src-tauri/src/protocol",
+    "src-tauri/src/state",
+    "src-tauri/src/sessions",
+    "src-tauri/src/api/types.rs",
+    "src-tauri/src/api/events.rs",
+    "src-tauri/src/errors.rs",
+    "src-tauri/src/build_info.rs",
+    "src-tauri/src/logging.rs",
+    "src-tauri/src/colors.rs",
+    "src-tauri/Cargo.toml",
+    "src-tauri/Cargo.lock",
 ];
 
 fn fnv1a(hash: &mut u64, bytes: &[u8]) {
@@ -78,6 +110,50 @@ fn contract_files(root: &Path) -> Vec<(String, PathBuf)> {
 fn contract_fingerprint(root: &Path) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for (rel, path) in contract_files(root) {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let content: Vec<u8> = std::fs::read(&path)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| *b != b'\r')
+            .collect();
+        fnv1a(&mut h, rel.as_bytes());
+        fnv1a(&mut h, &[0]);
+        fnv1a(&mut h, &content);
+        fnv1a(&mut h, &[0]);
+    }
+    format!("{h:016x}")
+}
+
+fn rs_files(rel: &str, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let rel = format!("{rel}/{name}");
+        let path = e.path();
+        if path.is_dir() {
+            rs_files(&rel, &path, out);
+        } else if name.ends_with(".rs") {
+            out.push((rel, path));
+        }
+    }
+}
+
+fn host_fingerprint(root: &Path) -> String {
+    let mut files = Vec::new();
+    for rel in HOST_FILES {
+        let p = root.join(rel);
+        if p.is_dir() {
+            println!("cargo:rerun-if-changed={}", p.display());
+            rs_files(rel, &p, &mut files);
+        } else {
+            files.push((rel.to_string(), p));
+        }
+    }
+    files.sort();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (rel, path) in files {
         println!("cargo:rerun-if-changed={}", path.display());
         let content: Vec<u8> = std::fs::read(&path)
             .unwrap_or_default()
@@ -127,6 +203,8 @@ fn main() {
         "cargo:rustc-env=ORCH_CONTRACT={}",
         contract_fingerprint(&root)
     );
+    println!("cargo:rustc-env=ORCH_HOST_FP={}", host_fingerprint(&root));
+    println!("cargo:rustc-env=ORCH_HOST_FILES={}", HOST_FILES.join(";"));
 
     tauri_build::try_build(
         tauri_build::Attributes::new()

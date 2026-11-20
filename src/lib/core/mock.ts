@@ -15,6 +15,7 @@
 
 import type { AgentEvent } from "./bindings/AgentEvent";
 import type { CoreEvent } from "./bindings/CoreEvent";
+import type { CoreUpdateStatus } from "./bindings/CoreUpdateStatus";
 import type { EventBody } from "./bindings/EventBody";
 import type { HistoryLoaded } from "./bindings/HistoryLoaded";
 import type { ImproveStatus } from "./bindings/ImproveStatus";
@@ -22,6 +23,7 @@ import type { ImproveStep } from "./bindings/ImproveStep";
 import type { ImproveWaiting } from "./bindings/ImproveWaiting";
 import type { PushResult } from "./bindings/PushResult";
 import type { QuestionItem } from "./bindings/QuestionItem";
+import type { RestartState } from "./bindings/RestartState";
 import type { RepoStatus } from "./bindings/RepoStatus";
 import type { SessionResync } from "./bindings/SessionResync";
 import type { UiInfo } from "./bindings/UiInfo";
@@ -954,6 +956,7 @@ export class MockSelfUpdate {
     repo: { state: "ready", path: "C:\\mock\\repo", url: "git@example.invalid:mock.git", head: "mock000" },
     improve: null,
     push: { state: "off" },
+    core_update: { state: "idle" },
   };
   readyCalls: (string | null)[] = [];
   /** Commandes reçues, dans l'ordre (vérifiées par les tests e2e). */
@@ -1212,6 +1215,23 @@ export class MockSelfUpdate {
     const c = this.#cycle;
     if (c) this.#set({ step: "rolled_back", commit: from ?? c.commit, detail: null, push: null, waiting: null });
     return this.getUiInfo();
+  }
+
+  // --- J17 : redémarrage pour mise à jour du cœur (étape 0 : ébauches) -------
+
+  prepareRestart(state: RestartState): Promise<void> {
+    this.calls.push({ cmd: "prepare_restart", args: { state } });
+    return Promise.reject({ kind: "not_implemented", message: "prepare_restart (J17)" });
+  }
+
+  restartNow(force: boolean): Promise<CoreUpdateStatus> {
+    this.calls.push({ cmd: "restart_now", args: { force } });
+    return Promise.reject({ kind: "not_implemented", message: "restart_now (J17)" });
+  }
+
+  coreBuildRetry(): Promise<CoreUpdateStatus> {
+    this.calls.push({ cmd: "core_build_retry", args: {} });
+    return Promise.reject({ kind: "not_implemented", message: "core_build_retry (J17)" });
   }
 
   dispose(): void {
@@ -1552,7 +1572,10 @@ export class MockSelfUpdate {
     this.#after(this.#stepMs, () => {
       if (this.#cycle !== c) return;
       this.#set({
-        push: outcome === "pushed" ? { state: "pushed", branch } : { state: "failed", branch, reason: MOCK_PUSH_FAIL },
+        push:
+          outcome === "pushed"
+            ? { state: "pushed", branch, main: null }
+            : { state: "failed", branch, reason: MOCK_PUSH_FAIL },
       });
     });
   }

@@ -5,6 +5,7 @@ pub mod api;
 pub mod build_info;
 pub mod colors;
 pub mod errors;
+pub mod host;
 pub mod logging;
 pub mod process;
 pub mod protocol;
@@ -91,6 +92,9 @@ pub fn run() {
             self_update::improve_validate,
             self_update::improve_interrupt,
             self_update::improve_dismiss,
+            self_update::prepare_restart,
+            self_update::restart_now,
+            self_update::core_build_retry,
         ])
         .build(context)
         .expect("échec de la construction de l'app Tauri");

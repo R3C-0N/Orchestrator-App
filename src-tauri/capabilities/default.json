@@ -29,6 +29,9 @@
     "allow-improve-send",
     "allow-improve-validate",
     "allow-improve-interrupt",
-    "allow-improve-dismiss"
+    "allow-improve-dismiss",
+    "allow-prepare-restart",
+    "allow-restart-now",
+    "allow-core-build-retry"
   ]
 }

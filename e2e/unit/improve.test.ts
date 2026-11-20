@@ -186,7 +186,7 @@ describe("libellés de l'onglet et de l'état", () => {
     const l1 = pushLine(pushing, null);
     expect(l1).toContain("envoi sur GitHub");
     expect(pushLine(pushing, l1)).toBeNull();
-    expect(pushLine(at("merged", { push: { state: "pushed", branch: base.branch } }), l1)).toBe(
+    expect(pushLine(at("merged", { push: { state: "pushed", branch: base.branch, main: null } }), l1)).toBe(
       `poussé sur GitHub : ${base.branch}`,
     );
     expect(pushLine(at("merged"), null)).toBeNull();

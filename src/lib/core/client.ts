@@ -6,6 +6,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Answer } from "./bindings/Answer";
 import type { CoreError } from "./bindings/CoreError";
 import type { CoreEvent } from "./bindings/CoreEvent";
+import type { CoreUpdateStatus } from "./bindings/CoreUpdateStatus";
 import type { Diagnostics } from "./bindings/Diagnostics";
 import type { ExitInfo } from "./bindings/ExitInfo";
 import type { HistoryLoaded } from "./bindings/HistoryLoaded";
@@ -13,6 +14,9 @@ import type { ImproveStatus } from "./bindings/ImproveStatus";
 import type { ImproveWaiting } from "./bindings/ImproveWaiting";
 import type { InterruptAck } from "./bindings/InterruptAck";
 import type { LaunchInfo } from "./bindings/LaunchInfo";
+import type { MainPushResult } from "./bindings/MainPushResult";
+import type { RestartState } from "./bindings/RestartState";
+import type { RestartTab } from "./bindings/RestartTab";
 import type { SessionKey } from "./bindings/SessionKey";
 import type { SessionResync } from "./bindings/SessionResync";
 import type { SessionStarted } from "./bindings/SessionStarted";
@@ -24,6 +28,7 @@ export type {
   Answer,
   CoreError,
   CoreEvent,
+  CoreUpdateStatus,
   Diagnostics,
   ExitInfo,
   HistoryLoaded,
@@ -31,6 +36,9 @@ export type {
   ImproveWaiting,
   InterruptAck,
   LaunchInfo,
+  MainPushResult,
+  RestartState,
+  RestartTab,
   SessionKey,
   SessionResync,
   SessionStarted,
@@ -133,6 +141,15 @@ export const improveDismiss = (id: string) => invoke<void>("improve_dismiss", { 
 /** Revient à la version précédente de l'interface. */
 export const uiRollback = () => invoke<UiInfo>("ui_rollback");
 
+/** J17 : état de l'interface confié au cœur avant un redémarrage (rendu par `LaunchInfo.restored`). */
+export const prepareRestart = (state: RestartState) => invoke<void>("prepare_restart", { state });
+
+/** J17 : redémarrer sur l'exe compilé ; `force` : sans attendre le repos (repli, après 10 min). */
+export const restartNow = (force: boolean) => invoke<CoreUpdateStatus>("restart_now", { force });
+
+/** J17 : relancer une compilation du cœur en échec. */
+export const coreBuildRetry = () => invoke<CoreUpdateStatus>("core_build_retry");
+
 /** Nom de l'événement global Tauri qui porte un `ImproveStatus` (`IMPROVE_EVENT` côté Rust). */
 export const IMPROVE_EVENT = "improve_status";
 
@@ -152,6 +169,10 @@ export type SelfUpdateApi = {
   improveInterrupt(id: string): Promise<void>;
   improveDismiss(id: string): Promise<void>;
   uiRollback(): Promise<UiInfo>;
+  /** J17 : redémarrage pour mise à jour du cœur (étape 0 : commandes provisoires du cœur). */
+  prepareRestart(state: RestartState): Promise<void>;
+  restartNow(force: boolean): Promise<CoreUpdateStatus>;
+  coreBuildRetry(): Promise<CoreUpdateStatus>;
   onImproveStatus(cb: (s: ImproveStatus) => void): Promise<() => void>;
 };
 
@@ -166,6 +187,9 @@ export const tauriSelfUpdate: SelfUpdateApi = {
   improveInterrupt,
   improveDismiss,
   uiRollback,
+  prepareRestart,
+  restartNow,
+  coreBuildRetry,
   async onImproveStatus(cb) {
     const { listen } = await import("@tauri-apps/api/event");
     const un = await listen<ImproveStatus>(IMPROVE_EVENT, (e) => cb(e.payload));

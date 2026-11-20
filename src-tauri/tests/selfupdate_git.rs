@@ -1966,7 +1966,8 @@ async fn owner_with_write_access_pushes_auto_branch_only() {
     assert_eq!(
         last.push,
         Some(PushResult::Pushed {
-            branch: req.branch.clone()
+            branch: req.branch.clone(),
+            main: None,
         })
     );
     let push_states = pushes(&statuses);
@@ -2247,7 +2248,7 @@ async fn revert_and_restart_required_are_pushed() {
     };
     let last = statuses.lock().unwrap().last().unwrap().clone();
     assert_eq!(last.step, ImproveStep::RolledBack);
-    let Some(PushResult::Pushed { branch }) = last.push else {
+    let Some(PushResult::Pushed { branch, .. }) = last.push else {
         panic!("{:?}", last.push)
     };
     assert!(branch.contains("-revert-"), "{branch}");
@@ -2279,7 +2280,7 @@ async fn revert_and_restart_required_are_pushed() {
     };
     let last = statuses.last().unwrap();
     assert_eq!(last.step, ImproveStep::RestartRequired);
-    let Some(PushResult::Pushed { branch }) = &last.push else {
+    let Some(PushResult::Pushed { branch, .. }) = &last.push else {
         panic!("{:?}", last.push)
     };
     assert_eq!(

@@ -31,7 +31,8 @@ tauri-build = { version = "2.7.4", features = [] }
 tauri = { version = "2.12.5", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
+# J17 : `net` pour le named pipe de l'hôte de sessions (`src/host/`).
+tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macros", "rt-multi-thread", "net"] }
 ts-rs = { version = "12.0.1", features = ["serde-json-impl", "no-serde-warnings"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
@@ -50,6 +51,11 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_System_Diagnostics_ToolHelp",
+  # J17 : named pipe de l'hôte (DACL limitée à l'utilisateur, pid et image
+  # du processus à l'autre bout ; essai de l'étape 0).
+  "Win32_System_Pipes",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
 ] }
 
 [profile.release]

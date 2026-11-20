@@ -108,6 +108,76 @@ pub struct LaunchInfo {
     pub launch_error: Option<String>,
     pub claude_path: Option<String>,
     pub expected_version: String,
+    /// J17 : état de l'interface rendu par un redémarrage pour mise à jour
+    /// du cœur (`--restored <id>`, `restart.json`) ; `None` au lancement
+    /// normal.
+    pub restored: Option<RestartState>,
+}
+
+/// J17 : onglet de conversation à rouvrir après un redémarrage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RestartTab {
+    /// Session de l'hôte (rattachement) ; `None` : onglet sur le sélecteur.
+    pub session: Option<SessionKey>,
+    /// `session_id` du CLI, pour `--resume` si la session n'est plus dans
+    /// l'hôte (repli : hôte modifié, ou hôte arrêté).
+    pub cli_session_id: Option<String>,
+    pub cwd: Option<String>,
+    /// Saisie en cours.
+    pub draft: String,
+    /// Historique ↑↓ des envois.
+    pub sent: Vec<String>,
+}
+
+/// J17 : ce que l'interface confie au cœur avant un redémarrage
+/// (`prepare_restart`) et retrouve au lancement suivant
+/// (`LaunchInfo::restored`), plafonné à 1 Mo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RestartState {
+    /// Onglets de conversation, dans l'ordre de la barre.
+    pub tabs: Vec<RestartTab>,
+    /// Indice de l'onglet actif dans `tabs`.
+    pub active: u32,
+    /// Reste de l'état de l'interface (`UiSnapshot` : agents dépliés, vue
+    /// détaillée…), JSON choisi par l'interface, opaque pour le cœur.
+    pub ui: String,
+}
+
+/// J17 : compilation du cœur en arrière-plan après une « relance requise »
+/// (`UiInfo::core_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+pub enum CoreUpdateStatus {
+    /// Rien à compiler.
+    Idle,
+    /// Compilation de `commit` en cours (depuis `since`, ms epoch).
+    Building {
+        commit: String,
+        #[ts(type = "number")]
+        since: u64,
+    },
+    /// Exe prêt : bouton « Redémarrer ». `reattach` : même hôte (les
+    /// sessions continuent) ; faux : repli (attente du repos, puis
+    /// `--resume`).
+    Ready { commit: String, reattach: bool },
+    /// Redémarrage demandé en repli : attente du repos de toutes les
+    /// sessions depuis `since` ; « Redémarrer quand même » permis après
+    /// `force_after_ms`.
+    WaitingIdle {
+        commit: String,
+        #[ts(type = "number")]
+        since: u64,
+        #[ts(type = "number")]
+        force_after_ms: u64,
+    },
+    /// Remplacement de l'exe et relance en cours.
+    Installing { commit: String },
+    /// Échec (compilation, place disque, remplacement) : l'app actuelle
+    /// continue ; `core_build_retry` relance.
+    Failed { commit: String, reason: String },
 }
 
 /// Entrée de `list_projects` (J11, plan 1.8, décision 11) : un sous-dossier
@@ -301,6 +371,8 @@ pub struct UiInfo {
     /// Envoi des branches `auto/…` sur le dépôt distant (propriétaire de
     /// l'app seulement, décision 16) ; `off` pour tous les autres.
     pub push: PushStatus,
+    /// J17 : compilation du cœur en arrière-plan et redémarrage.
+    pub core_update: CoreUpdateStatus,
 }
 
 /// Envoi des améliorations fusionnées sur le dépôt distant (décision 16) :
@@ -330,11 +402,30 @@ pub enum PushStatus {
 pub enum PushResult {
     /// Envoi en cours (après la fusion locale).
     Pushing { branch: String },
-    /// Branche `auto/…` envoyée sous le même nom.
-    Pushed { branch: String },
+    /// Branche `auto/…` envoyée sous le même nom. `main` : envoi de `main`
+    /// qui suit (J17, avance rapide seulement) ; `None` : pas tenté.
+    Pushed {
+        branch: String,
+        main: Option<MainPushResult>,
+    },
     /// Fusionnée localement, envoi échoué : la fusion reste acquise et
     /// l'envoi est retenté au cycle suivant et au prochain démarrage.
     Failed { branch: String, reason: String },
+}
+
+/// J17 : envoi de `main` du clone après celui de la branche `auto/…`
+/// (`<commit>:refs/heads/main`, jamais forcé).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+pub enum MainPushResult {
+    /// `main` distant avancé jusqu'à `commit`.
+    Pushed { commit: String },
+    /// Pas envoyé : `main` distant a divergé (n'est pas un ancêtre du
+    /// commit), ou refus du dépôt (branche protégée…) ; `reason` lisible.
+    Rejected { reason: String },
+    /// Échec passager (réseau, délai) : retenté au cycle suivant.
+    Failed { reason: String },
 }
 
 /// Étape d'une amélioration (décision 17).

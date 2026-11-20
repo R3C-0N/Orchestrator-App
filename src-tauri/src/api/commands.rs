@@ -289,6 +289,7 @@ impl AppState {
                 launch_error: dir.error,
                 claude_path: locate_claude().ok().map(|p| display_path(&p)),
                 expected_version: EXPECTED_CLAUDE_VERSION.into(),
+                restored: None,
             },
             last: Arc::default(),
             detach_grace: DETACH_GRACE,
@@ -1002,34 +1003,70 @@ pub async fn start_session(
     model: Option<String>,
     events: Channel<Vec<CoreEvent>>,
 ) -> Result<SessionStarted, CoreError> {
-    let exe = locate_claude().map_err(|tried| CoreError::ClaudeNotFound(tried.join(" ; ")))?;
-    let cwd = PathBuf::from(cwd);
     let page = channel_sink(events, state.page_gen.clone(), state.reaper());
-    // Un démarrage à la fois.
-    let _one = state.main_start.lock().await;
-    let session = state
-        .spawn_session(
-            SessionRole::Main,
-            &exe,
-            &cwd,
-            LaunchOptions {
-                resume,
-                model,
-                extra_args: vec![],
-                ..LaunchOptions::default()
-            },
-            Some(page),
-            SessionConfig::default(),
-        )
-        .await?;
-    // Onglets de l'interface : plusieurs sessions principales vivent côte à
-    // côte (une par onglet) ; `close_other_mains` n'est plus appelé ici.
-    // L'interface ferme la session d'un onglet fermé (`stop_session`).
-    Ok(SessionStarted {
-        session: session.key.clone(),
-        pid: session.pid,
-        claude_path: display_path(&exe),
-    })
+    state.start_main(&cwd, resume, model, page).await
+}
+
+impl AppState {
+    /// Corps de `start_session` (J17 : aussi `SessionBackend::start_main`).
+    pub async fn start_main(
+        &self,
+        cwd: &str,
+        resume: Option<String>,
+        model: Option<String>,
+        page: Attachment,
+    ) -> Result<SessionStarted, CoreError> {
+        let exe = locate_claude().map_err(|tried| CoreError::ClaudeNotFound(tried.join(" ; ")))?;
+        let cwd = PathBuf::from(cwd);
+        // Un démarrage à la fois.
+        let _one = self.main_start.lock().await;
+        let session = self
+            .spawn_session(
+                SessionRole::Main,
+                &exe,
+                &cwd,
+                LaunchOptions {
+                    resume,
+                    model,
+                    extra_args: vec![],
+                    ..LaunchOptions::default()
+                },
+                Some(page),
+                SessionConfig::default(),
+            )
+            .await?;
+        // Onglets de l'interface : plusieurs sessions principales vivent côte à
+        // côte (une par onglet) ; `close_other_mains` n'est plus appelé ici.
+        // L'interface ferme la session d'un onglet fermé (`stop_session`).
+        Ok(SessionStarted {
+            session: session.key.clone(),
+            pid: session.pid,
+            claude_path: display_path(&exe),
+        })
+    }
+
+    /// Corps de `load_history` (J17 : aussi `SessionBackend::history`).
+    pub async fn history(
+        &self,
+        session: &SessionKey,
+        session_id: String,
+    ) -> Result<HistoryLoaded, CoreError> {
+        let s = self.get(session)?;
+        if let Some(h) = s.cached_history(&session_id) {
+            return Ok(h);
+        }
+        let cwd = display_path(&s.cwd);
+        let root = projects_root()?;
+        let key = session.clone();
+        let h = tauri::async_runtime::spawn_blocking(move || {
+            let dir = crate::sessions::paths::find_project_dir(&root, &cwd)
+                .ok_or_else(|| CoreError::Io(format!("aucun transcript pour le dossier {cwd}")))?;
+            crate::sessions::transcript::load_history(&dir, &session_id, &key)
+        })
+        .await
+        .map_err(|e| CoreError::Io(e.to_string()))??;
+        Ok(s.keep_history(h))
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1203,20 +1240,7 @@ pub async fn load_history(
     session: SessionKey,
     session_id: String,
 ) -> Result<HistoryLoaded, CoreError> {
-    let s = state.get(&session)?;
-    if let Some(h) = s.cached_history(&session_id) {
-        return Ok(h);
-    }
-    let cwd = display_path(&s.cwd);
-    let root = projects_root()?;
-    let h = tauri::async_runtime::spawn_blocking(move || {
-        let dir = crate::sessions::paths::find_project_dir(&root, &cwd)
-            .ok_or_else(|| CoreError::Io(format!("aucun transcript pour le dossier {cwd}")))?;
-        crate::sessions::transcript::load_history(&dir, &session_id, &session)
-    })
-    .await
-    .map_err(|e| CoreError::Io(e.to_string()))??;
-    Ok(s.keep_history(h))
+    state.history(&session, session_id).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
