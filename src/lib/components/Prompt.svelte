@@ -22,7 +22,8 @@
   // carte au-dessus de la saisie et une pastille dans le texte ; un clic sur
   // la carte l'ouvre en grand, ✕ la retire. Retour arrière juste après une
   // pastille (Suppr juste avant) l'efface entière. À l'envoi, les pastilles
-  // sont remplacées par leur contenu.
+  // sont remplacées par leur contenu. Une image collée (sans chemin) part en
+  // jeton que le cœur écrit dans un dossier temporaire (chemin à la place).
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import type { ModelInfo } from "../core/bindings/ModelInfo";
   import Palette, { type PaletteEntry } from "./Palette.svelte";
@@ -32,6 +33,9 @@
     fileContentAttachment,
     isLongPaste,
     marker,
+    MAX_IMAGE_BYTES,
+    PASTE_IMAGE_TYPES,
+    pastedImageAttachment,
     pathAttachment,
     present,
     preview,
@@ -173,10 +177,27 @@
     el?.focus();
   }
 
+  function readDataUrl(f: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(f);
+    });
+  }
+
   async function addFiles(files: File[]): Promise<void> {
     for (const f of files) {
       if (f.type.startsWith("image/")) {
-        attachNote = "Image sans chemin : déposez le fichier depuis l'Explorateur";
+        // Image collée (capture d'écran…) : pas de chemin ; le cœur l'écrit
+        // dans un dossier temporaire à l'envoi et donne ce chemin à Claude.
+        if (!PASTE_IMAGE_TYPES.includes(f.type)) {
+          attachNote = `${f.name} : type d'image non pris en charge, déposez-le`;
+        } else if (f.size > MAX_IMAGE_BYTES) {
+          attachNote = `${f.name} : image de plus de 20 Mo, déposez-la`;
+        } else {
+          addAttachment(pastedImageAttachment(f.name, await readDataUrl(f), f.size, attachments));
+        }
         continue;
       }
       if (f.size > MAX_FILE_BYTES) {
@@ -493,6 +514,13 @@
             {#each viewer.content.replace(/\r?\n$/, "").split(/\r?\n/) as l, i (i)}
               <div class="vl"><span class="n">{i + 1}</span><span class="t">{l || " "}</span></div>
             {/each}
+          {:else if viewer.data}
+            <div class="vl"><span class="n"></span><span class="t">Image collée depuis le presse-papiers.</span></div>
+            <div class="vl">
+              <span class="n"></span><span class="t dim"
+                >Enregistrée dans un dossier temporaire à l'envoi, puis envoyée comme chemin : Claude lit le fichier.</span
+              >
+            </div>
           {:else}
             <div class="vl"><span class="n"></span><span class="t">{viewer.path}</span></div>
             <div class="vl"><span class="n"></span><span class="t dim">Envoyé comme chemin : Claude lit le fichier.</span></div>

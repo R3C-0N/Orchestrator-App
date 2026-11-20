@@ -992,6 +992,7 @@ pub async fn improve_send(
     id: String,
     text: String,
 ) -> Result<(), CoreError> {
+    let text = super::pasted::materialize(&text, &super::pasted::paste_dir())?;
     improver.pipeline.send(&id, &text).await
 }
 

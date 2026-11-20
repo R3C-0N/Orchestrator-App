@@ -1055,7 +1055,11 @@ impl AppState {
     /// d'amélioration (jalon J16 : `improve_send`).
     pub fn send_message(&self, session: &SessionKey, text: &str) -> Result<(), CoreError> {
         self.refuse_improve(session, "l'envoi d'un message")?;
-        self.get(session)?.send_message(text)
+        let s = self.get(session)?;
+        // Images collées : écrites dans un dossier temporaire, chemin à la
+        // place du jeton (`pasted.rs`).
+        let text = super::pasted::materialize(text, &super::pasted::paste_dir())?;
+        s.send_message(&text)
     }
 
     /// Corps de la commande `interrupt` : refusée pour une session

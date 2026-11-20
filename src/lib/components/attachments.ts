@@ -6,7 +6,10 @@
 // restent ceux d'une zone de texte) et dessiné en pastille par-dessous.
 // À l'envoi, chaque marqueur est remplacé par le contenu de sa pièce : le
 // texte collé tel quel, le contenu d'un fichier collé dans un bloc de code,
-// le chemin d'un fichier déposé (Claude le lit lui-même).
+// le chemin d'un fichier déposé (Claude le lit lui-même). Une image collée
+// n'a pas de chemin : elle part en jeton `⟦orchestrator:data:image/…⟧`, que le
+// cœur écrit dans un dossier temporaire et remplace par le chemin du fichier
+// (`src-tauri/src/api/pasted.rs`).
 
 export type AttachmentKind = "text" | "file" | "image";
 
@@ -25,6 +28,8 @@ export interface Attachment {
   content: string | null;
   /** Chemin sur le disque (fichier déposé). */
   path: string | null;
+  /** Image collée : URL `data:image/…;base64,…`, écrite sur le disque par le cœur. */
+  data?: string | null;
 }
 
 /** Seuils au-delà desquels un texte collé devient une pièce jointe. */
@@ -120,6 +125,34 @@ export function pathAttachment(path: string, taken: Attachment[]): Attachment {
   };
 }
 
+/** Images collées acceptées par le cœur (`pasted.rs`). */
+export const PASTE_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"];
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+/** Jeton d'une image collée dans le message envoyé (voir `pasted.rs`). */
+export function imageToken(dataUrl: string): string {
+  return `⟦orchestrator:${dataUrl}⟧`;
+}
+
+/** Image collée depuis le presse-papiers (sans chemin), `dataUrl` en base64. */
+export function pastedImageAttachment(name: string, dataUrl: string, bytes: number, taken: Attachment[]): Attachment {
+  const n = taken.filter((a) => a.kind === "image" && a.data).length + 1;
+  const ext = /^data:image\/([a-z]+)/i.exec(dataUrl)?.[1]?.toLowerCase().replace("jpeg", "jpg") ?? "png";
+  // Le navigateur nomme « image.png » toute capture collée : nom numéroté.
+  const wanted = !name || /^image\.[a-z]+$/i.test(name) ? `image-collée-${n}.${ext}` : name;
+  return {
+    id: nextId(taken),
+    kind: "image",
+    glyph: GLYPH_IMAGE,
+    name: wanted,
+    label: uniqueLabel(wanted, taken),
+    meta: `image · collée · ${Math.max(1, Math.round(bytes / 1024))} Ko`,
+    content: null,
+    path: null,
+    data: dataUrl,
+  };
+}
+
 /** Bloc de code qui contient `content` sans être fermé par lui. */
 function fenced(info: string, content: string): string {
   let fence = "```";
@@ -131,6 +164,7 @@ function fenced(info: string, content: string): string {
 /** Ce qui remplace le marqueur de `a` dans le message envoyé. */
 export function expansion(a: Attachment): string {
   if (a.path !== null) return a.path;
+  if (a.data) return imageToken(a.data);
   const content = a.content ?? "";
   if (a.kind === "text") return content;
   return `${a.name} :\n${fenced("", content)}`;
@@ -180,5 +214,5 @@ export function segments(
 /** Premières lignes d'une carte. */
 export function preview(a: Attachment): string {
   if (a.content !== null) return a.content.split(/\r?\n/).slice(0, 6).join("\n");
-  return a.path ?? "";
+  return a.path ?? (a.data ? "image collée" : "");
 }
