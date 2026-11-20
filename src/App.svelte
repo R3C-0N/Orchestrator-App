@@ -31,6 +31,12 @@
   // « Annuler l'amélioration » (`ImproveControls`) au-dessus de la saisie,
   // messages envoyés par `improve_send`, Échap par `improve_interrupt`.
   // Fermer l'onglet pendant un cycle demande confirmation dans la page.
+  // J17 : compilation du cœur en arrière-plan dans la ligne d'état
+  // (`RestartControl`, `core_update` relu par `get_ui_info`), bouton
+  // « Redémarrer » qui confie l'état des onglets au cœur (`prepare_restart`,
+  // `state/restart.ts`) puis `restart_now` ; au lancement suivant, onglets
+  // rouverts depuis `LaunchInfo.restored` ; ligne du fil pour l'envoi de
+  // `main` ; bandeaux « hôte arrêté » / « hôte incompatible ».
   import { onMount, tick } from "svelte";
   import AgentColumn from "./lib/components/agents/AgentColumn.svelte";
   import Conversation from "./lib/components/Conversation.svelte";
@@ -61,6 +67,7 @@
     tauriSelfUpdate,
     type Answer,
     type ImproveStatus,
+    type LaunchInfo,
     type SelfUpdateApi,
     type SessionResync,
     type UiInfo,
@@ -74,6 +81,7 @@
   import { SessionStore } from "./lib/state/session.svelte";
   import {
     SessionRouter,
+    UI_SNAPSHOT_KEY,
     loadUiSnapshot,
     mainOf,
     resumeSession,
@@ -82,6 +90,24 @@
   } from "./lib/state/sessions.svelte";
   import { VERSION_NOTICE_CODE, noticeVersion } from "./lib/state/versionNotice";
   import { afterClose, runningImproveTab, snapshotTab, tabLabel, tabTitle, type TabKind, type TabView } from "./lib/state/tabs";
+  import {
+    RESTORED_APPLIED_KEY,
+    buildRestartState,
+    coreUpdateView,
+    forceOf,
+    hostBanner,
+    isBusy,
+    isHostNotice,
+    needsClock,
+    parseRestartUi,
+    planRestore,
+    restartUiJson,
+    shouldPollCore,
+    type HostBanner,
+    type RestartAction,
+  } from "./lib/state/restart";
+  import type { CoreUpdateStatus } from "./lib/core/bindings/CoreUpdateStatus";
+  import type { RestartState } from "./lib/core/bindings/RestartState";
   import {
     CANCELLING_TEXT,
     CLOSE_REFUSED_TEXT,
@@ -95,6 +121,7 @@
     improveToReopen,
     isFinal,
     isNewer,
+    mainPushLine,
     pushLine,
     sendBlocked,
   } from "./lib/state/improve";
@@ -776,6 +803,8 @@
       saveUi,
       // J16 : onglet actif (genre, amélioration, état) et magasin affiché.
       improveTab: () => ({ kind: tabKind, id: improveId, status: activeImprove, store }),
+      // J17 : état que le redémarrage confierait au cœur maintenant.
+      restartState,
     };
   }
 
@@ -842,6 +871,267 @@
     const timer = setInterval(() => void refreshUiInfo(), 2000);
     return () => clearInterval(timer);
   });
+
+  // --- J17 : compilation du cœur et redémarrage --------------------------------
+
+  /** Relecture de `core_update` (le cœur n'émet pas d'événement pour lui). */
+  const CORE_POLL_MS = 2000;
+  /** Horloge des durées affichées (compilation, attente du repos). */
+  let now = $state(Date.now());
+  /** Commande de redémarrage en cours, et l'échec de la dernière. */
+  let corePending = $state(false);
+  let coreError: string | null = $state(null);
+  /** JSON du dernier `RestartState` confié au cœur (rafraîchi pendant l'attente du repos). */
+  let lastPrepared: string | null = null;
+  /** Redémarrage simulé lancé : la page ne réécrit plus son état en partant. */
+  let restarting = false;
+
+  /** Conversations pas encore au repos (attente du repli), d'après leurs magasins. */
+  const busySessions = $derived.by(
+    () =>
+      [
+        ...(tabKind === "conversation" ? [store] : []),
+        ...tabs.filter((t) => t.id !== activeTab && t.kind === "conversation").map((t) => t.store),
+      ].filter((s) => isBusy(s)).length,
+  );
+  const coreView = $derived(coreUpdateView(uiInfo?.core_update, now, busySessions));
+
+  $effect(() => {
+    if (!needsClock(uiInfo?.core_update)) return;
+    now = Date.now();
+    const t = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(t);
+  });
+
+  $effect(() => {
+    if (!shouldPollCore(uiInfo?.core_update, uiInfo?.restart_required ?? null)) return;
+    const t = setTimeout(() => void tickCore(), CORE_POLL_MS);
+    return () => clearTimeout(t);
+  });
+
+  /**
+   * Relecture de `core_update` ; pendant l'attente du repos, l'état confié au
+   * cœur est remplacé s'il a changé (saisies tapées entre-temps) : c'est lui
+   * que la nouvelle app rouvrira.
+   */
+  async function tickCore(): Promise<void> {
+    await refreshUiInfo();
+    const su = selfUpdate;
+    if (!su || uiInfo?.core_update.state !== "waiting_idle" || lastPrepared === null) return;
+    const st = restartState();
+    const json = JSON.stringify(st);
+    if (json === lastPrepared) return;
+    try {
+      await su.prepareRestart(st);
+      lastPrepared = json;
+    } catch (err) {
+      console.warn("prepare_restart", describeError(err));
+    }
+  }
+
+  /** `RestartState` de la barre d'onglets (ordre, sessions, saisies, historique ↑↓, onglet actif). */
+  function restartState(): RestartState {
+    const current = captureTab();
+    const all = tabs.map((x) => (x.id === current.id ? current : x));
+    return buildRestartState(
+      all.map((t) => ({
+        id: t.id,
+        kind: t.kind,
+        session: t.session ?? (mockMode && t.mockReady ? "mock-1" : null),
+        cliSessionId: t.store.meta.sessionId,
+        cwd: t.phase === "projects" ? null : t.phase === "sessions" ? t.projectPath : (t.store.meta.cwd ?? t.cwd),
+        draft: t.draft,
+        sent: t.sent,
+      })),
+      activeTab,
+      lastConversationTab,
+      restartUiJson({
+        verbose: current.verbose,
+        agentsDoneOpen,
+        agentsWaitingOpen,
+        agentsRunningOpen,
+        agentsOpen: [...current.agentsOpen],
+        improveDismissed,
+      }),
+    );
+  }
+
+  /** Bouton de la ligne d'état : redémarrer (au repos, ou forcé), ou relancer la compilation. */
+  async function onCoreAction(kind: RestartAction): Promise<void> {
+    const su = selfUpdate;
+    if (!su || corePending) return;
+    coreError = null;
+    if (kind !== "retry" && (improveRunning || runningTab !== null)) {
+      coreError = "redémarrage impossible pendant une amélioration en cours";
+      return;
+    }
+    corePending = true;
+    try {
+      let next: CoreUpdateStatus;
+      const force = forceOf(kind);
+      if (force === null) next = await su.coreBuildRetry();
+      else {
+        const st = restartState();
+        await su.prepareRestart(st);
+        lastPrepared = JSON.stringify(st);
+        next = await su.restartNow(force);
+      }
+      if (next && uiInfo) uiInfo = { ...uiInfo, core_update: next };
+    } catch (err) {
+      coreError = `${kind === "retry" ? "Réessayer" : "Redémarrer"} : ${describeError(err)}`;
+      void refreshUiInfo();
+    } finally {
+      corePending = false;
+    }
+  }
+
+  // --- J17 : bandeaux de l'hôte des sessions -----------------------------------
+
+  /** Signal de l'hôte simulé (`?host=`), à défaut des `notice` `host.*` du cœur. */
+  let mockHost: "stopped" | "incompatible" | null = $state(null);
+  /** Signaux déjà traités (« Reprendre », ou fermés). */
+  let hostDismissed: string[] = $state([]);
+
+  /** Bandeau de l'hôte : `notice` `host.stopped` / `host.incompatible` d'une conversation, ou le simulé. */
+  const hostShown = $derived.by((): (HostBanner & { key: string }) | null => {
+    const stores = [store, ...tabs.filter((t) => t.id !== activeTab).map((t) => t.store)];
+    for (const s of stores)
+      for (const b of s.banners) {
+        if (!isHostNotice(b.code)) continue;
+        const key = `${b.code}:${b.seq}:${b.message}`;
+        if (hostDismissed.includes(key)) continue;
+        const detail = typeof b.detail === "string" ? b.detail : null;
+        return { ...hostBanner(b.code === "host.stopped" ? "stopped" : "incompatible", detail), key };
+      }
+    if (mockHost && !hostDismissed.includes(`mock:${mockHost}`)) return { ...hostBanner(mockHost), key: `mock:${mockHost}` };
+    return null;
+  });
+
+  /**
+   * « Reprendre » après l'arrêt de l'hôte : chaque conversation qui a un
+   * `session_id` du CLI est reprise par `--resume` dans son onglet (saisie
+   * gardée) ; le bandeau se ferme.
+   */
+  function resumeAfterHostStop(key: string): void {
+    hostDismissed = [...hostDismissed, key];
+    const current = captureTab();
+    const all = tabs.map((x) => (x.id === current.id ? current : x));
+    for (const t of all) {
+      if (t.kind !== "conversation") continue;
+      const id = t.store.meta.sessionId;
+      const dir = t.store.meta.cwd ?? t.cwd;
+      if (!id || !dir) continue;
+      if (mockMode) mockCalls.push({ cmd: "host_resume", args: { tab: t.id, session_id: id, cwd: dir } });
+      else void resumeTab(t.id, dir, id);
+    }
+  }
+
+  /**
+   * Reprise `--resume` dans l'onglet `tabId` (actif ou rangé), sur un magasin
+   * neuf, sans toucher à sa saisie ni à son historique ↑↓.
+   */
+  async function resumeTab(tabId: number, path: string, id: string): Promise<void> {
+    const s = newStore();
+    const old = tabId === activeTab ? session : (tabs.find((t) => t.id === tabId)?.session ?? null);
+    if (tabId === activeTab) {
+      store = s;
+      session = null;
+      startError = null;
+      startFailed = null;
+    } else tabs = tabs.map((t) => (t.id === tabId ? { ...t, store: s, session: null, startError: null, startFailed: null } : t));
+    try {
+      const { started } = await resumeSession({ startSession, stopSession }, { current: old, cwd: path, sessionId: id, store: s });
+      if (s.status !== "Exited") updateTabOf(s, { session: started.session });
+    } catch (err) {
+      updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: id } });
+    }
+  }
+
+  // --- J17 : restauration des onglets après un redémarrage -----------------------
+
+  /** `LaunchInfo.restored` déjà appliqué dans ce processus (un rechargement ne le rejoue pas). */
+  function restoredApplied(): boolean {
+    try {
+      return sessionStorage.getItem(RESTORED_APPLIED_KEY) !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  function markRestoredApplied(): void {
+    try {
+      sessionStorage.setItem(RESTORED_APPLIED_KEY, "1");
+    } catch {
+      // Stockage refusé : un rechargement rouvrirait le même état, sans perte.
+    }
+  }
+
+  /**
+   * Rouvre les onglets de `restored` dans leur ordre, active le bon, remet
+   * saisies et historique ↑↓ (au lieu de l'ordre du démarrage). Les sessions
+   * rattachées (ou reprises par le nouvel hôte) retrouvent leur onglet ; les
+   * autres sont reprises par `--resume` (mode simulé : bouton « Réessayer ») ;
+   * un onglet sans session rouvre le sélecteur. Les sessions vivantes absentes
+   * de l'état suivent, à la fin. Rend vrai si des onglets ont été posés.
+   */
+  function applyRestored(restored: RestartState, live: SessionResync[], r: SessionRouter): boolean {
+    const plan = planRestore(restored, live);
+    if (plan.tabs.length === 0) return false;
+    const current = captureTab();
+    const pool = tabs.map((x) => (x.id === current.id ? current : x));
+    const keyOf = (t: Tab) => t.session ?? (mockMode && t.mockReady ? "mock-1" : null);
+    const used = new Set<number>();
+    const toResume: { id: number; cwd: string; sessionId: string }[] = [];
+    const ordered: Tab[] = plan.tabs.map((p) => {
+      if (p.live !== null) {
+        const have = pool.find((t) => !used.has(t.id) && t.kind === "conversation" && keyOf(t) === p.live);
+        if (have) {
+          used.add(have.id);
+          return { ...have, draft: p.draft, sent: [...p.sent] };
+        }
+        const s = r.get(p.live);
+        const info = r.info.get(p.live);
+        return blankTab(nextTabId++, {
+          store: s ?? newStore(),
+          session: p.live,
+          phase: "start",
+          cwd: info?.cwd ?? p.cwd ?? "",
+          draft: p.draft,
+          sent: [...p.sent],
+        });
+      }
+      if (p.resume) {
+        const t = blankTab(nextTabId++, { phase: "start", cwd: p.resume.cwd, draft: p.draft, sent: [...p.sent] });
+        if (mockMode)
+          t.startFailed = { path: p.resume.cwd, resumeId: p.resume.sessionId };
+        else toResume.push({ id: t.id, cwd: p.resume.cwd, sessionId: p.resume.sessionId });
+        return t;
+      }
+      return blankTab(nextTabId++, {
+        phase: p.cwd ? "sessions" : "projects",
+        projectPath: p.cwd,
+        draft: p.draft,
+        sent: [...p.sent],
+      });
+    });
+    // Sessions vivantes hors de l'état rendu (et l'onglet de démarrage s'il porte une session) : à la fin.
+    const rest = pool.filter((t) => !used.has(t.id) && (t.kind === "improve" || keyOf(t) !== null));
+    const all = [...ordered, ...rest];
+    const target = ordered[plan.active] ?? ordered[0];
+    tabs = all;
+    loadTab(target);
+    const ui = parseRestartUi(restored.ui);
+    if (ui) {
+      verbose = ui.verbose;
+      agentsOpen = ui.agentsOpen;
+      agentsDoneOpen = ui.agentsDoneOpen;
+      agentsWaitingOpen = ui.agentsWaitingOpen;
+      agentsRunningOpen = ui.agentsRunningOpen;
+      improveDismissed = ui.improveDismissed ?? improveDismissed;
+    }
+    for (const x of toResume) void resumeTab(x.id, x.cwd, x.sessionId);
+    return true;
+  }
 
   async function startImprove(request: string): Promise<void> {
     if (!request) {
@@ -957,6 +1247,8 @@
 
   /** Ligne d'envoi GitHub déjà écrite dans le fil de chaque amélioration. */
   const pushShown = new Map<string, string>();
+  /** J17 : ligne de l'envoi de `main` déjà écrite dans le fil de chaque amélioration. */
+  const mainShown = new Map<string, string>();
   /** Améliorations abandonnées à la fermeture de leur onglet : `improve_dismiss` à leur état final. */
   const dismissWhenFinal = new Set<string>();
 
@@ -984,6 +1276,12 @@
       if (line) {
         pushShown.set(st.id, line);
         (rs ?? tab.store).addPlain(line);
+      }
+      // J17 : issue de l'envoi de `main`, juste après la ligne de la branche.
+      const mainLine = mainPushLine(st, mainShown.get(st.id) ?? null);
+      if (mainLine) {
+        mainShown.set(st.id, mainLine);
+        (rs ?? tab.store).addPlain(mainLine);
       }
     } else if (booted && !isFinal(st.step) && st.id !== improveDismissed) {
       // Cycle lancé ailleurs, ou rechargé avant sa session : son onglet, sans le rendre actif.
@@ -1110,6 +1408,7 @@
   }
 
   function saveUi(): void {
+    if (restarting) return;
     try {
       saveUiSnapshot(snapshot());
     } catch {
@@ -1185,13 +1484,32 @@
     else startFailed = { path: main.cwd, resumeId: main.resumed_from };
   }
 
+  /** J17 : `LaunchInfo.restored` (mode simulé : `?restored=`, ou l'état laissé par un redémarrage simulé). */
+  async function launchRestored(): Promise<RestartState | null> {
+    if (mockMode) return mockSelfUpdate?.restored ?? null;
+    return (await launchInfo()).restored ?? null;
+  }
+
+  /** `get_launch_info`, lu une seule fois (restauration puis démarrage) ; relu après un échec. */
+  let launchInfoP: Promise<LaunchInfo> | null = null;
+  function launchInfo(): Promise<LaunchInfo> {
+    if (!launchInfoP) {
+      const p = getLaunchInfo();
+      launchInfoP = p;
+      p.catch(() => {
+        if (launchInfoP === p) launchInfoP = null;
+      });
+    }
+    return launchInfoP;
+  }
+
   /** Démarrage sans session rattachée (comportement d'avant J14). */
   async function startFresh(): Promise<void> {
     if (mockMode) {
       await startMock();
       return;
     }
-    const info = await getLaunchInfo();
+    const info = await launchInfo();
     launchError = info.launch_error;
     if (info.cwd_from_args) await startNew(info.cwd);
     else phase = "projects";
@@ -1280,6 +1598,19 @@
       mountError = `Reprise des sessions impossible : ${describeError(err)}. Aucune session n'a été lancée.`;
       return;
     }
+    // 1 bis. J17 : lancement après un redémarrage pour mise à jour du cœur
+    //    (`LaunchInfo.restored`) : onglets rouverts dans leur ordre, une seule
+    //    fois par processus (un rechargement de l'interface ne le rejoue pas).
+    let restoredTabs = false;
+    try {
+      const restored = await launchRestored();
+      if (restored && !restoredApplied()) {
+        restoredTabs = applyRestored(restored, live, r);
+        markRestoredApplied();
+      }
+    } catch (err) {
+      console.warn("onglets du redémarrage non rouverts", describeError(err));
+    }
     // 2. État de l'interface, puis signal « prêt » au watchdog du cœur, une
     //    fois le rattachement répondu, le rejeu fait et une image peinte.
     //    Un échec de `get_ui_info` seul n'empêche pas `ui_ready` : l'interface
@@ -1293,8 +1624,8 @@
     } catch (err) {
       console.warn("ui_ready", describeError(err));
     }
-    // 3. Sans session à reprendre : démarrage habituel.
-    if (!main) {
+    // 3. Sans session à reprendre (ni onglets rendus par un redémarrage) : démarrage habituel.
+    if (!main && !restoredTabs) {
       try {
         await startFresh();
         if (mockMode) restoreUi(saved);
@@ -1361,7 +1692,7 @@
     // Rien n'est écrit avant la fin du montage : un état à moitié rétabli
     // écraserait celui gardé par la page d'avant.
     const onHide = () => {
-      if (!booted) return;
+      if (!booted || restarting) return;
       if (saveTimer !== null) clearTimeout(saveTimer);
       saveTimer = null;
       saveUi();
@@ -1380,6 +1711,19 @@
         if (CONTRACT) ms.info.contract = CONTRACT;
         mockSelfUpdate = ms;
         su = ms;
+        // J17 : redémarrage simulé = nouvelle page, sans l'état de celle-ci
+        // (le `sessionStorage` du vrai processus ne survit pas au redémarrage).
+        ms.onRestart = () => {
+          restarting = true;
+          try {
+            sessionStorage.removeItem(UI_SNAPSHOT_KEY);
+            sessionStorage.removeItem(RESTORED_APPLIED_KEY);
+          } catch {
+            // Stockage refusé : la page suivante repart de l'état gardé.
+          }
+          location.reload();
+        };
+        mockHost = ms.host;
         // Accès e2e avant tout démarrage (échec du rattachement).
         (window as unknown as Record<string, unknown>).__orchSelfUpdate = ms;
       }
@@ -1698,10 +2042,22 @@
         version={noticeVersion(b.detail) ?? store.meta.version}
         onclose={() => prompt?.focus()}
       />
-    {:else}
+    {:else if !isHostNotice(b.code)}
       <div class="banner {b.level.toLowerCase()}">{b.message}</div>
     {/if}
   {/each}
+  {#if hostShown}
+    {@const hb = hostShown}
+    <!-- J17 : hôte des sessions arrêté (reprise proposée) ou incompatible. -->
+    <div class="banner error host" data-testid="host-banner" data-kind={hb.kind}>
+      <span>{hb.text}</span>
+      {#if hb.kind === "stopped"}
+        <button data-testid="host-resume" onclick={() => resumeAfterHostStop(hb.key)}>Reprendre</button>
+      {:else}
+        <button data-testid="host-dismiss" onclick={() => (hostDismissed = [...hostDismissed, hb.key])}>Fermer</button>
+      {/if}
+    </div>
+  {/if}
   <UiNotice uiHash={UI_HASH} {uiInfo} contract={CONTRACT} />
   {#if startError}
     <div class="banner error">{startError}</div>
@@ -1786,7 +2142,13 @@
             onpalettemove={movePalette}
             onpalettechoose={choosePalette}
           />
-          <StatusLine {store} />
+          <StatusLine
+            {store}
+            core={coreView}
+            {corePending}
+            {coreError}
+            oncore={(k) => void onCoreAction(k)}
+          />
         {/if}
       {/if}
     </div>
@@ -1865,6 +2227,19 @@
   .banner.error {
     color: var(--danger);
     background: var(--danger-bg);
+  }
+  .banner.host {
+    display: flex;
+    gap: 2ch;
+    align-items: baseline;
+  }
+  .banner.host button {
+    background: var(--t-bg);
+    color: var(--t-fg);
+    border: 1px solid var(--tree);
+    font: inherit;
+    padding: 0 1ch;
+    cursor: pointer;
   }
   footer {
     flex: 0 0 auto;

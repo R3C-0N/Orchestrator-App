@@ -21,6 +21,7 @@ import type { HistoryLoaded } from "./bindings/HistoryLoaded";
 import type { ImproveStatus } from "./bindings/ImproveStatus";
 import type { ImproveStep } from "./bindings/ImproveStep";
 import type { ImproveWaiting } from "./bindings/ImproveWaiting";
+import type { MainPushResult } from "./bindings/MainPushResult";
 import type { PushResult } from "./bindings/PushResult";
 import type { QuestionItem } from "./bindings/QuestionItem";
 import type { RestartState } from "./bindings/RestartState";
@@ -670,7 +671,89 @@ export type MockSelfUpdateOptions = {
   cancelDelayMs?: number;
   /** Worktrees `auto/…` non fusionnés trouvés au démarrage (`unmerged=<n>`) : notice en tête du premier cycle. */
   unmerged?: string[];
+  /** J17 : état de départ de la compilation du cœur (`core=…`, voir `MockCoreScenario`). */
+  core?: MockCoreScenario;
+  /** J17 : durée d'une compilation simulée (`coreMs=<ms>`, 3000 par défaut). */
+  coreBuildMs?: number;
+  /** J17 : délai avant « Redémarrer quand même » (`force=<ms>`, 10 min par défaut comme le cœur). */
+  forceAfterMs?: number;
+  /** J17 : état rendu par un redémarrage (`restored=…`, `LaunchInfo.restored`). */
+  restored?: RestartState;
+  /** J17 : issue de l'envoi de `main` après celui de la branche (`main=pushed|rejected|failed`). */
+  mainPush?: MockMainPushOutcome;
+  /** J17 : signal de l'hôte des sessions à afficher (`host=stopped|incompatible`). */
+  host?: "stopped" | "incompatible";
 };
+
+/**
+ * J17 : scénarios de la compilation du cœur (`?core=`) :
+ * - `building` : compilation en cours (depuis 65 s), prête après `coreBuildMs`
+ *   (rattachement possible) ;
+ * - `ready` : prête, rattachement (`reattach: true`) ;
+ * - `ready_fallback` : prête, hôte modifié (`reattach: false`) : « Redémarrer
+ *   au repos » passe par `waiting_idle` ;
+ * - `waiting` : déjà en attente du repos (depuis maintenant) ;
+ * - `failed` : échec (`MOCK_CORE_FAIL`) ; « Réessayer » relance une compilation.
+ */
+export type MockCoreScenario = "building" | "ready" | "ready_fallback" | "waiting" | "failed";
+
+export type MockMainPushOutcome = "pushed" | "rejected" | "failed";
+
+/** Raison d'une compilation du cœur simulée en échec. */
+export const MOCK_CORE_FAIL = "cargo build : error[E0425] dans src-tauri/src/host/client.rs (simulé)";
+/** Commit du cœur simulé. */
+export const MOCK_CORE_COMMIT = "c0ffee1234567890";
+/** Raison d'un envoi de `main` refusé (simulé). */
+export const MOCK_MAIN_REJECTED = "main distant a divergé";
+
+/**
+ * Session principale vivante simulée de clé `key` (comme `mockLiveSessions`,
+ * renommée), pour la restauration des onglets (`restored=`).
+ */
+export function mockMainSession(key: string, cwd: string, rows: number, sessionId: string | null, seed = 15): SessionResync {
+  const base = mockLiveSessions(rows, 0, seed)[0];
+  const events = base.events.map((e) => {
+    const x = { ...e, session: key } as CoreEvent;
+    if (x.kind === "starting") return { ...x, cwd } as CoreEvent;
+    if (x.kind === "init" && sessionId) return { ...x, session_id: sessionId } as CoreEvent;
+    return x;
+  });
+  return { ...base, session: key, cwd, resumed_from: sessionId, events };
+}
+
+/**
+ * État rendu par un redémarrage simulé (`?restored=`) : `demo` (ou `1`) donne
+ * trois conversations dans l'ordre `mock-2`, `mock-1`, `mock-3`, la troisième
+ * active, chacune avec sa saisie et son historique ↑↓ ; sinon un
+ * `RestartState` en JSON.
+ */
+export function mockRestored(spec: string): RestartState | null {
+  if (spec === "" || spec === "1" || spec === "demo") {
+    return {
+      tabs: [
+        { session: "mock-2", cli_session_id: "22222222-2222-4222-8222-222222222222", cwd: "C:\\projet-b", draft: "brouillon B", sent: ["envoi b1", "envoi b2"] },
+        { session: "mock-1", cli_session_id: "11111111-2222-4333-8444-555555555555", cwd: "C:\\projet", draft: "brouillon A", sent: ["envoi a1"] },
+        { session: "mock-3", cli_session_id: "33333333-3333-4333-8333-333333333333", cwd: "C:\\projet-c", draft: "brouillon C", sent: [] },
+      ],
+      active: 2,
+      ui: JSON.stringify({ v: 1, verbose: false, agentsDoneOpen: true, agentsWaitingOpen: true, agentsRunningOpen: true, agentsOpen: [], improveDismissed: null }),
+    };
+  }
+  try {
+    const v = JSON.parse(spec) as RestartState;
+    return v && Array.isArray(v.tabs) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Sessions vivantes d'un état rendu : une par onglet qui a une clé (`mock-1` en dernier : c'est elle que `MockCore` anime). */
+export function mockRestoredLive(state: RestartState, rows = 8): SessionResync[] {
+  const out = state.tabs
+    .filter((t) => t.session !== null)
+    .map((t, i) => mockMainSession(t.session!, t.cwd ?? "C:\\projet", rows, t.cli_session_id, 15 + i));
+  return [...out.filter((r) => r.session !== SESSION), ...out.filter((r) => r.session === SESSION)];
+}
 
 /** Détail d'un échec définitif simulé (issue `failed`, après les tests ; rien n'est renvoyé à la session). */
 export const MOCK_FAIL_DETAIL = "npm ci : registre npm injoignable (simulé)";
@@ -826,6 +909,12 @@ export function mockLiveSessions(rows: number, historyRows = 0, seed = 15): Sess
  * rattachements échouent), `step=<ms>` (durée d'une étape et d'un tour),
  * `cancel=<ms>` (délai entre `improve_cancel` et l'état `cancelled`),
  * `unmerged=<n>` (worktrees `auto/…` non fusionnés signalés au premier cycle).
+ * J17 : `core=building|ready|ready_fallback|waiting|failed` (compilation du
+ * cœur, `MockCoreScenario`), `coreMs=<ms>` (durée d'une compilation),
+ * `force=<ms>` (délai avant « Redémarrer quand même »), `restored=demo|<json>`
+ * (`LaunchInfo.restored`, avec les sessions vivantes de ses onglets),
+ * `main=pushed|rejected|failed` (envoi de `main`, avec `push=pushed`),
+ * `host=stopped|incompatible` (bandeau de l'hôte).
  */
 export function mockSelfUpdateFromUrl(search: string): MockSelfUpdateOptions & { stepMs?: number } {
   const p = new URLSearchParams(search);
@@ -856,8 +945,34 @@ export function mockSelfUpdateFromUrl(search: string): MockSelfUpdateOptions & {
   if (Number.isFinite(cancel) && cancel > 0) out.cancelDelayMs = cancel;
   const step = p.get("step");
   if (step !== null && step !== "" && Number.isFinite(Number(step))) out.stepMs = Number(step);
+  // J17 : compilation du cœur, redémarrage, restauration, envoi de `main`, hôte.
+  const core = p.get("core");
+  if (core === "building" || core === "ready" || core === "ready_fallback" || core === "waiting" || core === "failed")
+    out.core = core;
+  const coreMs = Number(p.get("coreMs"));
+  if (p.get("coreMs") !== null && Number.isFinite(coreMs) && coreMs >= 0) out.coreBuildMs = coreMs;
+  const force = Number(p.get("force"));
+  if (p.get("force") !== null && Number.isFinite(force) && force >= 0) out.forceAfterMs = force;
+  const restored = p.get("restored");
+  if (restored !== null) {
+    const r = mockRestored(restored);
+    if (r) {
+      out.restored = r;
+      out.live = [...mockRestoredLive(r), ...(out.live ?? []).filter((x) => x.role !== "main")];
+    }
+  }
+  const main = p.get("main");
+  if (main === "pushed" || main === "rejected" || main === "failed") out.mainPush = main;
+  const host = p.get("host");
+  if (host === "stopped" || host === "incompatible") out.host = host;
   return out;
 }
+
+/**
+ * Clé du `sessionStorage` où le redémarrage simulé laisse l'état préparé
+ * (`prepare_restart`) à la page suivante, comme `restart.json` du cœur.
+ */
+export const MOCK_RESTART_KEY = "orchestrator.mock.restart.v1";
 
 /** Étapes finales d'un cycle (plus de tour ni de contrôle ; `improve_dismiss` permis). */
 const FINAL_STEPS: ReadonlySet<ImproveStep> = new Set([
@@ -969,6 +1084,22 @@ export class MockSelfUpdate {
   attachFail: number;
   cancelDelayMs: number;
   unmerged: string[] | null;
+  /** J17 : `LaunchInfo.restored` de ce lancement simulé (`restored=`, ou état laissé par `restartNow`). */
+  restored: RestartState | null;
+  /** J17 : dernier état confié par `prepareRestart`. */
+  restartState: RestartState | null = null;
+  /** J17 : signal de l'hôte des sessions (`host=`), lu par l'app au montage. */
+  host: "stopped" | "incompatible" | null;
+  mainPush: MockMainPushOutcome | null;
+  coreBuildMs: number;
+  forceAfterMs: number;
+  /**
+   * J17 : relance simulée, appelée par `restartNow` une fois l'état
+   * `installing` publié (l'app y recharge la page avec l'état préparé) ;
+   * `null` : rien (tests unitaires).
+   */
+  onRestart: ((state: RestartState | null) => void) | null = null;
+  #coreTimers: ReturnType<typeof setTimeout>[] = [];
   #timers: ReturnType<typeof setTimeout>[] = [];
   #n = 0;
   #cycle: MockCycle | null = null;
@@ -989,8 +1120,92 @@ export class MockSelfUpdate {
     this.cancelDelayMs = opts.cancelDelayMs ?? 0;
     this.unmerged = opts.unmerged ?? null;
     if (opts.repo) this.info.repo = opts.repo;
+    this.restored = opts.restored ?? null;
+    this.host = opts.host ?? null;
+    this.mainPush = opts.mainPush ?? null;
+    this.coreBuildMs = opts.coreBuildMs ?? 3000;
+    this.forceAfterMs = opts.forceAfterMs ?? 600_000;
     this.#storage = mockStorage();
     this.#restore();
+    // Page relancée par un redémarrage simulé : l'état préparé remplace
+    // `restored=` et la compilation est finie (le nouveau cœur tourne).
+    const relaunched = this.#takeRestart();
+    if (relaunched) {
+      this.restored = relaunched;
+      this.info.restart_required = null;
+      this.live = [...mockRestoredLive(relaunched), ...this.live.filter((x) => x.role !== "main")];
+    } else if (opts.core) this.#coreScenario(opts.core);
+  }
+
+  // --- J17 : compilation du cœur et redémarrage simulés ------------------------
+
+  #core(s: CoreUpdateStatus): CoreUpdateStatus {
+    this.info.core_update = s;
+    return structuredClone(s);
+  }
+
+  #coreAfter(ms: number, fn: () => void): void {
+    this.#coreTimers.push(setTimeout(fn, ms));
+  }
+
+  #coreScenario(sc: MockCoreScenario): void {
+    const commit = MOCK_CORE_COMMIT;
+    const now = Date.now();
+    switch (sc) {
+      case "building":
+        this.#core({ state: "building", commit, since: now - 65_000 });
+        this.#coreAfter(this.coreBuildMs, () => this.#core({ state: "ready", commit, reattach: true }));
+        break;
+      case "ready":
+        this.#core({ state: "ready", commit, reattach: true });
+        break;
+      case "ready_fallback":
+        this.#core({ state: "ready", commit, reattach: false });
+        break;
+      case "waiting":
+        this.#core({ state: "waiting_idle", commit, since: now, force_after_ms: this.forceAfterMs });
+        break;
+      case "failed":
+        this.#core({ state: "failed", commit, reason: MOCK_CORE_FAIL });
+        break;
+    }
+  }
+
+  /** Compilation lancée après une « relance requise » : prête après `coreBuildMs`. */
+  #coreBuild(commit: string, reattach = true): CoreUpdateStatus {
+    const s = this.#core({ state: "building", commit, since: Date.now() });
+    this.#coreAfter(this.coreBuildMs, () => {
+      if (this.info.core_update.state === "building") this.#core({ state: "ready", commit, reattach });
+    });
+    return s;
+  }
+
+  #takeRestart(): RestartState | null {
+    const st = this.#storage;
+    if (!st) return null;
+    try {
+      const raw = st.getItem(MOCK_RESTART_KEY);
+      if (raw === null) return null;
+      st.removeItem(MOCK_RESTART_KEY);
+      return JSON.parse(raw) as RestartState;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Relance : `installing`, puis `onRestart` (la page suivante relit l'état par `MOCK_RESTART_KEY`). */
+  #install(commit: string): CoreUpdateStatus {
+    const s = this.#core({ state: "installing", commit });
+    const state = this.restartState;
+    this.#coreAfter(200, () => {
+      try {
+        this.#storage?.setItem(MOCK_RESTART_KEY, JSON.stringify(state));
+      } catch {
+        // Stockage refusé : la page suivante n'aura pas d'état rendu.
+      }
+      this.onRestart?.(state);
+    });
+    return s;
   }
 
   /** Cycle en cours ou dernier cycle (lecture seule, pour les tests). */
@@ -1217,25 +1432,59 @@ export class MockSelfUpdate {
     return this.getUiInfo();
   }
 
-  // --- J17 : redémarrage pour mise à jour du cœur (étape 0 : ébauches) -------
+  // --- J17 : redémarrage pour mise à jour du cœur ------------------------------
+
+  /** Plafond du cœur : 1 Mo de JSON (`restart.json`). */
+  static readonly RESTART_MAX_BYTES = 1_000_000;
 
   prepareRestart(state: RestartState): Promise<void> {
     this.calls.push({ cmd: "prepare_restart", args: { state } });
-    return Promise.reject({ kind: "not_implemented", message: "prepare_restart (J17)" });
+    const size = new TextEncoder().encode(JSON.stringify(state)).length;
+    if (size > MockSelfUpdate.RESTART_MAX_BYTES)
+      return Promise.reject({ kind: "invalid_argument", message: `état de redémarrage trop gros (${size} octets)` });
+    if (state.active < 0 || (state.tabs.length > 0 && state.active >= state.tabs.length))
+      return Promise.reject({ kind: "invalid_argument", message: "onglet actif hors de la liste" });
+    this.restartState = structuredClone(state);
+    return Promise.resolve();
   }
 
+  /**
+   * `ready` avec rattachement, ou `force` : relance (`installing`). `ready`
+   * sans rattachement : attente du repos (`waiting_idle`, le simulé n'y
+   * arrive jamais seul : seul `force` après `forceAfterMs` relance).
+   * Refus si rien n'est prêt, si `force` arrive trop tôt, ou sans
+   * `prepareRestart` préalable.
+   */
   restartNow(force: boolean): Promise<CoreUpdateStatus> {
     this.calls.push({ cmd: "restart_now", args: { force } });
-    return Promise.reject({ kind: "not_implemented", message: "restart_now (J17)" });
+    const s = this.info.core_update;
+    if (!this.restartState) return Promise.reject({ kind: "invalid_state", message: "prepare_restart n'a pas été appelé" });
+    if (s.state === "ready") {
+      if (s.reattach || force) return Promise.resolve(this.#install(s.commit));
+      return Promise.resolve(
+        this.#core({ state: "waiting_idle", commit: s.commit, since: Date.now(), force_after_ms: this.forceAfterMs }),
+      );
+    }
+    if (s.state === "waiting_idle") {
+      if (!force) return Promise.resolve(structuredClone(s));
+      if (Date.now() - s.since < s.force_after_ms)
+        return Promise.reject({ kind: "invalid_state", message: "forçage avant le délai de 10 min" });
+      return Promise.resolve(this.#install(s.commit));
+    }
+    return Promise.reject({ kind: "invalid_state", message: `aucun cœur prêt (${s.state})` });
   }
 
   coreBuildRetry(): Promise<CoreUpdateStatus> {
     this.calls.push({ cmd: "core_build_retry", args: {} });
-    return Promise.reject({ kind: "not_implemented", message: "core_build_retry (J17)" });
+    const s = this.info.core_update;
+    if (s.state !== "failed") return Promise.reject({ kind: "invalid_state", message: `rien à relancer (${s.state})` });
+    return Promise.resolve(this.#coreBuild(s.commit));
   }
 
   dispose(): void {
     this.#clearTimers();
+    this.#coreTimers.forEach(clearTimeout);
+    this.#coreTimers = [];
     this.#listeners.clear();
   }
 
@@ -1536,6 +1785,8 @@ export class MockSelfUpdate {
       this.#set({ step: "restart_required", detail: null });
       this.#note("Info", "improve.restart_required", `✓ Fusionné ${c.commit} : relance requise (src-tauri/ modifié)`);
       this.#push();
+      // J17 : compilation du cœur en arrière-plan, prête après `coreBuildMs`.
+      if (c.commit) this.#coreBuild(c.commit);
       return;
     }
     this.#set({ step: "building", detail: null });
@@ -1574,10 +1825,24 @@ export class MockSelfUpdate {
       this.#set({
         push:
           outcome === "pushed"
-            ? { state: "pushed", branch, main: null }
+            ? { state: "pushed", branch, main: this.#mainResult(c.commit) }
             : { state: "failed", branch, reason: MOCK_PUSH_FAIL },
       });
     });
+  }
+
+  /** J17 : envoi de `main` après la branche (`main=` ; absent : `null`, comme avant J17). */
+  #mainResult(commit: string | null): MainPushResult | null {
+    switch (this.mainPush) {
+      case "pushed":
+        return { state: "pushed", commit: commit ?? "mock000" };
+      case "rejected":
+        return { state: "rejected", reason: MOCK_MAIN_REJECTED };
+      case "failed":
+        return { state: "failed", reason: MOCK_PUSH_FAIL };
+      default:
+        return null;
+    }
   }
 
   // --- état gardé à travers un rechargement (mode simulé seulement) ----------

@@ -12,9 +12,26 @@
   //
   // J15 (maquette) : le hash de l'interface passe dans la barre d'état et ses
   // écarts dans un bandeau en haut (`UiNotice`).
+  // J17 : à droite, la compilation du cœur et le bouton de redémarrage
+  // (`RestartControl`), seulement quand `core_update` n'est pas au repos.
   import type { SessionStore } from "../state/session.svelte";
+  import type { CoreUpdateView, RestartAction } from "../state/restart";
+  import RestartControl from "./RestartControl.svelte";
 
-  let { store }: { store: SessionStore } = $props();
+  let {
+    store,
+    core = null,
+    corePending = false,
+    coreError = null,
+    oncore = () => {},
+  }: {
+    store: SessionStore;
+    /** J17 : ce qu'il faut montrer de `UiInfo.core_update` (`null` au repos). */
+    core?: CoreUpdateView | null;
+    corePending?: boolean;
+    coreError?: string | null;
+    oncore?: (kind: RestartAction) => void;
+  } = $props();
 
   /**
    * Libellé et couleur de chaque mode (seul `auto` est mesuré ; les autres
@@ -37,6 +54,11 @@
   {:else}
     <span class="dim">? for shortcuts</span>
   {/if}
+  {#if core}
+    <span class="right">
+      <RestartControl view={core} pending={corePending} error={coreError} onaction={oncore} />
+    </span>
+  {/if}
 </div>
 
 <style>
@@ -44,6 +66,13 @@
     display: flex;
     padding: 8px 1ch 8px 30px;
     white-space: pre;
+    overflow: hidden;
+  }
+  .right {
+    margin-left: auto;
+    padding-left: 2ch;
+    min-width: 0;
+    display: flex;
     overflow: hidden;
   }
 </style>

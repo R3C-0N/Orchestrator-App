@@ -64,8 +64,8 @@ export function bannerText(s: ImproveStatus, repoPath: string | null): string {
     case "restart_required":
       return (
         `Relance requise : le cœur Rust a changé (commit${commit || " ?"} fusionné, non activé). ` +
-        `Recompiler avec \`npm run tauri build\` dans le clone${repoPath ? ` (${repoPath})` : ""}, ` +
-        `réinstaller puis relancer l'app : la session sera reprise.`
+        `Le cœur est compilé en arrière-plan depuis le clone${repoPath ? ` (${repoPath})` : ""} ; ` +
+        `« Redémarrer » paraît dans la ligne d'état quand il est prêt, et les onglets sont rouverts.`
       );
     case "failed":
       return `Échec de l'amélioration${s.detail ? ` : ${s.detail}` : ""}. Branche ${s.branch} laissée non fusionnée.`;
@@ -243,6 +243,31 @@ export const CLOSE_REFUSED_TEXT = "Fermeture impossible pendant la bascule vers 
  */
 export function pushLine(s: ImproveStatus, last: string | null): string | null {
   const text = pushText(s);
+  return text !== null && text !== last ? text : null;
+}
+
+/**
+ * J17 : envoi de `main` du clone après celui de la branche (propriétaire
+ * seulement), en ligne du fil à côté de celle de la branche ; `null` tant
+ * qu'il n'y a pas d'issue (`PushResult.pushed.main` absent).
+ */
+export function mainPushText(s: ImproveStatus): string | null {
+  const p = s.push;
+  if (!p || p.state !== "pushed" || !p.main) return null;
+  const m = p.main;
+  switch (m.state) {
+    case "pushed":
+      return `main poussé sur GitHub : ${m.commit.slice(0, 7)}`;
+    case "rejected":
+      return `main non poussé : ${m.reason} (branche ${p.branch} poussée ; jamais en force)`;
+    case "failed":
+      return `main : envoi échoué : ${m.reason} (nouvel essai au prochain cycle)`;
+  }
+}
+
+/** Ligne `main` à ajouter au fil, si elle a changé depuis `last`. */
+export function mainPushLine(s: ImproveStatus, last: string | null): string | null {
+  const text = mainPushText(s);
   return text !== null && text !== last ? text : null;
 }
 

@@ -1,5 +1,6 @@
 // J14, étape 0 : commandes d'auto-amélioration simulées (`MockSelfUpdate`),
 // conformes au contrat, pour travailler sur l'interface sans le cœur.
+// J17 : compilation du cœur, redémarrage, restauration et envoi de `main` simulés.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ImproveStatus } from "../../src/lib/core/bindings/ImproveStatus";
 import {
@@ -162,5 +163,104 @@ describe("textes de l'amélioration (state/improve.ts, ex-bandeau)", () => {
     await expect(m.attachSessions()).rejects.toMatchObject({ kind: "internal" });
     await expect(m.attachSessions()).rejects.toMatchObject({ kind: "internal" });
     expect(await m.attachSessions()).toEqual([]);
+  });
+});
+
+describe("J17 : compilation du cœur et redémarrage simulés", () => {
+  const state = {
+    tabs: [{ session: "mock-1", cli_session_id: "s1", cwd: "C:\projet", draft: "d", sent: [] }],
+    active: 0,
+    ui: "{}",
+  };
+
+  it("scénarios lus dans l'URL ; `restored=demo` donne les sessions vivantes de ses onglets", async () => {
+    const { mockRestored } = await import("../../src/lib/core/mock");
+    const o = mockSelfUpdateFromUrl("?mock=demo&core=ready_fallback&coreMs=50&force=10&restored=demo&main=rejected&host=stopped");
+    expect(o).toMatchObject({ core: "ready_fallback", coreBuildMs: 50, forceAfterMs: 10, mainPush: "rejected", host: "stopped" });
+    expect(o.restored).toEqual(mockRestored("demo"));
+    // `mock-1` (animée par `MockCore`) en dernier : c'est elle que l'app affiche d'abord.
+    expect(o.live?.map((r) => r.session)).toEqual(["mock-2", "mock-3", "mock-1"]);
+    expect(o.live?.every((r) => r.events.every((e) => e.session === r.session))).toBe(true);
+    expect(mockSelfUpdateFromUrl(`?restored=${encodeURIComponent(JSON.stringify(state))}`).restored).toEqual(state);
+    expect(mockSelfUpdateFromUrl("?restored=%7Bpas").restored).toBeUndefined();
+    expect(mockSelfUpdateFromUrl("?core=autre").core).toBeUndefined();
+  });
+
+  it("compilation, puis « Redémarrer » : `prepare_restart` exigé, puis `installing` et relance", async () => {
+    vi.useFakeTimers();
+    const m = new MockSelfUpdate(() => {}, 100, { core: "building", coreBuildMs: 1000 });
+    const relaunched: unknown[] = [];
+    m.onRestart = (s) => relaunched.push(s);
+    expect((await m.getUiInfo()).core_update.state).toBe("building");
+    await expect(m.restartNow(false)).rejects.toMatchObject({ kind: "invalid_state" });
+    vi.advanceTimersByTime(1000);
+    expect((await m.getUiInfo()).core_update).toMatchObject({ state: "ready", reattach: true });
+    await expect(m.restartNow(false)).rejects.toMatchObject({ message: expect.stringContaining("prepare_restart") });
+    await m.prepareRestart(state);
+    expect(await m.restartNow(false)).toMatchObject({ state: "installing" });
+    vi.advanceTimersByTime(500);
+    expect(relaunched).toEqual([state]);
+    expect(m.calls.map((c) => c.cmd)).toEqual(["restart_now", "restart_now", "prepare_restart", "restart_now"]);
+  });
+
+  it("hôte modifié : attente du repos, forçage refusé avant le délai, accepté après", async () => {
+    vi.useFakeTimers();
+    const m = new MockSelfUpdate(() => {}, 100, { core: "ready_fallback", forceAfterMs: 5000 });
+    await m.prepareRestart(state);
+    const w = await m.restartNow(false);
+    expect(w).toMatchObject({ state: "waiting_idle", force_after_ms: 5000 });
+    expect(await m.restartNow(false)).toMatchObject({ state: "waiting_idle" });
+    await expect(m.restartNow(true)).rejects.toMatchObject({ kind: "invalid_state" });
+    vi.advanceTimersByTime(5000);
+    expect(await m.restartNow(true)).toMatchObject({ state: "installing" });
+  });
+
+  it("échec : « Réessayer » relance une compilation ; refusé hors échec", async () => {
+    vi.useFakeTimers();
+    const { MOCK_CORE_FAIL } = await import("../../src/lib/core/mock");
+    const m = new MockSelfUpdate(() => {}, 100, { core: "failed", coreBuildMs: 200 });
+    expect((await m.getUiInfo()).core_update).toMatchObject({ state: "failed", reason: MOCK_CORE_FAIL });
+    expect(await m.coreBuildRetry()).toMatchObject({ state: "building" });
+    await expect(m.coreBuildRetry()).rejects.toMatchObject({ kind: "invalid_state" });
+    vi.advanceTimersByTime(200);
+    expect((await m.getUiInfo()).core_update.state).toBe("ready");
+  });
+
+  it("`prepare_restart` : plafond de 1 Mo et onglet actif vérifiés", async () => {
+    const m = new MockSelfUpdate();
+    await expect(m.prepareRestart({ ...state, ui: "x".repeat(1_000_001) })).rejects.toMatchObject({ kind: "invalid_argument" });
+    await expect(m.prepareRestart({ ...state, active: 3 })).rejects.toMatchObject({ kind: "invalid_argument" });
+    await m.prepareRestart(state);
+    expect(m.restartState).toEqual(state);
+  });
+
+  it("relance requise : le cœur est compilé en arrière-plan, puis prêt", async () => {
+    vi.useFakeTimers();
+    const m = new MockSelfUpdate(() => {}, 100, { outcome: "restart_required", coreBuildMs: 5000 });
+    await m.improveStart("cœur");
+    vi.advanceTimersByTime(1000);
+    const info = await m.getUiInfo();
+    expect(info.restart_required).not.toBeNull();
+    expect(info.core_update).toMatchObject({ state: "building", commit: info.restart_required });
+    vi.advanceTimersByTime(5000);
+    expect((await m.getUiInfo()).core_update).toMatchObject({ state: "ready", reattach: true });
+  });
+
+  it("envoi de `main` après la branche (`main=`)", async () => {
+    vi.useFakeTimers();
+    for (const [main, expected] of [
+      ["pushed", { state: "pushed" }],
+      ["rejected", { state: "rejected", reason: "main distant a divergé" }],
+      ["failed", { state: "failed", reason: MOCK_PUSH_FAIL }],
+    ] as const) {
+      const m = new MockSelfUpdate(() => {}, 100, mockSelfUpdateFromUrl(`?push=pushed&main=${main}`));
+      const seen: ImproveStatus[] = [];
+      await m.onImproveStatus((s) => seen.push(s));
+      await m.improveStart("y");
+      vi.advanceTimersByTime(2000);
+      const p = seen.at(-1)!.push;
+      expect(p?.state).toBe("pushed");
+      expect(p && p.state === "pushed" ? p.main : null).toMatchObject(expected);
+    }
   });
 });
