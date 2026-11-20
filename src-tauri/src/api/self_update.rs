@@ -17,6 +17,11 @@
 //!   contrat vérifiée avant d'activer, signal « prêt » attendu, nettoyage).
 //! - [`LockingToolchain`] : la toolchain npm réelle, avec le verrou de build
 //!   `UiHost::build_lock` tenu pendant le `vite build`.
+//! - J17 (étape C) : [`CoreUpdate`], compilation du cœur en arrière-plan
+//!   après une « relance requise » (`selfupdate::corebuild`), reprise au
+//!   démarrage, `UiInfo::core_update`, commandes `prepare_restart`,
+//!   `restart_now` et `core_build_retry` ; [`take_restored`] pour
+//!   `LaunchInfo::restored` (branché par l'étape F).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
+use super::backend::SessionBackend;
 use super::commands::AppState;
 use super::events::NoticeLevel;
 use super::types::{
@@ -34,6 +40,9 @@ use super::types::{
 use crate::process::locate::{display_path, locate_claude};
 use crate::process::spawn::LaunchOptions;
 use crate::process::supervisor::SessionConfig;
+use crate::selfupdate::corebuild::{
+    self, CorePaths, CoreUpdater, HostIdentity, RestartHost, TauriBuilder,
+};
 use crate::selfupdate::pipeline::{self, NpmToolchain, Toolchain};
 use crate::selfupdate::{
     BoxFut, ImproveOutcome, ImproveRequest, Pipeline, PipelineHost, RepoConfig, SelfUpdate,
@@ -404,6 +413,10 @@ fn publish<R: Runtime>(app: &AppHandle<R>, st: ImproveStatus) {
     let su = app.state::<SelfUpdate>();
     if st.step == ImproveStep::RestartRequired {
         *su.restart_required.lock().unwrap() = st.commit.clone();
+        // J17 : compilation du cœur en arrière-plan.
+        if let (Some(core), Some(commit)) = (app.try_state::<CoreUpdate>(), &st.commit) {
+            core.0.request(commit);
+        }
     }
     *su.current.lock().unwrap() = Some(st.clone());
     tracing::info!(id = %st.id, step = ?st.step, detail = ?st.detail, "amélioration");
@@ -803,6 +816,8 @@ pub fn setup<R: Runtime>(app: &AppHandle<R>) {
             .with_dirs(data.join("work"), ui_root),
     );
     let startup_notice: Arc<Mutex<Option<Vec<String>>>> = Arc::default();
+    let core = core_updater(app, CorePaths::new(data.clone(), config.dir.clone()));
+    app.manage(CoreUpdate(core.clone()));
     app.manage(Improver {
         pipeline: pipeline.clone(),
         running: Arc::default(),
@@ -848,6 +863,15 @@ pub fn setup<R: Runtime>(app: &AppHandle<R>) {
             }
         }
         *app.state::<SelfUpdate>().repo.lock().unwrap() = status;
+        // J17 : compilation du cœur inachevée reprise, exe prêt retrouvé
+        // (« relance requise » gardée d'une session à l'autre).
+        if let Some(commit) = core.resume().await {
+            let su = app.state::<SelfUpdate>();
+            let mut pending = su.restart_required.lock().unwrap();
+            if pending.is_none() {
+                *pending = Some(commit);
+            }
+        }
         if ready {
             let n = pipeline.cleanup_merged().await;
             if n > 0 {
@@ -862,7 +886,12 @@ pub fn setup<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-fn ui_info(ui: &UiHost, su: &SelfUpdate, improver: Option<&Improver>) -> UiInfo {
+fn ui_info(
+    ui: &UiHost,
+    su: &SelfUpdate,
+    improver: Option<&Improver>,
+    core_update: CoreUpdateStatus,
+) -> UiInfo {
     let active = ui.active();
     UiInfo {
         source: active.source,
@@ -876,34 +905,139 @@ fn ui_info(ui: &UiHost, su: &SelfUpdate, improver: Option<&Improver>) -> UiInfo 
         push: improver
             .map(|i| i.pipeline.push_status())
             .unwrap_or(PushStatus::Off),
-        // J17 (étape 0) : compilation en arrière-plan pas encore branchée.
-        core_update: CoreUpdateStatus::Idle,
+        core_update,
     }
 }
 
+/// J17 : compilation du cœur et redémarrage, gérés par Tauri.
+pub struct CoreUpdate(pub Arc<CoreUpdater>);
+
+/// État de la compilation du cœur (`Idle` si non géré).
+fn core_status<R: Runtime>(app: &AppHandle<R>) -> CoreUpdateStatus {
+    app.try_state::<CoreUpdate>()
+        .map_or(CoreUpdateStatus::Idle, |c| c.0.status())
+}
+
+/// Hôte de redémarrage par défaut, tant que le client de l'hôte de sessions
+/// n'est pas branché (étape F, [`CoreUpdater::set_host`]) : sessions dans
+/// l'app (repos lu sur `AppState`), aucun hôte (donc repli), pas de lanceur
+/// (`RunUpdate` refusé : état `Failed` avec la raison).
+struct LocalRestartHost<R: Runtime> {
+    app: AppHandle<R>,
+}
+
+impl<R: Runtime> RestartHost for LocalRestartHost<R> {
+    fn identity(&self) -> Option<HostIdentity> {
+        None
+    }
+
+    fn all_idle(&self) -> BoxFut<'_, Result<bool, CoreError>> {
+        Box::pin(async move {
+            let state = self.app.state::<AppState>();
+            SessionBackend::all_idle(&*state).await
+        })
+    }
+
+    fn hold_for_restart(&self, _within: Duration) -> BoxFut<'_, Result<(), CoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn run_update(
+        &self,
+        _update: crate::host::proto::RunUpdate,
+    ) -> BoxFut<'_, Result<(), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "hôte de sessions indisponible : pas de lanceur pour remplacer l'exe".into(),
+            ))
+        })
+    }
+}
+
+/// [`CoreUpdater`] de l'app : `tauri build` réel, hôte local par défaut,
+/// fermeture de l'app après un `RunUpdate` accepté (l'hôte attend la fin de
+/// ce processus pour remplacer l'exe).
+fn core_updater<R: Runtime>(app: &AppHandle<R>, paths: CorePaths) -> Arc<CoreUpdater> {
+    let core = Arc::new(CoreUpdater::new(paths, Arc::new(TauriBuilder::default())));
+    core.set_host(Arc::new(LocalRestartHost { app: app.clone() }));
+    let handle = app.clone();
+    core.set_on_installing(Arc::new(move || {
+        let handle = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            // Laisse partir la réponse de `restart_now`.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tracing::info!("fermeture de l'app pour la mise à jour du cœur");
+            handle.exit(0);
+        });
+    }));
+    core
+}
+
+/// J17 : état des onglets rendu par un redémarrage pour mise à jour
+/// (`--restored <id>` dans `args`, `restart.json` de moins de 15 min, effacé
+/// à la lecture), pour `LaunchInfo::restored`. `None` au lancement normal.
+/// À appeler une fois au lancement (étape F : `lib.rs`, avant
+/// `AppState::with_launch`).
+pub fn take_restored<I: IntoIterator<Item = String>>(args: I) -> Option<RestartState> {
+    let id = corebuild::restored_arg(args)?;
+    let data = crate::selfupdate::data_dir()?;
+    let state = corebuild::take_restart(
+        &data.join(corebuild::RESTART_FILE),
+        &id,
+        corebuild::now_ms(),
+    );
+    tracing::info!(
+        id,
+        restored = state.is_some(),
+        "lancement après une mise à jour du cœur"
+    );
+    state
+}
+
 /// J17 : l'interface confie son état (onglets, saisies) avant un
-/// redémarrage ; rendu par `LaunchInfo::restored` au lancement suivant.
-/// Étape 0 : provisoire (`NotImplemented`).
+/// redémarrage : écrit dans `%LOCALAPPDATA%\orchestrator\restart.json`
+/// (au plus 1 Mo), rendu par `LaunchInfo::restored` au lancement suivant
+/// ([`take_restored`]).
 #[tauri::command(rename_all = "snake_case")]
 pub fn prepare_restart(state: RestartState) -> Result<(), CoreError> {
-    let _ = state;
-    Err(CoreError::NotImplemented("prepare_restart (J17)".into()))
+    let data = crate::selfupdate::data_dir()
+        .ok_or_else(|| CoreError::Io("dossier de données introuvable (LOCALAPPDATA)".into()))?;
+    let id = corebuild::write_restart(
+        &data.join(corebuild::RESTART_FILE),
+        &state,
+        corebuild::now_ms(),
+    )?;
+    tracing::info!(
+        id,
+        tabs = state.tabs.len(),
+        "état de l'interface confié pour le redémarrage"
+    );
+    Ok(())
 }
 
-/// J17 : redémarrer sur l'exe compilé (`CoreUpdateStatus::Ready`) ;
-/// `force` : sans attendre le repos (repli, après 10 min d'attente).
-/// Étape 0 : provisoire (`NotImplemented`).
+/// J17 : redémarrer sur l'exe compilé (`CoreUpdateStatus::Ready`).
+/// Refusé pendant un cycle `/ameliorer` non terminé. Rattachement :
+/// `HoldForRestart` puis `RunUpdate` à l'hôte, puis fermeture de l'app ;
+/// repli : attente du repos (`WaitingIdle`), `force` permis après 10 min.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn restart_now(force: bool) -> Result<CoreUpdateStatus, CoreError> {
-    let _ = force;
-    Err(CoreError::NotImplemented("restart_now (J17)".into()))
+pub async fn restart_now(app: AppHandle, force: bool) -> Result<CoreUpdateStatus, CoreError> {
+    let core = app
+        .try_state::<CoreUpdate>()
+        .map(|c| c.0.clone())
+        .ok_or_else(|| CoreError::InvalidArgument("mise à jour du cœur indisponible".into()))?;
+    let running = app.try_state::<Improver>().is_some_and(|i| i.is_running());
+    core.restart_now(force, running).await
 }
 
-/// J17 : relancer une compilation du cœur en échec.
-/// Étape 0 : provisoire (`NotImplemented`).
+/// J17 : relancer une compilation du cœur en échec (ou reprendre l'exe
+/// prêt si l'échec venait du remplacement).
 #[tauri::command(rename_all = "snake_case")]
-pub async fn core_build_retry() -> Result<CoreUpdateStatus, CoreError> {
-    Err(CoreError::NotImplemented("core_build_retry (J17)".into()))
+pub async fn core_build_retry(app: AppHandle) -> Result<CoreUpdateStatus, CoreError> {
+    let core = app
+        .try_state::<CoreUpdate>()
+        .map(|c| c.0.clone())
+        .ok_or_else(|| CoreError::InvalidArgument("mise à jour du cœur indisponible".into()))?;
+    core.retry()
 }
 
 /// Interface affichée, état du clone et de l'amélioration en cours.
@@ -914,7 +1048,7 @@ pub fn get_ui_info<R: Runtime>(
     su: State<'_, SelfUpdate>,
 ) -> UiInfo {
     let improver = app.try_state::<Improver>();
-    ui_info(&ui, &su, improver.as_deref())
+    ui_info(&ui, &su, improver.as_deref(), core_status(&app))
 }
 
 /// Signal « prêt » de l'interface, après son montage et `attach_sessions`.
@@ -922,6 +1056,13 @@ pub fn get_ui_info<R: Runtime>(
 /// si ce signal était attendu par le watchdog.
 #[tauri::command(rename_all = "snake_case")]
 pub fn ui_ready(ui: State<'_, UiHost>, hash: Option<String>) -> bool {
+    // J17 : démarrage réussi après une mise à jour du cœur : l'ancien exe
+    // gardé par le lanceur (`orchestrator.exe.old`) n'est plus utile.
+    if let Some(exe) = install_dir().and_then(|_| std::env::current_exe().ok()) {
+        if corebuild::remove_old_exe(&exe) {
+            tracing::info!("ancien exe de la mise à jour du cœur supprimé");
+        }
+    }
     ui.ready(hash.as_deref())
 }
 
@@ -1131,6 +1272,7 @@ pub fn ui_rollback(
         ));
     }
     let before = ui.active();
+    let core_update = core_status(&app);
     ui.rollback(&app)?;
     let left = match (before.source, before.hash) {
         (UiSource::Disk, Some(h)) => Some(h),
@@ -1175,7 +1317,7 @@ pub fn ui_rollback(
             });
         }
     }
-    Ok(ui_info(&ui, &su, Some(&improver)))
+    Ok(ui_info(&ui, &su, Some(&improver), core_update))
 }
 
 #[cfg(test)]
