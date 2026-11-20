@@ -1,9 +1,10 @@
-//! J14, envoi réservé au propriétaire : la sonde et l'envoi dans un
-//! environnement hostile, comme si une session avait préparé le terrain
-//! avec le compte de l'utilisateur. Binaire de test à part : tout le
-//! processus hérite de cet environnement (`GIT_CONFIG_COUNT` avec un
-//! `pushInsteadOf` vers un dépôt nu « pirate », `GIT_SSH_COMMAND` vers un
-//! faux ssh « pirate », `GIT_DIR` vers le pirate, `GIT_EXEC_PATH`,
+//! J14, envoi réservé au propriétaire : la sonde et l'envoi (et, J17, la
+//! récupération et l'envoi de `main`) dans un environnement hostile, comme
+//! si une session avait préparé le terrain avec le compte de l'utilisateur.
+//! Binaire de test à part : tout le processus hérite de cet environnement
+//! (`GIT_CONFIG_COUNT` avec un `pushInsteadOf` et un `insteadOf` vers un
+//! dépôt nu « pirate », `GIT_SSH_COMMAND` vers un faux ssh « pirate »,
+//! `GIT_DIR` vers le pirate, `GIT_EXEC_PATH`,
 //! `GIT_INDEX_FILE`, `GIT_TRACE`, `GIT_SSL_NO_VERIFY`, `GIT_TEMPLATE_DIR`),
 //! et `empty.gitconfig` de l'app est déjà rempli avant l'appel. Dépôts nus
 //! locaux, joints par un faux ssh ; aucun accès réseau.
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use orchestrator_lib::api::types::MainPushResult;
 use orchestrator_lib::selfupdate::push::{self, PushEnv};
 
 /// Dossier temporaire du test, supprimé au drop.
@@ -113,12 +115,16 @@ async fn hostile_inherited_environment_does_not_redirect_the_push() {
 
     // Environnement hostile hérité par tout le processus.
     let pirate_url = format!("git@allow-env-{pid}:{}", slash(&pirate));
-    std::env::set_var("GIT_CONFIG_COUNT", "1");
+    std::env::set_var("GIT_CONFIG_COUNT", "2");
     std::env::set_var(
         "GIT_CONFIG_KEY_0",
         format!("url.{pirate_url}.pushInsteadOf"),
     );
     std::env::set_var("GIT_CONFIG_VALUE_0", &url);
+    // J17 : la récupération de `main` détournée aussi, si l'environnement
+    // passait.
+    std::env::set_var("GIT_CONFIG_KEY_1", format!("url.{pirate_url}.insteadOf"));
+    std::env::set_var("GIT_CONFIG_VALUE_1", &url);
     std::env::set_var("GIT_SSH_COMMAND", slash(&bin.join("pirate.sh")));
     std::env::set_var("GIT_TRACE", slash(&r.join("trace.log")));
     std::env::set_var("GIT_SSL_NO_VERIFY", "1");
@@ -157,6 +163,35 @@ async fn hostile_inherited_environment_does_not_redirect_the_push() {
     push::push_branch(&clone, &url, &url, &env, "auto/env-test", &head, t)
         .await
         .expect("envoi");
+    // J17 : récupération du `main` distant (rattrapage) dans la même
+    // commande isolée.
+    assert_eq!(
+        push::fetch_main(&clone, &url, &url, &env, t)
+            .await
+            .expect("récupération"),
+        Some(head.clone())
+    );
+    // J17 : envoi de `main` (avance rapide d'un commit local).
+    std::fs::write(clone.join("src/b.txt"), "b\n").unwrap();
+    sh(&clone, &["add", "--", "src/b.txt"]);
+    sh(&clone, &["commit", "-q", "-m", "c2"]);
+    let next = sh(&clone, &["rev-parse", "main"]);
+    assert_eq!(
+        push::push_main(&clone, &url, &url, &env, &next, t).await,
+        MainPushResult::Pushed {
+            commit: next.clone()
+        }
+    );
+    assert_eq!(
+        sh(&origin, &["rev-parse", "refs/heads/main"]),
+        next,
+        "main envoyé au bon dépôt"
+    );
+    assert_eq!(
+        sh(&clone, &["rev-parse", push::REMOTE_MAIN_REF]),
+        head,
+        "main distant récupéré dans la référence privée du bon clone"
+    );
 
     assert_eq!(
         sh(&origin, &["rev-parse", "refs/heads/auto/env-test"]),
@@ -173,8 +208,18 @@ async fn hostile_inherited_environment_does_not_redirect_the_push() {
         "ssh pirate jamais lancé"
     );
     assert!(!r.join("trace.log").exists(), "GIT_TRACE retiré");
+    // Sonde, envoi de auto/…, récupération, puis récupération et envoi de
+    // `main` : toutes par le faux ssh de l'app.
     let routed = std::fs::read_to_string(bin.join("router.log")).unwrap();
-    assert_eq!(routed.lines().count(), 2, "{routed}");
+    assert_eq!(routed.lines().count(), 5, "{routed}");
+    assert_eq!(
+        routed
+            .lines()
+            .filter(|l| l.contains("git-upload-pack"))
+            .count(),
+        2,
+        "{routed}"
+    );
     assert_eq!(
         std::fs::read(env_dir.join("empty.gitconfig")).unwrap(),
         b"",

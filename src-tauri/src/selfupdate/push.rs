@@ -19,11 +19,13 @@
 //!   référence). Sans droit : envoi désactivé, raison lisible.
 //! - Qui pousse : le pipeline, jamais la session dédiée (elle reste privée
 //!   de tout moyen de pousser, `pushurl` du clone = `no-push://`). Après une
-//!   fusion réussie, seule la branche `auto/…` est envoyée, sous le même
-//!   nom, vers l'URL réelle passée en argument, avec l'environnement de
-//!   l'app : jamais `main`, jamais `--force` (pas de `+`), jamais de
-//!   suppression (source toujours un commit). La configuration locale du
-//!   clone est contrôlée au moment même de la sonde et de l'envoi
+//!   fusion réussie, la branche `auto/…` est envoyée, sous le même nom,
+//!   vers l'URL réelle passée en argument, avec l'environnement de l'app,
+//!   puis (J17) `main` du clone ([`push_main`]) en avance rapide seulement
+//!   (le `main` distant, récupéré dans une référence privée, doit être un
+//!   ancêtre) : jamais `--force` (pas de `+`), jamais de suppression
+//!   (source toujours un commit). La configuration locale du clone est
+//!   contrôlée au moment même de la sonde, de la récupération et de l'envoi
 //!   ([`sneaky_config`]).
 //! - Échec : la fusion locale reste acquise ; la branche est gardée en
 //!   attente (mémoire du pipeline, recopiée dans `push-pending.json`) et
@@ -36,6 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use super::git::{self, git};
 use super::BRANCH_PREFIX;
+use crate::api::types::MainPushResult;
 
 /// Délai d'une vérification de droit ou d'un envoi.
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -381,7 +384,7 @@ pub async fn push_branch(
     if !valid_branch(branch) {
         return Err(format!("branche refusée à l'envoi : {branch}"));
     }
-    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_full_sha(commit) {
         return Err(format!("commit invalide : {commit}"));
     }
     super::repo::check_url(url)?;
@@ -397,11 +400,205 @@ pub async fn push_branch(
     }
     check_target(env, clone, url, canonical).await?;
     let refspec = format!("{commit}:refs/heads/{branch}");
-    let mut args: Vec<&str> = PUSH_CONFIG.to_vec();
-    args.extend(["push", "--porcelain", "--", url, &refspec]);
+    let args = push_args(url, &refspec);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
     git_timeout_out(env, clone, &args, timeout)
         .await
         .map_err(|e| summarize(&e))
+}
+
+/// Commit complet (40 chiffres hexadécimaux).
+fn is_full_sha(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Arguments de `git push` d'un envoi (branche `auto/…` ou `main`) :
+/// réglages [`PUSH_CONFIG`], `--porcelain`, l'URL et une seule refspec.
+/// Jamais `--force`, `--force-with-lease`, `--mirror`, `--delete`,
+/// `--prune` ni `--atomic` ; la refspec est construite par l'appelant,
+/// sans `+` ([`main_refspec`], `<commit>:refs/heads/auto/…`).
+pub fn push_args(url: &str, refspec: &str) -> Vec<String> {
+    PUSH_CONFIG
+        .iter()
+        .copied()
+        .chain(["push", "--porcelain", "--", url, refspec])
+        .map(String::from)
+        .collect()
+}
+
+/// Refspec fixe de l'envoi de `main` (J17) : `<commit>:refs/heads/main`,
+/// jamais de `+`.
+pub fn main_refspec(commit: &str) -> String {
+    format!("{commit}:refs/heads/main")
+}
+
+/// Référence privée du clone où [`fetch_main`] range le `main` distant (ni
+/// `refs/remotes/`, ni une branche : rien ne la suit ni ne l'envoie).
+pub const REMOTE_MAIN_REF: &str = "refs/orchestrator/remote-main";
+
+/// Réglages imposés à la récupération du `main` distant : ni sous-modules,
+/// ni élagage, ni ménage automatique, ni graphe de commits.
+const FETCH_CONFIG: &[&str] = &[
+    "-c",
+    "fetch.recurseSubmodules=false",
+    "-c",
+    "fetch.prune=false",
+    "-c",
+    "fetch.writeCommitGraph=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+];
+
+/// Arguments de la récupération du `main` distant dans [`REMOTE_MAIN_REF`] :
+/// refspec sans `+` (la référence privée est supprimée juste avant), sans
+/// étiquettes, sans `FETCH_HEAD`.
+pub fn fetch_main_args(url: &str) -> Vec<String> {
+    let refspec = format!("refs/heads/main:{REMOTE_MAIN_REF}");
+    FETCH_CONFIG
+        .iter()
+        .copied()
+        .chain([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--",
+            url,
+            &refspec,
+        ])
+        .map(String::from)
+        .collect()
+}
+
+/// Récupère le `main` de `url` dans [`REMOTE_MAIN_REF`] par la commande de
+/// l'envoi ([`PushEnv::command`] : environnement isolé, ssh épinglé), après
+/// [`check_target`] (dépôt canonique, origine du clone, réglages refusés).
+/// `Ok(None)` : pas de `main` sur le dépôt distant. `Err` : destination
+/// refusée ([`CheckError::Refused`]), lecture refusée
+/// ([`CheckError::Denied`]) ou panne ([`CheckError::Unavailable`]).
+pub async fn fetch_main(
+    clone: &Path,
+    url: &str,
+    canonical: &str,
+    env: &PushEnv,
+    timeout: Duration,
+) -> Result<Option<String>, CheckError> {
+    super::repo::check_url(url).map_err(CheckError::Refused)?;
+    check_target(env, clone, url, canonical)
+        .await
+        .map_err(CheckError::Refused)?;
+    // Supprimée d'abord : la refspec reste sans `+` même si le distant a été
+    // réécrit depuis la récupération précédente.
+    let _ = env.git(clone, &["update-ref", "-d", REMOTE_MAIN_REF]).await;
+    let args = fetch_main_args(url);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Err(e) = git_timeout_out(env, clone, &args, timeout).await {
+        if e.to_ascii_lowercase().contains("couldn't find remote ref") {
+            return Ok(None);
+        }
+        return Err(if is_denied(&e) {
+            CheckError::Denied(format!("main de {url} illisible : {}", summarize(&e)))
+        } else {
+            CheckError::Unavailable(format!("main de {url} non récupéré : {}", summarize(&e)))
+        });
+    }
+    let spec = format!("{REMOTE_MAIN_REF}^{{commit}}");
+    Ok(env
+        .git(clone, &["rev-parse", "--verify", "--quiet", &spec])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_full_sha(s)))
+}
+
+/// La sortie de `git push --porcelain` contient une ligne de refus (`!`) :
+/// non-avance rapide, hook ou branche protégée du dépôt distant.
+fn is_ref_rejected(err: &str) -> bool {
+    err.lines().any(|l| l.trim_start().starts_with('!'))
+}
+
+/// Envoie `main` du clone (J17). `commit` doit être la tête de `main` du
+/// clone ; le `main` distant est récupéré ([`fetch_main`]) et doit en être
+/// un ancêtre (avance rapide seulement), sinon `Rejected` (« main distant a
+/// divergé ») sans rien envoyer ; puis `git push` de la refspec fixe
+/// [`main_refspec`] ([`push_args`] : pas de `+`, pas de `--force`, pas de
+/// `--atomic`). Mêmes protections que [`push_branch`] : dépôt canonique,
+/// origine du clone, réglages refusés ([`check_target`]), environnement
+/// isolé et ssh épinglé ([`PushEnv`]). Refus du dépôt distant (non-avance
+/// rapide, branche protégée, droit) : `Rejected` ; panne (réseau, délai) :
+/// `Failed`.
+pub async fn push_main(
+    clone: &Path,
+    url: &str,
+    canonical: &str,
+    env: &PushEnv,
+    commit: &str,
+    timeout: Duration,
+) -> MainPushResult {
+    let rejected = |reason: String| MainPushResult::Rejected { reason };
+    if !is_full_sha(commit) {
+        return rejected(format!("commit invalide : {commit}"));
+    }
+    if let Err(e) = super::repo::check_url(url) {
+        return rejected(e);
+    }
+    let head = env
+        .git(
+            clone,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/heads/main^{commit}",
+            ],
+        )
+        .await
+        .unwrap_or_default();
+    if !head.trim().eq_ignore_ascii_case(commit) {
+        return rejected(format!(
+            "{} n'est pas la tête du main du clone : main non envoyé",
+            &commit[..10]
+        ));
+    }
+    let remote = match fetch_main(clone, url, canonical, env, timeout).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return rejected(format!("main absent de {url} : main non envoyé")),
+        Err(CheckError::Unavailable(reason)) => return MainPushResult::Failed { reason },
+        Err(e) => return rejected(e.reason().to_string()),
+    };
+    if remote.eq_ignore_ascii_case(commit) {
+        return MainPushResult::Pushed {
+            commit: commit.to_string(),
+        };
+    }
+    if env
+        .git(clone, &["merge-base", "--is-ancestor", &remote, commit])
+        .await
+        .is_err()
+    {
+        return rejected(format!(
+            "main distant a divergé (distant {}, clone {}) : main non envoyé",
+            &remote[..10],
+            &commit[..10]
+        ));
+    }
+    let args = push_args(url, &main_refspec(commit));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match git_timeout_out(env, clone, &args, timeout).await {
+        Ok(()) => MainPushResult::Pushed {
+            commit: commit.to_string(),
+        },
+        Err(e) if is_ref_rejected(&e) || is_denied(&e) => rejected(format!(
+            "main refusé par le dépôt distant : {}",
+            summarize(&e)
+        )),
+        Err(e) => MainPushResult::Failed {
+            reason: format!("envoi de main échoué : {}", summarize(&e)),
+        },
+    }
 }
 
 /// Préfixes de variables héritées retirées de la sonde et de l'envoi.

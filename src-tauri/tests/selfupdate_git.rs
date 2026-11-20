@@ -1661,7 +1661,7 @@ async fn improve_lock_during_session_and_recovery_after_crash() {
 // de droit pour la vérification, seulement un refus à l'envoi lui-même.
 // Chaque connexion est consignée dans `<hôte>.log`. Aucun accès à GitHub.
 
-use orchestrator_lib::api::types::{PushResult, PushStatus};
+use orchestrator_lib::api::types::{MainPushResult, PushResult, PushStatus};
 use orchestrator_lib::selfupdate::push;
 
 const FAKE_SSH: &str = r#"#!/bin/sh
@@ -1924,11 +1924,13 @@ fn push_setting_and_branch_rules() {
     }
 }
 
-/// Propriétaire avec droit d'écriture : vérification sans rien écrire, puis
-/// seule la branche `auto/…` est envoyée ; `main` distant inchangé ; le
-/// clone ne pousse toujours pas de lui-même.
+/// Propriétaire avec droit d'écriture : vérification sans rien écrire ; au
+/// début du cycle, `main` du clone (placé sur c1) est rattrapé en avance
+/// rapide sur le `main` distant (c2) ; après la fusion, la branche `auto/…`
+/// puis `main` sont envoyés (J17, critère 9 : `main` distant = `main` du
+/// clone) ; le clone ne pousse toujours pas de lui-même.
 #[tokio::test]
-async fn owner_with_write_access_pushes_auto_branch_only() {
+async fn owner_with_write_access_pushes_auto_branch_then_main() {
     let root = TempRoot::new("push-owner");
     let host = fake_host("allow", "owner");
     let (cfg, bare, c1, c2) = push_clone(&root, &host).await;
@@ -1967,7 +1969,9 @@ async fn owner_with_write_access_pushes_auto_branch_only() {
         last.push,
         Some(PushResult::Pushed {
             branch: req.branch.clone(),
-            main: None,
+            main: Some(MainPushResult::Pushed {
+                commit: commit.clone()
+            }),
         })
     );
     let push_states = pushes(&statuses);
@@ -1977,18 +1981,51 @@ async fn owner_with_write_access_pushes_auto_branch_only() {
             branch: req.branch.clone()
         })
     );
-    // Distant : la branche auto/… en plus, sur la tête fusionnée ; main
-    // distant inchangé (c2, jamais le main du clone).
-    let mut want = before.clone();
+    // Rattrapage signalé au début du cycle (c1 → c2).
+    assert!(
+        statuses.iter().any(|s| s.step == ImproveStep::Preparing
+            && s.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("main rattrapé") && d.contains(&c2[..10]))),
+        "{statuses:?}"
+    );
+    // Distant : la branche auto/… en plus et main avancé, tous deux sur la
+    // tête fusionnée ; main distant = main du clone.
+    let mut want: Vec<(String, String)> = before
+        .iter()
+        .filter(|(r, _)| r != "refs/heads/main")
+        .cloned()
+        .collect();
     want.push((format!("refs/heads/{}", req.branch), commit.clone()));
+    want.push(("refs/heads/main".into(), commit.clone()));
     want.sort();
     assert_eq!(remote_refs(&bare), want);
-    assert_eq!(sh(Path::new(&bare), &["rev-parse", "refs/heads/main"]), c2);
-    assert_eq!(sh(&cfg.dir, &["rev-parse", "main~1"]), c1);
-    // Deux connexions de plus : nouvelle vérification puis envoi.
+    assert_eq!(main_of(&cfg), commit);
+    assert_eq!(
+        sh(&cfg.dir, &["rev-parse", "main~1"]),
+        c2,
+        "rattrapé sur c2"
+    );
+    assert_eq!(sh(&cfg.dir, &["rev-parse", "main~2"]), c1);
+    // Connexions de plus : récupération du rattrapage, nouvelle
+    // vérification, envoi de auto/…, récupération de main, envoi de main.
     let log = ssh_log(&host);
-    assert_eq!(log.len(), 3, "{log:?}");
-    assert!(log.iter().all(|l| l.starts_with("git-receive-pack")));
+    let kinds: Vec<&str> = log
+        .iter()
+        .map(|l| l.split_whitespace().next().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "git-receive-pack",
+            "git-upload-pack",
+            "git-receive-pack",
+            "git-receive-pack",
+            "git-upload-pack",
+            "git-receive-pack",
+        ],
+        "{log:?}"
+    );
     // Le clone garde son URL d'envoi `no-push://` (protection de la session).
     assert_eq!(
         sh(&cfg.dir, &["remote", "get-url", "--push", "origin"]),
@@ -2156,7 +2193,13 @@ async fn push_is_never_forced_and_remote_refusal_keeps_merge() {
     ));
     let req = p.request("a").unwrap();
     let theirs = format!("refs/heads/{}", req.branch);
-    sh(Path::new(&bare), &["update-ref", &theirs, &c2]);
+    // Autre historique (le clone est rattrapé sur c2 au début du cycle :
+    // c2 lui-même serait une avance rapide).
+    let side = sh(
+        Path::new(&bare),
+        &["commit-tree", &format!("{c2}^{{tree}}"), "-m", "à côté"],
+    );
+    sh(Path::new(&bare), &["update-ref", &theirs, &side]);
     let (sink, statuses) = collector();
     let out = p.run(req.clone(), sink).await.unwrap();
     let ImproveOutcome::Merged { commit } = out else {
@@ -2171,9 +2214,11 @@ async fn push_is_never_forced_and_remote_refusal_keeps_merge() {
     );
     assert_eq!(
         sh(Path::new(&bare), &["rev-parse", &theirs]),
-        c2,
+        side,
         "pas écrasée"
     );
+    // `auto/…` refusée : `main` n'est pas tenté (ordre : `auto/…` d'abord).
+    assert_eq!(sh(Path::new(&bare), &["rev-parse", "refs/heads/main"]), c2);
 
     // Hook `pre-receive` qui refuse tout : la vérification (`--dry-run`)
     // passe, l'envoi est refusé, la fusion reste.
@@ -2248,9 +2293,15 @@ async fn revert_and_restart_required_are_pushed() {
     };
     let last = statuses.lock().unwrap().last().unwrap().clone();
     assert_eq!(last.step, ImproveStep::RolledBack);
-    let Some(PushResult::Pushed { branch, .. }) = last.push else {
+    let Some(PushResult::Pushed { branch, main }) = last.push else {
         panic!("{:?}", last.push)
     };
+    assert_eq!(
+        main,
+        Some(MainPushResult::Pushed {
+            commit: reverted.clone()
+        })
+    );
     assert!(branch.contains("-revert-"), "{branch}");
     assert_eq!(
         sh(
@@ -2290,7 +2341,24 @@ async fn revert_and_restart_required_are_pushed() {
         ),
         commit
     );
-    assert_eq!(sh(Path::new(&bare), &["rev-parse", "refs/heads/main"]), c2);
+    // J17 : `main` envoyé aussi après « relance requise » (et après le
+    // retour arrière, plus haut), en avance rapide depuis c2.
+    assert!(
+        matches!(&last.push, Some(PushResult::Pushed { main: Some(MainPushResult::Pushed { commit: m }), .. }) if *m == commit),
+        "{:?}",
+        last.push
+    );
+    assert_eq!(
+        sh(Path::new(&bare), &["rev-parse", "refs/heads/main"]),
+        commit
+    );
+    assert_eq!(
+        sh(
+            Path::new(&bare),
+            &["merge-base", "--is-ancestor", &c2, &commit]
+        ),
+        ""
+    );
 }
 
 /// `push_branch` refuse ce qui n'est pas une branche `auto/…` fusionnée,
@@ -2322,6 +2390,287 @@ async fn push_branch_refuses_main_unmerged_and_bad_refspecs() {
     }
     assert!(ssh_log(&host).is_empty(), "rien n'a joint le distant");
     assert_eq!(remote_refs(&bare), before);
+}
+
+// --- J17 : envoi de `main` et rattrapage ------------------------------------------
+
+/// Critère 9 : les arguments de l'envoi (`auto/…` et `main`) et de la
+/// récupération de `main` ne contiennent ni `+` ni option de forçage.
+#[test]
+fn push_and_fetch_arguments_are_never_forced() {
+    let c = "0123456789abcdef0123456789abcdef01234567";
+    let url = "git@github.com:R3C-0N/Orchestrator-App.git";
+    assert_eq!(push::main_refspec(c), format!("{c}:refs/heads/main"));
+    let forbidden = [
+        "--force",
+        "-f",
+        "--force-with-lease",
+        "--force-if-includes",
+        "--mirror",
+        "--delete",
+        "-d",
+        "--prune",
+        "--atomic",
+        "--all",
+        "--tags",
+    ];
+    for args in [
+        push::push_args(url, &push::main_refspec(c)),
+        push::push_args(url, &format!("{c}:refs/heads/auto/x")),
+        push::fetch_main_args(url),
+    ] {
+        for a in &args {
+            assert!(!a.starts_with('+'), "{a} dans {args:?}");
+            assert!(!forbidden.contains(&a.as_str()), "{a} dans {args:?}");
+            assert!(!a.starts_with("--force"), "{a} dans {args:?}");
+        }
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.contains(':') && !a.starts_with("git@"))
+                .count(),
+            1,
+            "une seule refspec : {args:?}"
+        );
+    }
+    let main = push::push_args(url, &push::main_refspec(c));
+    assert_eq!(main.last().unwrap(), &format!("{c}:refs/heads/main"));
+    assert_eq!(
+        push::fetch_main_args(url).last().unwrap(),
+        &format!("refs/heads/main:{}", push::REMOTE_MAIN_REF)
+    );
+}
+
+/// `push_main` direct : un commit qui n'est pas la tête du `main` du clone
+/// est refusé sans connexion ; un `main` distant qui n'est pas un ancêtre
+/// est refusé (« divergé ») après la seule récupération, distant intact.
+#[tokio::test]
+async fn push_main_refuses_non_head_and_diverged_remote() {
+    let root = TempRoot::new("push-main-direct");
+    let host = fake_host("allow", "maindirect");
+    let (cfg, bare, c1, c2) = push_clone(&root, &host).await;
+    let before = remote_refs(&bare);
+    let t = Duration::from_secs(60);
+    let env = push::PushEnv {
+        dir: root.join("push-env"),
+        git_program: "git".into(),
+        ssh_program: fake_ssh_program(&fake_ssh_dir()),
+        host: host.clone(),
+        identities: Vec::new(),
+    };
+    // c2 n'est pas la tête du clone (placé sur c1).
+    match push::push_main(&cfg.dir, &cfg.url, &cfg.url, &env, &c2, t).await {
+        MainPushResult::Rejected { reason } => {
+            assert!(reason.contains("tête du main du clone"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(ssh_log(&host).is_empty(), "aucune connexion");
+    // Distant (c2) en avance sur le clone (c1) : pas une avance rapide.
+    match push::push_main(&cfg.dir, &cfg.url, &cfg.url, &env, &c1, t).await {
+        MainPushResult::Rejected { reason } => {
+            assert!(reason.contains("main distant a divergé"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    let log = ssh_log(&host);
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("git-upload-pack"), "{log:?}");
+    assert_eq!(remote_refs(&bare), before, "distant intact");
+    assert_eq!(
+        sh(&cfg.dir, &["rev-parse", push::REMOTE_MAIN_REF]),
+        c2,
+        "main distant rangé dans la référence privée"
+    );
+    // Panne : `Failed` (passager), pas `Rejected`.
+    set_down(&host, true);
+    assert!(
+        matches!(
+            push::push_main(&cfg.dir, &cfg.url, &cfg.url, &env, &c1, t).await,
+            MainPushResult::Failed { .. }
+        ),
+        "panne"
+    );
+    set_down(&host, false);
+    assert_eq!(remote_refs(&bare), before);
+}
+
+/// Critère 9 : `main` distant avancé pendant le cycle (depuis le dépôt de
+/// développement) : `main` est refusé (« divergé »), le distant reste
+/// intact, la branche `auto/…` est envoyée, rien en attente.
+#[tokio::test]
+async fn remote_main_ahead_is_rejected_and_left_intact() {
+    let root = TempRoot::new("push-main-ahead");
+    let host = fake_host("allow", "mainahead");
+    let (cfg, bare, _, c2) = push_clone(&root, &host).await;
+    let seed = root.join("seed");
+    let bare_s = bare.clone();
+    let p = push_pipeline(
+        &root,
+        cfg.clone(),
+        Arc::new(FakeHost {
+            commits: vec![commit_src(vec![("src/a.txt", "a\n")], "a")],
+            extra: Some(Box::new(move |_wt| {
+                write(&seed, "src/dev.txt", "dépôt de développement\n");
+                sh(&seed, &["add", "--", "src/dev.txt"]);
+                sh(&seed, &["commit", "-q", "-m", "dev"]);
+                sh(&seed, &["push", "-q", &bare_s, "HEAD:refs/heads/main"]);
+            })),
+            switch_ok: true,
+            ..Default::default()
+        }),
+        Arc::new(FakeToolchain::new()),
+    );
+    assert!(matches!(
+        p.enable_push(true).await,
+        PushStatus::Enabled { .. }
+    ));
+    let req = p.request("a").unwrap();
+    let (sink, statuses) = collector();
+    let out = p.run(req.clone(), sink).await.unwrap();
+    let ImproveOutcome::Merged { commit } = out else {
+        panic!("{out:?}")
+    };
+    let ahead = sh(Path::new(&bare), &["rev-parse", "refs/heads/main"]);
+    assert_ne!(ahead, commit);
+    assert_eq!(sh(Path::new(&bare), &["rev-parse", "main~1"]), c2);
+    let last = statuses.lock().unwrap().last().unwrap().clone();
+    match &last.push {
+        Some(PushResult::Pushed {
+            branch,
+            main: Some(MainPushResult::Rejected { reason }),
+        }) => {
+            assert_eq!(*branch, req.branch);
+            assert!(reason.contains("main distant a divergé"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        sh(Path::new(&bare), &["rev-parse", "refs/heads/main"]),
+        ahead,
+        "distant intact"
+    );
+    assert_eq!(
+        sh(
+            Path::new(&bare),
+            &["rev-parse", &format!("refs/heads/{}", req.branch)]
+        ),
+        commit,
+        "auto/… envoyée"
+    );
+    assert_eq!(main_of(&cfg), commit, "fusion locale acquise");
+    assert!(p.pending_pushes().is_empty(), "rien en attente");
+}
+
+/// Rattrapage impossible : `main` du clone et `main` distant ont divergé au
+/// début du cycle. Le cycle continue sur le `main` local, la raison est
+/// signalée, `main` n'est pas envoyé, `auto/…` l'est.
+#[tokio::test]
+async fn diverged_clone_main_continues_without_pushing_main() {
+    let root = TempRoot::new("push-diverged");
+    let host = fake_host("allow", "diverged");
+    let (cfg, bare, c1, c2) = push_clone(&root, &host).await;
+    // Commit local sur c1 (le distant est sur c2) : historiques divergents.
+    write(&cfg.dir, "src/local.txt", "local\n");
+    sh(&cfg.dir, &["add", "--", "src/local.txt"]);
+    sh(&cfg.dir, &["commit", "-q", "-m", "local"]);
+    let local = main_of(&cfg);
+    let p = push_pipeline(
+        &root,
+        cfg.clone(),
+        Arc::new(success_host(vec![commit_src(
+            vec![("src/a.txt", "a\n")],
+            "a",
+        )])),
+        Arc::new(FakeToolchain::new()),
+    );
+    assert!(matches!(
+        p.enable_push(true).await,
+        PushStatus::Enabled { .. }
+    ));
+    let req = p.request("a").unwrap();
+    let (sink, statuses) = collector();
+    let out = p.run(req.clone(), sink).await.unwrap();
+    let ImproveOutcome::Merged { commit } = out else {
+        panic!("{out:?}")
+    };
+    let statuses = statuses.lock().unwrap().clone();
+    assert!(
+        statuses.iter().any(|s| s.step == ImproveStep::Preparing
+            && s.detail.as_deref().is_some_and(
+                |d| d.contains("ont divergé") && d.contains("main ne sera pas envoyé")
+            )),
+        "{statuses:?}"
+    );
+    assert_eq!(sh(&cfg.dir, &["rev-parse", "main~1"]), local, "main local");
+    assert_eq!(sh(&cfg.dir, &["rev-parse", "main~2"]), c1);
+    let last = statuses.last().unwrap();
+    match &last.push {
+        Some(PushResult::Pushed {
+            main: Some(MainPushResult::Rejected { reason }),
+            ..
+        }) => assert!(reason.contains("divergé"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sh(Path::new(&bare), &["rev-parse", "refs/heads/main"]), c2);
+    assert_eq!(
+        sh(
+            Path::new(&bare),
+            &["rev-parse", &format!("refs/heads/{}", req.branch)]
+        ),
+        commit
+    );
+    assert!(p.pending_pushes().is_empty());
+}
+
+/// Branche `main` protégée par le dépôt distant (hook qui ne refuse que
+/// `main`, comme une règle GitHub) : `Rejected`, `auto/…` envoyée, rien en
+/// attente.
+#[tokio::test]
+async fn protected_main_is_rejected_and_auto_still_pushed() {
+    let root = TempRoot::new("push-protected");
+    let host = fake_host("allow", "protected");
+    let (cfg, bare, _, c2) = push_clone(&root, &host).await;
+    write(
+        Path::new(&bare),
+        "hooks/pre-receive",
+        "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = \"refs/heads/main\" ]; then\n    echo \"GH006: Protected branch update failed for refs/heads/main.\" >&2\n    exit 1\n  fi\ndone\nexit 0\n",
+    );
+    let p = push_pipeline(
+        &root,
+        cfg.clone(),
+        Arc::new(success_host(vec![commit_src(
+            vec![("src/a.txt", "a\n")],
+            "a",
+        )])),
+        Arc::new(FakeToolchain::new()),
+    );
+    assert!(matches!(
+        p.enable_push(true).await,
+        PushStatus::Enabled { .. }
+    ));
+    let req = p.request("a").unwrap();
+    let (sink, statuses) = collector();
+    let out = p.run(req.clone(), sink).await.unwrap();
+    let ImproveOutcome::Merged { commit } = out else {
+        panic!("{out:?}")
+    };
+    let last = statuses.lock().unwrap().last().unwrap().clone();
+    match &last.push {
+        Some(PushResult::Pushed {
+            main: Some(MainPushResult::Rejected { reason }),
+            ..
+        }) => assert!(reason.contains("refusé par le dépôt distant"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(sh(Path::new(&bare), &["rev-parse", "refs/heads/main"]), c2);
+    assert_eq!(
+        sh(
+            Path::new(&bare),
+            &["rev-parse", &format!("refs/heads/{}", req.branch)]
+        ),
+        commit
+    );
+    assert!(p.pending_pushes().is_empty());
 }
 
 /// Envoi réservé au dépôt canonique : un `repo_url` d'un autre dépôt (fork,
@@ -2488,8 +2837,10 @@ async fn unavailable_probe_queues_merge_and_is_retried_next_cycle() {
         panic!("{out:?}")
     };
     let last = statuses.last().unwrap();
+    // Le premier cycle est parti de c1 (rattrapage impossible, réseau) : le
+    // main du clone a divergé de c2, `main` n'est pas envoyé.
     assert!(
-        matches!(&last.push, Some(PushResult::Pushed { .. })),
+        matches!(&last.push, Some(PushResult::Pushed { main: Some(MainPushResult::Rejected { reason }), .. }) if reason.contains("divergé")),
         "{:?}",
         last.push
     );
@@ -2629,8 +2980,14 @@ async fn global_git_config_cannot_redirect_the_push() {
         "{:?}",
         last.push
     );
-    let mut want = before.clone();
-    want.push((format!("refs/heads/{}", req.branch), commit));
+    // `auto/…` et `main` (J17) envoyés au bon dépôt.
+    let mut want: Vec<(String, String)> = before
+        .iter()
+        .filter(|(r, _)| r != "refs/heads/main")
+        .cloned()
+        .collect();
+    want.push((format!("refs/heads/{}", req.branch), commit.clone()));
+    want.push(("refs/heads/main".into(), commit));
     want.sort();
     assert_eq!(remote_refs(&bare), want, "envoi au bon dépôt");
     assert_eq!(

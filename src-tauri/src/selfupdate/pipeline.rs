@@ -22,7 +22,7 @@ use super::{
 };
 use crate::api::events::NoticeLevel;
 use crate::api::types::{
-    CoreError, ImproveStatus, ImproveStep, ImproveWaiting, PushResult, PushStatus,
+    CoreError, ImproveStatus, ImproveStep, ImproveWaiting, MainPushResult, PushResult, PushStatus,
 };
 
 /// Prompt versionné de la session dédiée, relu dans le worktree.
@@ -1235,7 +1235,8 @@ impl Pipeline {
             }
         };
         // Fusion faite (y compris « relance requise » et retour arrière) :
-        // envoi de la seule branche `auto/…`, par le pipeline, après l'arrêt
+        // envoi de la branche `auto/…` puis de `main` (J17, avance rapide
+        // seulement), par le pipeline, après l'arrêt
         // de la session et les contrôles. Réglage `push` demandé et pas de
         // refus définitif : envoi, ou mise en attente (sonde en cours ou
         // impossible). Un échec laisse la fusion acquise.
@@ -1270,16 +1271,33 @@ impl Pipeline {
         let res = match self.probe(push::PUSH_TIMEOUT).await {
             PushStatus::Enabled { url } => {
                 let _l = self.push_lock.lock().await;
-                push::push_branch(
+                let env = self.push_env();
+                match push::push_branch(
                     &self.repo.dir,
                     &url,
                     &self.push_origin,
-                    &self.push_env(),
+                    &env,
                     branch,
                     commit,
                     push::PUSH_TIMEOUT,
                 )
                 .await
+                {
+                    // J17 : `auto/…` d'abord, puis `main` du clone (avance
+                    // rapide seulement). Un refus ou une panne de `main` ne
+                    // met rien en attente : `main` est renvoyé à la fusion
+                    // suivante, dont il fait partie.
+                    Ok(()) => Ok(push::push_main(
+                        &self.repo.dir,
+                        &url,
+                        &self.push_origin,
+                        &env,
+                        commit,
+                        push::PUSH_TIMEOUT,
+                    )
+                    .await),
+                    Err(e) => Err(e),
+                }
             }
             PushStatus::Disabled { reason } if self.push_refused() => {
                 tracing::warn!(branch, "envoi refusé : {reason}");
@@ -1292,12 +1310,23 @@ impl Pipeline {
             other => Err(format!("état d'envoi inattendu : {other:?}")),
         };
         match res {
-            Ok(()) => {
+            Ok(main) => {
                 self.pending_remove(branch);
                 tracing::info!(branch, "branche envoyée");
+                match &main {
+                    MainPushResult::Pushed { commit } => {
+                        tracing::info!(commit = %commit, "main envoyé")
+                    }
+                    MainPushResult::Rejected { reason } => {
+                        tracing::warn!("main non envoyé (refus) : {reason}")
+                    }
+                    MainPushResult::Failed { reason } => {
+                        tracing::warn!("main non envoyé (panne) : {reason}")
+                    }
+                }
                 PushResult::Pushed {
                     branch: branch.to_string(),
-                    main: None,
+                    main: Some(main),
                 }
             }
             Err(reason) => {
@@ -1311,6 +1340,99 @@ impl Pipeline {
                     reason,
                 }
             }
+        }
+    }
+
+    /// Rattrapage du début de cycle (J17, propriétaire seulement) : le
+    /// `main` du dépôt canonique est récupéré dans une référence privée
+    /// ([`push::fetch_main`] : environnement isolé de l'envoi, ssh épinglé,
+    /// clone contrôlé), puis le `main` du clone avance en avance rapide
+    /// seulement (`merge --ff-only`, mêmes conditions que la fusion du
+    /// cycle). Jamais bloquant : divergence, panne ou clone non conforme
+    /// laissent le cycle partir du `main` local, avec la raison (niveau et
+    /// texte) ; `None` : rien à signaler (déjà à jour, ou clone en avance).
+    async fn catch_up_main(&self) -> Option<(NoticeLevel, String)> {
+        use NoticeLevel as L;
+        let clone = &self.repo.dir;
+        let warn = |m: String| {
+            tracing::warn!("{m}");
+            Some((L::Warn, m))
+        };
+        let remote = {
+            let _l = self.push_lock.lock().await;
+            push::fetch_main(
+                clone,
+                &self.repo.url,
+                &self.push_origin,
+                &self.push_env(),
+                push::PUSH_TIMEOUT,
+            )
+            .await
+        };
+        let remote = match remote {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return warn(
+                    "main absent du dépôt distant : le cycle part du main local, \
+                     main ne sera pas envoyé"
+                        .into(),
+                )
+            }
+            Err(e) => {
+                return warn(format!(
+                    "main non rattrapé ({}) : le cycle part du main local",
+                    e.reason()
+                ))
+            }
+        };
+        let local = resolve(clone, "refs/heads/main").await?;
+        if local.eq_ignore_ascii_case(&remote) {
+            return None;
+        }
+        let short = |c: &str| c[..c.len().min(10)].to_string();
+        if git_ok(clone, &["merge-base", "--is-ancestor", &remote, &local])
+            .await
+            .unwrap_or(false)
+        {
+            // Clone en avance (envoi précédent échoué) : envoyé à la fusion.
+            return None;
+        }
+        if !git_ok(clone, &["merge-base", "--is-ancestor", &local, &remote])
+            .await
+            .unwrap_or(false)
+        {
+            return warn(format!(
+                "main du clone ({}) et main distant ({}) ont divergé : le cycle part du \
+                 main local ; main ne sera pas envoyé, la branche auto/… le sera",
+                short(&local),
+                short(&remote)
+            ));
+        }
+        // Avance rapide : mêmes conditions que la fusion du cycle (sur
+        // main, sans modification locale), puis contrôle de la tête.
+        let advanced = async {
+            can_merge(clone, &local, &remote).await?;
+            git(clone, &["merge", "--ff-only", "-q", &remote]).await?;
+            if resolve(clone, "refs/heads/main").await.as_deref() != Some(remote.as_str()) {
+                return Err("main ne pointe pas sur le main distant après l'avance".to_string());
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        match advanced {
+            Ok(()) => {
+                let m = format!(
+                    "main rattrapé sur le dépôt distant : {} → {}",
+                    short(&local),
+                    short(&remote)
+                );
+                tracing::info!("{m}");
+                Some((L::Info, m))
+            }
+            Err(e) => warn(format!(
+                "main non rattrapé ({e}) : le cycle part du main local ; main ne sera pas \
+                 envoyé, la branche auto/… le sera"
+            )),
         }
     }
 
@@ -1340,6 +1462,14 @@ impl Pipeline {
                 S::Preparing,
                 format!("clone absent : {}", clone.display()),
             ));
+        }
+        // J17 : `main` du clone rattrapé sur le dépôt distant (avance rapide
+        // seulement), avant de fixer `base`. Jamais bloquant.
+        if self.push_wanted() {
+            if let Some((level, message)) = guarded(cancel, self.catch_up_main()).await? {
+                rep.emit(S::Preparing, Some(message.clone()));
+                rep.note(level, "improve.main_catch_up", &message);
+            }
         }
         let base = resolve(&clone, "refs/heads/main")
             .await
