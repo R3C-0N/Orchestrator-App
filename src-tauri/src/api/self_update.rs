@@ -862,16 +862,13 @@ pub fn setup<R: Runtime>(app: &AppHandle<R>) {
                 *startup_notice.lock().unwrap() = Some(left);
             }
         }
-        *app.state::<SelfUpdate>().repo.lock().unwrap() = status;
         // J17 : compilation du cœur inachevée reprise, exe prêt retrouvé
-        // (« relance requise » gardée d'une session à l'autre).
-        if let Some(commit) = core.resume().await {
-            let su = app.state::<SelfUpdate>();
-            let mut pending = su.restart_required.lock().unwrap();
-            if pending.is_none() {
-                *pending = Some(commit);
-            }
-        }
+        // (« relance requise » gardée d'une session à l'autre), mise à jour
+        // appliquée oubliée. Avant que `/ameliorer` soit permis : aucun
+        // cycle n'a pu poser `restart_required` entre-temps.
+        let resumed = core.resume().await;
+        settle_restart_required(&app.state::<SelfUpdate>().restart_required, resumed);
+        *app.state::<SelfUpdate>().repo.lock().unwrap() = status;
         if ready {
             let n = pipeline.cleanup_merged().await;
             if n > 0 {
@@ -899,7 +896,10 @@ fn ui_info(
         previous_hash: active.previous,
         build_commit: crate::build_info::BUILD_COMMIT.into(),
         contract: crate::build_info::CONTRACT.into(),
-        restart_required: su.restart_required.lock().unwrap().clone(),
+        restart_required: visible_restart_required(
+            su.restart_required.lock().unwrap().clone(),
+            crate::build_info::BUILD_COMMIT,
+        ),
         repo: su.repo.lock().unwrap().clone(),
         improve: su.current.lock().unwrap().clone(),
         push: improver
@@ -911,6 +911,19 @@ fn ui_info(
 
 /// J17 : compilation du cœur et redémarrage, gérés par Tauri.
 pub struct CoreUpdate(pub Arc<CoreUpdater>);
+
+/// Démarrage : `restart_required` d'après `CoreUpdater::resume`. Un commit
+/// qui attend une relance est remis ; sinon (rien à installer, ou mise à
+/// jour appliquée : l'exe en cours est ce commit) il revient à `None`.
+pub fn settle_restart_required(slot: &Mutex<Option<String>>, resumed: Option<String>) {
+    *slot.lock().unwrap() = resumed;
+}
+
+/// `UiInfo::restart_required` : jamais le commit de l'exe en cours (mise à
+/// jour déjà appliquée).
+pub fn visible_restart_required(pending: Option<String>, current: &str) -> Option<String> {
+    pending.filter(|c| !corebuild::same_commit(c, current))
+}
 
 /// État de la compilation du cœur (`Idle` si non géré).
 fn core_status<R: Runtime>(app: &AppHandle<R>) -> CoreUpdateStatus {
@@ -961,6 +974,14 @@ fn core_updater<R: Runtime>(app: &AppHandle<R>, paths: CorePaths) -> Arc<CoreUpd
     let core = Arc::new(CoreUpdater::new(paths, Arc::new(TauriBuilder::default())));
     core.set_host(Arc::new(LocalRestartHost { app: app.clone() }));
     let handle = app.clone();
+    // Cycle `/ameliorer` relu juste avant chaque installation (un cycle
+    // lancé pendant l'attente du repos la reporte).
+    let improving = app.clone();
+    core.set_improve_running(Arc::new(move || {
+        improving
+            .try_state::<Improver>()
+            .is_some_and(|i| i.is_running())
+    }));
     core.set_on_installing(Arc::new(move || {
         let handle = handle.clone();
         tauri::async_runtime::spawn(async move {

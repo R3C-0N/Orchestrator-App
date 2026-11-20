@@ -664,9 +664,33 @@ struct Inner {
     /// Commit à compiler par la tâche en cours (le plus récent demandé).
     wanted: Option<String>,
     worker: bool,
+    /// Annulation de la compilation en cours (commit remplacé).
+    cancel: Option<tokio::sync::watch::Sender<bool>>,
     waiting: Option<Waiting>,
     installing: Option<String>,
+    /// Un `restart_now` ou la tâche du repli décide ou installe : réservé
+    /// par un test-et-pose sous ce verrou (pas de double `RunUpdate`).
+    busy: bool,
     gen: u64,
+}
+
+/// Prédicat « un cycle `/ameliorer` est en cours ».
+pub type ImproveRunning = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Réservation du redémarrage (`Inner::busy`), libérée au drop.
+struct Busy(Arc<CoreUpdater>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().busy = false;
+    }
+}
+
+/// Se résout quand `rx` passe à vrai ; jamais si l'émetteur disparaît.
+async fn cancelled(mut rx: tokio::sync::watch::Receiver<bool>) {
+    if rx.wait_for(|c| *c).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Compilation du cœur et redémarrage (un par app).
@@ -677,6 +701,7 @@ pub struct CoreUpdater {
     min_free: u64,
     host: Mutex<Option<Arc<dyn RestartHost>>>,
     on_installing: Mutex<Option<OnInstalling>>,
+    improve_running: Mutex<Option<ImproveRunning>>,
     /// Commit de l'exe en cours (`build_info::BUILD_COMMIT`).
     current_commit: String,
     /// Exe installé à remplacer (celui de ce processus).
@@ -695,6 +720,7 @@ impl CoreUpdater {
             min_free: MIN_FREE_BYTES,
             host: Mutex::new(None),
             on_installing: Mutex::new(None),
+            improve_running: Mutex::new(None),
             current_commit: crate::build_info::BUILD_COMMIT.to_string(),
             installed: std::env::current_exe().unwrap_or_default(),
             force_after: FORCE_AFTER,
@@ -748,12 +774,24 @@ impl CoreUpdater {
         *self.on_installing.lock().unwrap() = Some(f);
     }
 
+    /// Cycle `/ameliorer` en cours : relu juste avant chaque installation
+    /// (un cycle lancé pendant l'attente du repos la reporte).
+    pub fn set_improve_running(&self, f: ImproveRunning) {
+        *self.improve_running.lock().unwrap() = Some(f);
+    }
+
+    fn improving(&self) -> bool {
+        let f = self.improve_running.lock().unwrap().clone();
+        f.is_some_and(|f| f())
+    }
+
     fn host(&self) -> Option<Arc<dyn RestartHost>> {
         self.host.lock().unwrap().clone()
     }
 
-    /// Un `RunUpdate` a été accepté : l'app se ferme pour être remplacée
-    /// (à la sortie, ne pas arrêter les sessions de l'hôte en rattachement).
+    /// Un `RunUpdate` a été accepté (ou est en cours) : l'app se ferme pour
+    /// être remplacée (à la sortie, ne pas arrêter les sessions de l'hôte
+    /// en rattachement).
     pub fn is_installing(&self) -> bool {
         self.inner.lock().unwrap().installing.is_some()
     }
@@ -768,7 +806,8 @@ impl CoreUpdater {
         self.record().map(|r| r.commit)
     }
 
-    /// État pour `UiInfo::core_update`.
+    /// État pour `UiInfo::core_update` (mémoire seulement : appelé toutes
+    /// les 2 s par l'interface).
     pub fn status(&self) -> CoreUpdateStatus {
         let identity = self.host().and_then(|h| h.identity());
         let g = self.inner.lock().unwrap();
@@ -808,14 +847,16 @@ impl CoreUpdater {
     }
 
     fn set_record(&self, rec: BuildRecord) {
+        let mut g = self.inner.lock().unwrap();
         self.save(&rec);
-        self.inner.lock().unwrap().record = Some(rec);
+        g.record = Some(rec);
     }
 
     /// « Relance requise » pour `commit` : compilation en tâche de fond,
     /// sauf si ce commit est déjà compilé, en cours ou en échec (voir
     /// [`CoreUpdater::retry`]), ou si l'exe en cours est déjà ce commit.
-    /// Vrai si une compilation est lancée.
+    /// Une compilation d'un autre commit en cours est interrompue. Vrai si
+    /// une compilation est lancée.
     pub fn request(self: &Arc<Self>, commit: &str) -> bool {
         if !valid_commit(commit) {
             tracing::warn!(commit, "compilation du cœur : commit invalide");
@@ -826,7 +867,7 @@ impl CoreUpdater {
         }
         {
             let g = self.inner.lock().unwrap();
-            if g.installing.is_some() {
+            if g.installing.is_some() || g.busy {
                 return false;
             }
             if g.record.as_ref().is_some_and(|r| r.commit == commit) {
@@ -837,7 +878,9 @@ impl CoreUpdater {
         true
     }
 
-    /// Lance (ou reprend) la compilation de `commit`.
+    /// Lance (ou reprend) la compilation de `commit` ; interrompt celle en
+    /// cours (jeton d'annulation : son futur est abandonné, npm et cargo
+    /// tués avec leur Job Object).
     fn start(self: &Arc<Self>, commit: &str) {
         let rec = BuildRecord {
             commit: commit.to_string(),
@@ -850,6 +893,9 @@ impl CoreUpdater {
             g.record = Some(rec);
             g.waiting = None;
             g.wanted = Some(commit.to_string());
+            if let Some(tx) = &g.cancel {
+                let _ = tx.send(true);
+            }
             !std::mem::replace(&mut g.worker, true)
         };
         tracing::info!(commit, "compilation du cœur demandée");
@@ -863,12 +909,17 @@ impl CoreUpdater {
     /// qu'aucun ne reste.
     async fn work(self: Arc<Self>) {
         loop {
-            let commit = {
+            let (commit, rx) = {
                 let mut g = self.inner.lock().unwrap();
                 match g.wanted.take() {
-                    Some(c) => c,
+                    Some(c) => {
+                        let (tx, rx) = tokio::sync::watch::channel(false);
+                        g.cancel = Some(tx);
+                        (c, rx)
+                    }
                     None => {
                         g.worker = false;
+                        g.cancel = None;
                         return;
                     }
                 }
@@ -878,8 +929,18 @@ impl CoreUpdater {
                 .filter(|r| r.commit == commit)
                 .map_or_else(now_ms, |r| r.since);
             let started = Instant::now();
-            let res = self.compile(&commit).await;
-            let superseded = self.inner.lock().unwrap().wanted.is_some();
+            let res = tokio::select! {
+                r = self.compile(&commit) => Some(r),
+                () = cancelled(rx) => None,
+            };
+            let Some(res) = res else {
+                // Futur abandonné : processus tués (Job Object) ; le
+                // worktree et la copie partielle sont supprimés ici.
+                tracing::info!(commit, "compilation du cœur interrompue : commit remplacé");
+                remove_build_tree(&self.paths.clone, &self.paths.worktree_for(&commit)).await;
+                let _ = std::fs::remove_dir_all(self.paths.update_dir().join(&commit));
+                continue;
+            };
             match &res {
                 Ok(b) => tracing::info!(
                     commit,
@@ -890,28 +951,35 @@ impl CoreUpdater {
                 ),
                 Err(e) => tracing::warn!(commit, "compilation du cœur en échec : {e}"),
             }
-            if superseded {
-                // Un commit plus récent attend : celui-ci est abandonné.
-                if res.is_ok() {
-                    let _ = std::fs::remove_dir_all(self.paths.update_dir().join(&commit));
+            let ok = res.is_ok();
+            let kept = {
+                // Test « remplacé » et pose du résultat sous le même verrou.
+                let mut g = self.inner.lock().unwrap();
+                if g.wanted.is_some() {
+                    false
+                } else {
+                    let rec = BuildRecord {
+                        commit: commit.clone(),
+                        since,
+                        phase: match res {
+                            Ok(b) => BuildPhase::Ready(b),
+                            Err(reason) => BuildPhase::Failed {
+                                reason,
+                                built: None,
+                            },
+                        },
+                    };
+                    self.save(&rec);
+                    g.record = Some(rec);
+                    true
                 }
-                continue;
-            }
-            let phase = match res {
-                Ok(b) => {
-                    self.remove_other_updates(&commit);
-                    BuildPhase::Ready(b)
-                }
-                Err(reason) => BuildPhase::Failed {
-                    reason,
-                    built: None,
-                },
             };
-            self.set_record(BuildRecord {
-                commit,
-                since,
-                phase,
-            });
+            if !kept {
+                // Un commit plus récent attend : celui-ci est abandonné.
+                let _ = std::fs::remove_dir_all(self.paths.update_dir().join(&commit));
+            } else if ok {
+                self.remove_other_updates(&commit);
+            }
         }
     }
 
@@ -996,18 +1064,68 @@ impl CoreUpdater {
         })
     }
 
+    /// `commit` est l'exe en cours ou plus ancien que lui : ascendance git
+    /// dans le clone, sinon (historiques divergents) date du commit. Faux
+    /// si l'un des deux est inconnu du clone (on ne jette rien).
+    pub async fn not_newer_than_current(&self, commit: &str) -> bool {
+        if same_commit(commit, &self.current_commit) {
+            return true;
+        }
+        if !valid_commit(&self.current_commit) {
+            return false;
+        }
+        let clone = &self.paths.clone;
+        let (Some(a), Some(b)) = (
+            git::resolve(clone, commit).await,
+            git::resolve(clone, &self.current_commit).await,
+        ) else {
+            return false;
+        };
+        if a == b {
+            return true;
+        }
+        let ancestor = |x: &str, y: &str| {
+            let (x, y) = (x.to_string(), y.to_string());
+            async move {
+                git::git_ok(clone, &["merge-base", "--is-ancestor", &x, &y])
+                    .await
+                    .unwrap_or(false)
+            }
+        };
+        if ancestor(&a, &b).await {
+            return true;
+        }
+        if ancestor(&b, &a).await {
+            return false;
+        }
+        let date = |c: String| async move {
+            git(clone, &["show", "-s", "--format=%ct", &c])
+                .await
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        };
+        match (date(a).await, date(b).await) {
+            (Some(da), Some(db)) => da <= db,
+            _ => false,
+        }
+    }
+
     /// Démarrage : relit `update\state.json`, supprime les worktrees de
     /// build restés, reprend une compilation inachevée (ou un exe prêt
-    /// disparu), oublie une mise à jour déjà appliquée (exe en cours = commit
-    /// compilé). Renvoie le commit qui attend une relance.
+    /// disparu), oublie une mise à jour déjà appliquée ou plus ancienne que
+    /// l'exe en cours. Renvoie le commit qui attend une relance.
     pub async fn resume(self: &Arc<Self>) -> Option<String> {
         let busy = self.inner.lock().unwrap().worker;
         if !busy {
             self.clear_build_trees().await;
         }
         let rec = read_state(&self.paths.state_file())?;
-        if same_commit(&rec.commit, &self.current_commit) {
-            tracing::info!(commit = %rec.commit, "mise à jour du cœur appliquée : update/ vidé");
+        if self.not_newer_than_current(&rec.commit).await {
+            tracing::info!(
+                commit = %rec.commit,
+                current = %self.current_commit,
+                "mise à jour du cœur appliquée ou dépassée : update/ vidé"
+            );
             let _ = std::fs::remove_dir_all(self.paths.update_dir());
             self.inner.lock().unwrap().record = None;
             return None;
@@ -1096,30 +1214,44 @@ impl CoreUpdater {
         Ok((commit, b))
     }
 
+    /// Réserve le redémarrage (test-et-pose sous verrou) ; `None` si un
+    /// autre appel décide ou installe déjà.
+    fn reserve(self: &Arc<Self>) -> Option<Busy> {
+        let mut g = self.inner.lock().unwrap();
+        if g.busy || g.installing.is_some() {
+            return None;
+        }
+        g.busy = true;
+        Some(Busy(self.clone()))
+    }
+
     /// `restart_now` : redémarre sur l'exe prêt. Refusé pendant un cycle
-    /// `/ameliorer` non terminé (`improve_running`). Rattachement : hôte
-    /// prévenu (`HoldForRestart`), puis `RunUpdate`. Repli : `RunUpdate`
-    /// dès que toutes les sessions sont au repos (attente en tâche de fond,
-    /// état `WaitingIdle`) ; `force` permis après [`FORCE_AFTER`]
-    /// d'attente.
+    /// `/ameliorer` non terminé (`improve_running`, ou le prédicat de
+    /// [`CoreUpdater::set_improve_running`]) et pendant un autre
+    /// `restart_now` ou une installation. Rattachement : hôte prévenu
+    /// (`HoldForRestart`), puis `RunUpdate`. Repli : `RunUpdate` dès que
+    /// toutes les sessions sont au repos (attente en tâche de fond, état
+    /// `WaitingIdle`) ; `force` permis après [`FORCE_AFTER`] d'attente.
     pub async fn restart_now(
         self: &Arc<Self>,
         force: bool,
         improve_running: bool,
     ) -> Result<CoreUpdateStatus, CoreError> {
-        if improve_running {
+        if improve_running || self.improving() {
             return Err(CoreError::InvalidArgument(
                 "amélioration en cours : attendre sa fin (ou l'annuler) avant de redémarrer".into(),
             ));
         }
-        if self.is_installing() {
-            return Ok(self.status());
-        }
+        let Some(_busy) = self.reserve() else {
+            return Err(CoreError::InvalidArgument(
+                "redémarrage déjà en cours".into(),
+            ));
+        };
         let (commit, built) = self.ready_exe()?;
         let host = self.host();
         let identity = host.as_ref().and_then(|h| h.identity());
         if reattach(&built.version, identity.as_ref()) {
-            self.install(&commit, &built, true).await?;
+            self.install(&commit, true).await?;
             return Ok(self.status());
         }
         // Repli.
@@ -1135,7 +1267,7 @@ impl CoreUpdater {
                 )));
             }
             tracing::warn!(commit, "redémarrage forcé : tours en cours perdus");
-            self.install(&commit, &built, false).await?;
+            self.install(&commit, false).await?;
             return Ok(self.status());
         }
         let idle = match &host {
@@ -1143,7 +1275,7 @@ impl CoreUpdater {
             None => true,
         };
         if idle {
-            self.install(&commit, &built, false).await?;
+            self.install(&commit, false).await?;
             return Ok(self.status());
         }
         let gen = {
@@ -1162,23 +1294,31 @@ impl CoreUpdater {
             "redémarrage en repli : attente du repos des sessions"
         );
         let me = self.clone();
-        tokio::spawn(async move { me.wait_idle_then_install(gen, commit, built).await });
+        tokio::spawn(async move { me.wait_idle_then_install(gen, commit).await });
         Ok(self.status())
     }
 
-    /// Tâche du repli : sonde le repos et installe dès qu'il est atteint.
-    async fn wait_idle_then_install(self: Arc<Self>, gen: u64, commit: String, built: BuiltExe) {
+    /// L'attente du repos de génération `gen` est toujours la courante.
+    fn waiting_gen(&self, gen: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .waiting
+            .as_ref()
+            .is_some_and(|w| w.gen == gen)
+    }
+
+    /// Tâche du repli : sonde le repos et installe dès qu'il est atteint ;
+    /// reporte tant qu'un cycle `/ameliorer` tourne ou qu'un `restart_now`
+    /// décide.
+    async fn wait_idle_then_install(self: Arc<Self>, gen: u64, commit: String) {
         loop {
             tokio::time::sleep(self.idle_poll).await;
-            let still = self
-                .inner
-                .lock()
-                .unwrap()
-                .waiting
-                .as_ref()
-                .is_some_and(|w| w.gen == gen);
-            if !still {
+            if !self.waiting_gen(gen) {
                 return;
+            }
+            if self.improving() {
+                continue;
             }
             let idle = match self.host() {
                 Some(h) => h.all_idle().await.unwrap_or_else(|e| {
@@ -1190,13 +1330,17 @@ impl CoreUpdater {
             if !idle {
                 continue;
             }
-            {
-                let g = self.inner.lock().unwrap();
-                if g.waiting.as_ref().is_none_or(|w| w.gen != gen) {
-                    return;
-                }
+            let Some(_busy) = self.reserve() else {
+                continue;
+            };
+            // Revérifié sous réservation, juste avant l'installation.
+            if !self.waiting_gen(gen) {
+                return;
             }
-            if let Err(e) = self.install(&commit, &built, false).await {
+            if self.improving() {
+                continue;
+            }
+            if let Err(e) = self.install(&commit, false).await {
                 tracing::warn!(commit, "redémarrage après le repos impossible : {e}");
             }
             return;
@@ -1204,9 +1348,36 @@ impl CoreUpdater {
     }
 
     /// `RunUpdate` à l'hôte (après `HoldForRestart` en rattachement), puis
-    /// [`OnInstalling`]. Échec : état `Failed` (exe gardé pour
-    /// `core_build_retry`).
-    async fn install(&self, commit: &str, built: &BuiltExe, hold: bool) -> Result<(), CoreError> {
+    /// [`OnInstalling`]. Juste avant : cycle `/ameliorer` revérifié, exe
+    /// revérifié (SHA-256, toujours `commit`). Échec du `RunUpdate` : état
+    /// `Failed` (exe gardé pour `core_build_retry`) et, en rattachement,
+    /// maintien de l'hôte libéré par `HoldForRestart(0)` : le protocole
+    /// figé n'a pas de requête d'annulation ; une nouvelle annonce de durée
+    /// nulle remplace la précédente (le client reste connecté, ses sessions
+    /// ne sont donc pas orphelines).
+    async fn install(&self, commit: &str, hold: bool) -> Result<(), CoreError> {
+        if self.improving() {
+            return Err(CoreError::InvalidArgument(
+                "amélioration en cours : redémarrage reporté".into(),
+            ));
+        }
+        let checked = self.ready_exe().and_then(|(ready, built)| {
+            if ready == commit {
+                Ok(built)
+            } else {
+                Err(CoreError::InvalidArgument(format!(
+                    "l'exe prêt est {ready}, pas {commit}"
+                )))
+            }
+        });
+        let built = match checked {
+            Ok(b) => b,
+            Err(e) => {
+                // Plus rien à installer : fin de l'attente du repos.
+                self.inner.lock().unwrap().waiting = None;
+                return Err(e);
+            }
+        };
         {
             let mut g = self.inner.lock().unwrap();
             g.waiting = None;
@@ -1233,8 +1404,16 @@ impl CoreUpdater {
                     Ok(())
                 };
                 match held {
-                    Ok(()) => h.run_update(update).await,
                     Err(e) => Err(e),
+                    Ok(()) => {
+                        let r = h.run_update(update).await;
+                        if r.is_err() && hold {
+                            if let Err(e) = h.hold_for_restart(Duration::ZERO).await {
+                                tracing::warn!("maintien de l'hôte non libéré : {e}");
+                            }
+                        }
+                        r
+                    }
                 }
             }
         };
@@ -1253,15 +1432,18 @@ impl CoreUpdater {
             }
             Err(e) => {
                 let since = self.record().map_or_else(now_ms, |r| r.since);
-                self.inner.lock().unwrap().installing = None;
-                self.set_record(BuildRecord {
+                let mut g = self.inner.lock().unwrap();
+                g.installing = None;
+                let rec = BuildRecord {
                     commit: commit.to_string(),
                     since,
                     phase: BuildPhase::Failed {
                         reason: format!("remplacement de l'exe : {e}"),
-                        built: Some(built.clone()),
+                        built: Some(built),
                     },
-                });
+                };
+                self.save(&rec);
+                g.record = Some(rec);
                 Err(e)
             }
         }

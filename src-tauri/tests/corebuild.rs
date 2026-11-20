@@ -98,6 +98,21 @@ struct FakeBuilder {
     seen: Mutex<Vec<(bool, bool)>>,
     /// Retarde le build (ms).
     delay_ms: u64,
+    /// Build de ce commit très lent (60 s) : sert à vérifier l'abandon.
+    slow: Mutex<Option<String>>,
+    /// Builds dont le futur a été abandonné avant sa fin.
+    aborted: Arc<AtomicUsize>,
+}
+
+/// Compte un abandon si le futur du build est détruit avant sa fin.
+struct AbortFlag(Arc<AtomicUsize>, bool);
+
+impl Drop for AbortFlag {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 fn is_reparse(p: &Path) -> bool {
@@ -132,9 +147,14 @@ impl CoreBuilder for FakeBuilder {
                 tree.join("marker.txt").is_file(),
                 is_reparse(&tree.join("node_modules")),
             ));
+            let mut flag = AbortFlag(self.aborted.clone(), true);
             if self.delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
             }
+            if self.slow.lock().unwrap().as_deref() == Some(commit) {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            flag.1 = false;
             if let Some(e) = self.fail.lock().unwrap().clone() {
                 return Err(format!("tauri build a échoué :\n{e}"));
             }
@@ -173,6 +193,8 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     updates: Mutex<Vec<RunUpdate>>,
     fail_update: Option<String>,
+    /// Retarde la réponse à `all_idle` (ms).
+    idle_delay_ms: u64,
 }
 
 impl FakeHost {
@@ -196,7 +218,12 @@ impl RestartHost for FakeHost {
         self.identity.clone()
     }
     fn all_idle(&self) -> BoxFut<'_, Result<bool, CoreError>> {
-        Box::pin(async move { Ok(self.idle.load(Ordering::SeqCst)) })
+        Box::pin(async move {
+            if self.idle_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.idle_delay_ms)).await;
+            }
+            Ok(self.idle.load(Ordering::SeqCst))
+        })
     }
     fn hold_for_restart(&self, within: Duration) -> BoxFut<'_, Result<(), CoreError>> {
         Box::pin(async move {
@@ -452,7 +479,109 @@ async fn newer_commit_supersedes_a_running_build() {
     assert!(s.paths.exe_for(&c2).is_file());
 }
 
+/// Deuxième commit (enfant du premier) dans le clone.
+fn second_commit(clone: &Path) -> String {
+    std::fs::write(clone.join("marker.txt"), "v2").unwrap();
+    git(clone, &["commit", "-q", "-am", "c2"]);
+    git(clone, &["rev-parse", "HEAD"])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn superseded_build_is_really_aborted() {
+    let s = setup("abort", false, FakeBuilder::default());
+    *s.builder.slow.lock().unwrap() = Some(s.commit.clone());
+    let c2 = second_commit(&s.paths.clone);
+    let core = s.arc();
+    core.request(&s.commit);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while s.builder.builds.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "build de c1 jamais lancé");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let t = Instant::now();
+    assert!(core.request(&c2));
+    let st = settled(&core).await;
+    // Le build de c1 (60 s) n'a pas été attendu : son futur est abandonné.
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    assert_eq!(
+        st,
+        CoreUpdateStatus::Ready {
+            commit: c2.clone(),
+            reattach: false
+        }
+    );
+    assert_eq!(s.builder.aborted.load(Ordering::SeqCst), 1);
+    assert_eq!(s.builder.builds.load(Ordering::SeqCst), 2);
+    assert!(!s.paths.worktree_for(&s.commit).exists());
+    assert!(!s.paths.update_dir().join(&s.commit).exists());
+    assert_eq!(worktrees(&s.paths.clone), 1);
+}
+
 // --- État persistant et reprise -----------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_never_offers_an_older_commit() {
+    let s = setup("older", false, FakeBuilder::default());
+    let c1 = s.commit.clone();
+    let c2 = second_commit(&s.paths.clone);
+    // Exe prêt de c1, mais l'exe en cours est c2 (plus récent).
+    std::fs::create_dir_all(s.paths.exe_for(&c1).parent().unwrap()).unwrap();
+    std::fs::write(s.paths.exe_for(&c1), "exe c1").unwrap();
+    let ready = |commit: &str| BuildRecord {
+        commit: commit.to_string(),
+        since: 1,
+        phase: BuildPhase::Ready(orchestrator_lib::selfupdate::corebuild::BuiltExe {
+            exe: s.paths.exe_for(commit).to_string_lossy().into_owned(),
+            sha256: sha256_hex(&s.paths.exe_for(commit)).unwrap_or_default(),
+            version: VersionInfo {
+                build_commit: commit.into(),
+                contract: "c".into(),
+                host_fp: HOST_FP.into(),
+                proto: PROTO,
+            },
+        }),
+    };
+    write_state(&s.paths.state_file(), &ready(&c1)).unwrap();
+    let core = Arc::new(s.updater().with_current_commit(c2.clone()));
+    assert_eq!(core.resume().await, None);
+    assert_eq!(core.status(), CoreUpdateStatus::Idle);
+    assert!(!s.paths.update_dir().exists());
+
+    // L'inverse (exe en cours c1, prêt c2) reste proposé.
+    std::fs::create_dir_all(s.paths.exe_for(&c2).parent().unwrap()).unwrap();
+    std::fs::write(s.paths.exe_for(&c2), "exe c2").unwrap();
+    write_state(&s.paths.state_file(), &ready(&c2)).unwrap();
+    let core = Arc::new(s.updater().with_current_commit(c1.clone()));
+    assert_eq!(core.resume().await.as_deref(), Some(c2.as_str()));
+    assert!(matches!(core.status(), CoreUpdateStatus::Ready { .. }));
+    assert_eq!(s.builder.builds.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_required_is_cleared_once_the_exe_is_on_the_commit() {
+    use orchestrator_lib::api::self_update::{settle_restart_required, visible_restart_required};
+    let s = setup("required", false, FakeBuilder::default());
+    let core = ready(&s).await;
+    // Avant le redémarrage : le commit attend une relance.
+    let slot = Mutex::new(None);
+    settle_restart_required(&slot, core.resume().await);
+    assert_eq!(slot.lock().unwrap().as_deref(), Some(s.commit.as_str()));
+    // Après : l'exe en cours est ce commit.
+    let after = Arc::new(s.updater().with_current_commit(s.commit.clone()));
+    let slot = Mutex::new(Some(s.commit.clone()));
+    settle_restart_required(&slot, after.resume().await);
+    assert_eq!(*slot.lock().unwrap(), None);
+    assert_eq!(after.status(), CoreUpdateStatus::Idle);
+    // Et jamais affiché pour le commit de l'exe en cours.
+    assert_eq!(
+        visible_restart_required(Some(s.commit.clone()), &s.commit[..12]),
+        None
+    );
+    assert_eq!(
+        visible_restart_required(Some(s.commit.clone()), "unknown"),
+        Some(s.commit.clone())
+    );
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn state_is_persistent_and_unfinished_build_resumes() {
@@ -650,9 +779,93 @@ async fn restart_now_reattach_holds_then_runs_update() {
     assert_eq!(u.restart_id, id, "identifiant de restart.json");
     assert_eq!(u.old_pid, std::process::id());
     assert_eq!(closed.load(Ordering::SeqCst), 1, "app fermée");
-    // Deuxième clic : rien de plus.
-    core.restart_now(false, false).await.unwrap();
+    // Deuxième clic : refusé, rien de plus.
+    let err = core.restart_now(false, false).await.unwrap_err();
+    assert!(err.to_string().contains("déjà en cours"), "{err}");
     assert_eq!(host.calls().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_restart_now_installs_once() {
+    let s = setup("double", false, FakeBuilder::default());
+    let core = ready(&s).await;
+    // Repli, sessions au repos, réponse lente : les deux appels se
+    // chevauchent pendant `all_idle`.
+    let host = Arc::new(FakeHost {
+        identity: Some(HostIdentity {
+            host_fp: "ffffffffffffffff".into(),
+            proto: PROTO,
+        }),
+        idle: AtomicBool::new(true),
+        idle_delay_ms: 200,
+        ..Default::default()
+    });
+    core.set_host(host.clone());
+    let (a, b) = tokio::join!(
+        core.restart_now(false, false),
+        core.restart_now(false, false)
+    );
+    let oks = [&a, &b].iter().filter(|r| r.is_ok()).count();
+    assert_eq!(oks, 1, "{a:?} / {b:?}");
+    let err = [a, b].into_iter().find_map(Result::err).unwrap();
+    assert!(err.to_string().contains("déjà en cours"), "{err}");
+    assert_eq!(host.calls(), vec!["run_update".to_string()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sha_is_checked_again_after_waiting_for_idle() {
+    let s = setup("sha-wait", false, FakeBuilder::default());
+    let core = ready(&s).await;
+    let host = FakeHost::with(Some("ffffffffffffffff"), false);
+    core.set_host(host.clone());
+    assert!(matches!(
+        core.restart_now(false, false).await.unwrap(),
+        CoreUpdateStatus::WaitingIdle { .. }
+    ));
+    // Exe modifié pendant l'attente, puis repos.
+    std::fs::write(s.paths.exe_for(&s.commit), "remplacé").unwrap();
+    host.idle.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while matches!(core.status(), CoreUpdateStatus::WaitingIdle { .. }) {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(host.calls().is_empty(), "aucun RunUpdate");
+    assert!(matches!(core.status(), CoreUpdateStatus::Failed { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn improve_cycle_started_while_waiting_postpones_install() {
+    let s = setup("improve-wait", false, FakeBuilder::default());
+    let core = ready(&s).await;
+    let improving = Arc::new(AtomicBool::new(false));
+    let flag = improving.clone();
+    core.set_improve_running(Arc::new(move || flag.load(Ordering::SeqCst)));
+    let host = FakeHost::with(Some("ffffffffffffffff"), false);
+    core.set_host(host.clone());
+    assert!(matches!(
+        core.restart_now(false, false).await.unwrap(),
+        CoreUpdateStatus::WaitingIdle { .. }
+    ));
+    // Un cycle démarre pendant l'attente, puis les sessions se reposent.
+    improving.store(true, Ordering::SeqCst);
+    host.idle.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(host.calls().is_empty(), "installation reportée");
+    assert!(matches!(
+        core.status(),
+        CoreUpdateStatus::WaitingIdle { .. }
+    ));
+    let err = core.restart_now(true, false).await.unwrap_err();
+    assert!(err.to_string().contains("amélioration en cours"), "{err}");
+    // Fin du cycle : installation.
+    improving.store(false, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !core.is_installing() {
+        assert!(Instant::now() < deadline, "{:?}", core.status());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(host.calls(), vec!["run_update".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -722,8 +935,17 @@ async fn replacement_failure_keeps_the_exe_for_retry() {
         fail_update: Some("lanceur indisponible".into()),
         ..Default::default()
     });
-    core.set_host(host);
+    core.set_host(host.clone());
     assert!(core.restart_now(false, false).await.is_err());
+    // Maintien de l'hôte libéré : `HoldForRestart(0)` après l'échec.
+    assert_eq!(
+        host.calls(),
+        vec![
+            format!("hold {}", RESTART_HOLD_MAX.as_secs()),
+            "run_update".into(),
+            "hold 0".into()
+        ]
+    );
     let st = core.status();
     let CoreUpdateStatus::Failed { reason, .. } = &st else {
         panic!("{st:?}")
