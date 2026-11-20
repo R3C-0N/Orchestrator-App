@@ -62,7 +62,7 @@ pub enum HostError {
     NotFound(String),
     #[error("lancement de l'hôte de sessions : {0}")]
     Spawn(String),
-    #[error("processus serveur du pipe refusé (pid {pid}, image {image}) : ce n'est pas l'hôte de sessions")]
+    #[error("hôte non reconnu : le serveur du pipe (pid {pid}, image {image}) n'est pas une copie connue de l'hôte de sessions")]
     ImageRefused { pid: u32, image: String },
     #[error("hôte de sessions refusé : {0}")]
     Refused(String),
@@ -99,7 +99,25 @@ pub enum HostStatus {
     Lost { reason: String },
     /// Un autre client a pris la place de celui-ci (`Push::Replaced`).
     Replaced,
+    /// Hôte demandé mais injoignable au choix du backend (pipe absent,
+    /// lancement raté, délai, hôte non reconnu : `refused`) : sessions dans
+    /// l'app. Jamais l'état d'une connexion.
+    Unavailable { reason: String, refused: bool },
 }
+
+impl HostStatus {
+    /// État « injoignable » d'après l'erreur de connexion.
+    pub fn unavailable(e: &HostError) -> Self {
+        HostStatus::Unavailable {
+            reason: e.to_string(),
+            refused: matches!(e, HostError::ImageRefused { .. }),
+        }
+    }
+}
+
+/// Début du message d'une requête dont la réponse est perdue avec le pipe
+/// (envoyée, résultat inconnu).
+pub const IN_FLIGHT_LOST: &str = "hôte de sessions arrêté pendant la requête";
 
 /// Vérification de l'image du processus serveur du pipe.
 #[derive(Debug, Clone)]
@@ -269,6 +287,44 @@ pub fn ensure_host_copy(plan: &SpawnPlan) -> Result<PathBuf, HostError> {
     Ok(target)
 }
 
+/// Supprime sous `root\<empreinte>\` les copies mises de côté (`*.old`) et
+/// les copies temporaires abandonnées (`*.tmp`) ; une copie encore en
+/// cours d'exécution est laissée (suppression refusée). Renvoie le nombre
+/// de fichiers supprimés.
+pub fn clean_old_copies(root: &Path) -> usize {
+    let Ok(dirs) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut n = 0;
+    for d in dirs.flatten() {
+        let Ok(files) = std::fs::read_dir(d.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let name = f.file_name().to_string_lossy().to_lowercase();
+            if (name.ends_with(".old") || name.ends_with(".tmp"))
+                && name.starts_with(&HOST_EXE.to_lowercase())
+                && std::fs::remove_file(f.path()).is_ok()
+            {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Vrai si le processus `pid` tourne encore (hôte planté ou seulement
+/// injoignable).
+#[cfg(windows)]
+pub fn process_alive(pid: u32) -> bool {
+    win::process_alive(pid)
+}
+
+#[cfg(not(windows))]
+pub fn process_alive(_pid: u32) -> bool {
+    false
+}
+
 /// Hôte lancé.
 #[derive(Debug)]
 pub struct SpawnedHost {
@@ -346,7 +402,8 @@ pub type Hook = Box<dyn FnOnce(&Result<Response, CoreError>) + Send>;
 pub type PushHandler = Arc<dyn Fn(Push) + Send + Sync>;
 
 struct Pending {
-    tx: oneshot::Sender<Result<Response, CoreError>>,
+    /// `None` après le délai : la réponse tardive ne sert plus qu'au rappel.
+    tx: Option<oneshot::Sender<Result<Response, CoreError>>>,
     hook: Option<Hook>,
 }
 
@@ -392,6 +449,9 @@ impl Connection {
             HostStatus::Replaced => Some(CoreError::Io(
                 "hôte de sessions : une autre fenêtre de l'app a pris la main".into(),
             )),
+            HostStatus::Unavailable { reason, .. } => Some(CoreError::Io(format!(
+                "hôte de sessions injoignable : {reason}"
+            ))),
         }
     }
 
@@ -417,7 +477,7 @@ impl Connection {
         self.pending
             .lock()
             .unwrap()
-            .insert(id, Pending { tx, hook });
+            .insert(id, Pending { tx: Some(tx), hook });
         // Pipe coupé entre la vérification et l'inscription : les requêtes
         // en attente ont peut-être déjà été échouées.
         if let Some(e) = self.refuse() {
@@ -432,11 +492,22 @@ impl Connection {
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err(self
-                .refuse()
-                .unwrap_or_else(|| CoreError::Io("hôte de sessions : réponse perdue".into()))),
+            // Envoyée, puis pipe coupé : résultat inconnu.
+            Ok(Err(_)) => Err(CoreError::Io(match self.refuse() {
+                Some(e) => format!("{IN_FLIGHT_LOST} : {e}"),
+                None => format!("{IN_FLIGHT_LOST} : réponse perdue"),
+            })),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                // Rappel gardé : une réponse tardive pose quand même la
+                // route ou l'attache (`Started`, `Attached`).
+                let mut map = self.pending.lock().unwrap();
+                if let Some(p) = map.get_mut(&id) {
+                    p.tx = None;
+                    if p.hook.is_none() {
+                        map.remove(&id);
+                    }
+                }
+                drop(map);
                 Err(CoreError::Timeout(format!(
                     "réponse de l'hôte de sessions ({} s)",
                     timeout.as_secs()
@@ -574,10 +645,13 @@ pub async fn connect(cfg: &ClientConfig, on_push: PushHandler) -> Result<Connect
     // Écriture.
     {
         let status = status.clone();
+        let pending = pending.clone();
         tokio::spawn(async move {
             while let Some(bytes) = out_rx.recv().await {
                 if let Err(e) = wr.write_all(&bytes).await {
                     mark_lost(&status, format!("écriture : {e}"));
+                    // Requêtes en attente : échouées tout de suite.
+                    pending.lock().unwrap().clear();
                     break;
                 }
                 let _ = wr.flush().await;
@@ -601,7 +675,9 @@ pub async fn connect(cfg: &ClientConfig, on_push: PushHandler) -> Result<Connect
                             if let Some(hook) = p.hook {
                                 hook(&res);
                             }
-                            let _ = p.tx.send(res);
+                            if let Some(tx) = p.tx {
+                                let _ = tx.send(res);
+                            }
                         }
                     }
                     Frame::Push(Push::Replaced) => {
@@ -652,6 +728,12 @@ struct Opened {
 
 /// Ouvre le pipe ; absent : lance l'hôte (si permis) et attend le pipe.
 async fn open_or_spawn(cfg: &ClientConfig) -> Result<(Opened, Option<bool>), HostError> {
+    if let Some(plan) = &cfg.spawn {
+        let n = clean_old_copies(&plan.root);
+        if n > 0 {
+            tracing::info!(n, "anciennes copies de l'hôte supprimées");
+        }
+    }
     let mut spawned: Option<SpawnedHost> = None;
     let mut deadline: Option<Instant> = None;
     loop {
@@ -737,8 +819,8 @@ mod win {
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+        QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     struct Owned(HANDLE);
@@ -756,6 +838,18 @@ mod win {
             return Err(std::io::Error::last_os_error());
         }
         Ok(pid)
+    }
+
+    pub fn process_alive(pid: u32) -> bool {
+        const STILL_ACTIVE: u32 = 259;
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return false;
+        }
+        let h = Owned(h);
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(h.0, &mut code) };
+        ok != 0 && code == STILL_ACTIVE
     }
 
     pub fn process_image(pid: u32) -> std::io::Result<PathBuf> {
@@ -859,6 +953,27 @@ mod tests {
         std::fs::write(&a, b"abime").unwrap();
         let b = ensure_host_copy(&plan).unwrap();
         assert_eq!(std::fs::read(&b).unwrap(), b"exe v1");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_and_temporary_copies_are_cleaned() {
+        let root = std::env::temp_dir().join(format!("orch-hostold-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("00000000000000aa");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "orchestrator.exe",
+            "orchestrator.exe.sha256",
+            "orchestrator.exe.1.old",
+            "orchestrator.exe.2.tmp",
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        assert_eq!(clean_old_copies(&root), 2);
+        assert!(dir.join("orchestrator.exe").exists());
+        assert!(dir.join("orchestrator.exe.sha256").exists());
+        assert!(!dir.join("orchestrator.exe.1.old").exists());
+        assert!(process_alive(std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

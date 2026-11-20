@@ -269,11 +269,17 @@ pub struct AppState {
     /// J17 : état de l'hôte quand il n'a pas été branché (incompatible,
     /// injoignable), pour le bandeau.
     host_note: Mutex<Option<HostStatus>>,
+    /// J17 : un envoi à la fois par session (message, réponse à une
+    /// question), dans l'ordre d'arrivée, jusqu'à sa remise.
+    send_locks: Mutex<HashMap<SessionKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// J17 : variable d'environnement qui force le mode des sessions
 /// (`local` ou `host`) ; sans elle : hôte en release, local en debug.
 pub const SESSIONS_ENV: &str = "ORCHESTRATOR_SESSIONS";
+
+/// J17 : code de la `notice` « hôte injoignable, sessions dans l'app ».
+pub const HOST_UNAVAILABLE: &str = "host.unavailable";
 
 /// J17 : où vivent les sessions principales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,6 +367,7 @@ impl AppState {
             remote: Mutex::new(None),
             backend_ready: tokio::sync::watch::channel(true).0,
             host_note: Mutex::new(None),
+            send_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -397,6 +404,7 @@ impl AppState {
                 Ok(cfg) => self.connect_host(cfg).await,
                 Err(e) => {
                     tracing::warn!("hôte de sessions indisponible ({e}) : sessions dans l'app");
+                    *self.host_note.lock().unwrap() = Some(HostStatus::unavailable(&e));
                     BackendKind::Local
                 }
             },
@@ -427,10 +435,12 @@ impl AppState {
                 }
             },
             Err(e) => {
-                tracing::warn!("hôte de sessions injoignable ({e}) : sessions dans l'app");
-                *self.host_note.lock().unwrap() = Some(HostStatus::Lost {
-                    reason: e.to_string(),
-                });
+                if matches!(e, crate::host::client::HostError::ImageRefused { .. }) {
+                    tracing::error!("{e} : sessions dans l'app");
+                } else {
+                    tracing::warn!("hôte de sessions injoignable ({e}) : sessions dans l'app");
+                }
+                *self.host_note.lock().unwrap() = Some(HostStatus::unavailable(&e));
                 BackendKind::Local
             }
         }
@@ -1203,36 +1213,117 @@ pub async fn start_session(
 }
 
 impl AppState {
-    /// J17 : en mode local après un refus d'hôte incompatible, `notice`
-    /// `host.incompatible` (bandeau, `detail` : « proto 2 ≠ 1 ») dans le fil
-    /// de chaque session lancée : rien ne la porterait sinon (aucune session
-    /// au moment du choix du backend). Vrai si émise.
+    /// J17 : en mode local faute d'hôte, `notice` dans le fil de chaque
+    /// session lancée (rien ne la porterait sinon : aucune session au moment
+    /// du choix du backend) :
+    /// - hôte d'une autre version : `host.incompatible` (erreur, `detail` :
+    ///   « proto 2 ≠ 1 ») ;
+    /// - hôte injoignable : `host.unavailable` (avertissement ; erreur si
+    ///   l'hôte n'est pas reconnu), `detail` : la raison.
+    ///
+    /// Vrai si émise.
     pub fn announce_host_note(&self, key: &SessionKey) -> bool {
         if self.remote().is_some() {
             return false;
         }
-        let Some(HostStatus::Incompatible { proto, .. }) = self.host_note.lock().unwrap().clone()
-        else {
-            return false;
+        let note = self.host_note.lock().unwrap().clone();
+        let (level, code, message, detail) = match note {
+            Some(HostStatus::Incompatible { proto, .. }) => (
+                NoticeLevel::Error,
+                super::remote::HOST_INCOMPATIBLE,
+                "hôte de sessions d'une autre version : sessions dans l'app, \
+                 elles ne survivront pas à un redémarrage"
+                    .to_string(),
+                format!("proto {proto} ≠ {}", crate::host::proto::PROTOCOL_VERSION),
+            ),
+            Some(HostStatus::Unavailable { reason, refused }) => (
+                if refused {
+                    NoticeLevel::Error
+                } else {
+                    NoticeLevel::Warn
+                },
+                HOST_UNAVAILABLE,
+                if refused {
+                    "hôte non reconnu : sessions dans l'app, \
+                     elles ne survivront pas à un redémarrage"
+                        .to_string()
+                } else {
+                    "hôte de sessions injoignable : sessions dans l'app, \
+                     elles ne survivront pas à un redémarrage"
+                        .to_string()
+                },
+                reason,
+            ),
+            _ => return false,
         };
         let Ok(s) = self.get(key) else {
             return false;
         };
         s.outlet().emit(
             EventBody::Notice {
-                level: NoticeLevel::Error,
-                code: super::remote::HOST_INCOMPATIBLE.into(),
-                message: "hôte de sessions d'une autre version : sessions dans l'app, \
-                          elles ne survivront pas à un redémarrage"
-                    .into(),
-                detail: Some(serde_json::Value::String(format!(
-                    "proto {proto} ≠ {}",
-                    crate::host::proto::PROTOCOL_VERSION
-                ))),
+                level,
+                code: code.into(),
+                message,
+                detail: Some(serde_json::Value::String(detail)),
             },
             now_ms(),
         );
         true
+    }
+
+    /// J17 : verrou d'envoi de la session `key`.
+    fn send_lock(&self, key: &SessionKey) -> Arc<tokio::sync::Mutex<()>> {
+        self.send_locks
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone()
+    }
+
+    /// J17 : corps de la commande `send_message`. Un envoi à la fois par
+    /// session, dans l'ordre d'arrivée, verrou tenu jusqu'à la remise au
+    /// processus ou à l'hôte : deux envois rapprochés ne s'inversent pas.
+    /// Images collées écrites par l'app avant l'envoi à l'hôte.
+    pub async fn send_ordered(&self, session: SessionKey, text: String) -> Result<(), CoreError> {
+        let lock = self.send_lock(&session);
+        let _one = lock.lock().await;
+        match self.backend_for(&session).await {
+            Backend::Local(s) => s.send_message(&session, &text),
+            Backend::Remote(r) => {
+                let text = super::pasted::materialize(&text, &super::pasted::paste_dir())?;
+                r.send_message(session, text).await
+            }
+        }
+    }
+
+    /// J17 : corps de `answer_question`, sous le verrou d'envoi.
+    pub async fn answer_ordered(
+        &self,
+        session: SessionKey,
+        request_id: String,
+        answers: Answers,
+        response: Option<String>,
+    ) -> Result<(), CoreError> {
+        let lock = self.send_lock(&session);
+        let _one = lock.lock().await;
+        let b = self.backend_for(&session).await;
+        b.get()
+            .answer_question(session, request_id, answers, response)
+            .await
+    }
+
+    /// J17 : corps de `skip_question`, sous le verrou d'envoi.
+    pub async fn skip_ordered(
+        &self,
+        session: SessionKey,
+        request_id: String,
+        reason: SkipReason,
+    ) -> Result<(), CoreError> {
+        let lock = self.send_lock(&session);
+        let _one = lock.lock().await;
+        let b = self.backend_for(&session).await;
+        b.get().skip_question(session, request_id, reason).await
     }
 
     /// Corps de `start_session` (J17 : aussi `SessionBackend::start_main`).
@@ -1296,21 +1387,15 @@ impl AppState {
     }
 }
 
-/// J17 : `async` (l'hôte répond par le pipe) ; images collées écrites par
-/// l'app avant l'envoi à l'hôte.
+/// J17 : `async` (l'hôte répond par le pipe) ; envois d'une session dans
+/// l'ordre ([`AppState::send_ordered`]).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn send_message(
     state: State<'_, AppState>,
     session: SessionKey,
     text: String,
 ) -> Result<(), CoreError> {
-    match state.backend_for(&session).await {
-        Backend::Local(s) => s.send_message(&session, &text),
-        Backend::Remote(r) => {
-            let text = super::pasted::materialize(&text, &super::pasted::paste_dir())?;
-            r.send_message(session, text).await
-        }
-    }
+    state.send_ordered(session, text).await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1423,9 +1508,8 @@ pub async fn answer_question(
     answers: Answers,
     response: Option<String>,
 ) -> Result<(), CoreError> {
-    let b = state.backend_for(&session).await;
-    b.get()
-        .answer_question(session, request_id, answers, response)
+    state
+        .answer_ordered(session, request_id, answers, response)
         .await
 }
 
@@ -1436,8 +1520,7 @@ pub async fn skip_question(
     request_id: String,
     reason: SkipReason,
 ) -> Result<(), CoreError> {
-    let b = state.backend_for(&session).await;
-    b.get().skip_question(session, request_id, reason).await
+    state.skip_ordered(session, request_id, reason).await
 }
 
 fn projects_root() -> Result<PathBuf, CoreError> {
@@ -1490,6 +1573,7 @@ pub async fn stop_session(
     state: State<'_, AppState>,
     session: SessionKey,
 ) -> Result<ExitInfo, CoreError> {
+    state.send_locks.lock().unwrap().remove(&session);
     let b = state.backend_for(&session).await;
     b.get().stop_session(session).await
 }

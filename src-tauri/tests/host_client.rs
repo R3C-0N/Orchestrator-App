@@ -475,7 +475,7 @@ async fn cut_pipe_emits_host_stopped_on_each_routed_session() {
         .await
         .unwrap();
     srv.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(8), async {
         while got.lock().unwrap().len() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -613,4 +613,266 @@ async fn hold_for_restart_zero_cancels_the_hold() {
     backend.hold_for_restart(Duration::ZERO).await.unwrap();
     backend.stop_all().await;
     srv.await.unwrap();
+}
+
+fn notices(evs: &[CoreEvent], code: &str) -> usize {
+    evs.iter()
+        .filter(|e| matches!(&e.body, EventBody::Notice { code: c, .. } if c == code))
+        .count()
+}
+
+fn recording_sink() -> (Sink, Arc<Mutex<Vec<CoreEvent>>>) {
+    let got: Arc<Mutex<Vec<CoreEvent>>> = Arc::default();
+    let g = got.clone();
+    let sink: Sink = Arc::new(move |batch: Vec<CoreEvent>| {
+        g.lock().unwrap().extend(batch);
+        true
+    });
+    (sink, got)
+}
+
+async fn started(s: &mut NamedPipeServer, id: u64, k: &SessionKey) {
+    respond(
+        s,
+        id,
+        Response::Started(SessionStarted {
+            session: k.clone(),
+            pid: 1,
+            claude_path: "claude.exe".into(),
+        }),
+    )
+    .await;
+}
+
+fn start_req() -> StartMain {
+    StartMain {
+        cwd: ".".into(),
+        resume: None,
+        model: None,
+    }
+}
+
+/// Deux envois concurrents sur la même session : le second ne part qu'après
+/// la remise du premier.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_sends_of_a_session_stay_in_order() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        // Lecture continue dans un fil à part : chaque requête reçue part
+        // dans un canal, dès son arrivée.
+        let (mut rd, mut wr) = tokio::io::split(server);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(Frame::Request { id, req }) = read_frame(&mut rd).await {
+                if tx.send((id, req)).is_err() {
+                    break;
+                }
+            }
+        });
+        let (id, req) = rx.recv().await.unwrap();
+        assert!(
+            matches!(req, Request::Send { ref text, .. } if text == "A"),
+            "{req:?}"
+        );
+        // Rien d'autre ne doit arriver avant la réponse au premier envoi.
+        let early = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+        assert!(
+            early.is_err(),
+            "second envoi parti avant la remise du premier : {early:?}"
+        );
+        write_frame(
+            &mut wr,
+            &Frame::Response {
+                id,
+                res: Ok(Response::Done),
+            },
+        )
+        .await
+        .unwrap();
+        let (id, req) = rx.recv().await.unwrap();
+        assert!(
+            matches!(req, Request::Send { ref text, .. } if text == "B"),
+            "{req:?}"
+        );
+        write_frame(
+            &mut wr,
+            &Frame::Response {
+                id,
+                res: Ok(Response::Done),
+            },
+        )
+        .await
+        .unwrap();
+    });
+    let state = Arc::new(AppState::new(std::env::temp_dir()));
+    assert!(matches!(
+        state.connect_host(cfg(&name, me())).await,
+        BackendKind::Host { .. }
+    ));
+    let key = SessionKey("s1".into());
+    let (s1, k1) = (state.clone(), key.clone());
+    let a = tokio::spawn(async move { s1.send_ordered(k1, "A".into()).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (s2, k2) = (state.clone(), key.clone());
+    let b = tokio::spawn(async move { s2.send_ordered(k2, "B".into()).await });
+    assert_eq!(a.await.unwrap(), Ok(()));
+    assert_eq!(b.await.unwrap(), Ok(()));
+    srv.await.unwrap();
+}
+
+/// Envoi écrit puis pipe coupé avant la réponse : erreur « envoi incertain ».
+#[tokio::test(flavor = "multi_thread")]
+async fn send_cut_in_flight_is_reported_as_uncertain() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let (_, req) = next_request(&mut server).await;
+        assert!(matches!(req, Request::Send { .. }));
+        drop(server);
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let e = backend
+        .send_message(SessionKey("s1".into()), "x".into())
+        .await;
+    assert_eq!(
+        e,
+        Err(CoreError::Io(
+            orchestrator_lib::api::remote::SEND_UNCERTAIN.into()
+        ))
+    );
+    srv.await.unwrap();
+}
+
+/// `Started` arrivé après le délai : la route est quand même posée, les
+/// événements de la session arrivent à sa page.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_started_still_routes_the_session() {
+    let name = pipe_name();
+    let key = SessionKey("s1".into());
+    let mut server = listen(&name);
+    let k = key.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let (id, _) = next_request(&mut server).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        started(&mut server, id, &k).await;
+        push(&mut server, 0, (1..=2).map(|n| ev(&k, n)).collect()).await;
+        drain(&mut server, Duration::from_millis(300)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    backend.set_timeouts(Duration::from_secs(5), Duration::from_millis(150));
+    let (sink, got) = recording_sink();
+    let e = backend
+        .start_main(start_req(), Attachment { sink, page_gen: 1 })
+        .await;
+    assert!(matches!(e, Err(CoreError::Timeout(_))), "{e:?}");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while got.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("événements de la session après la réponse tardive");
+    srv.await.unwrap();
+}
+
+/// Coupure, hôte un temps injoignable, puis le même hôte (même pid)
+/// revient : pas de `host.stopped`, sessions rattachées.
+#[tokio::test(flavor = "multi_thread")]
+async fn same_host_back_after_failed_attempts_is_not_reported_stopped() {
+    let name = pipe_name();
+    let key = SessionKey("s1".into());
+    let mut first = listen(&name);
+    let k = key.clone();
+    let n2 = name.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut first, PROTOCOL_VERSION).await;
+        let (id, _) = next_request(&mut first).await;
+        started(&mut first, id, &k).await;
+        push(&mut first, 0, vec![ev(&k, 1)]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(first);
+        // Pipe absent un moment : premiers essais en échec.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let mut second = listen(&n2);
+        handshake(&mut second, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut second).await;
+        assert!(matches!(req, Request::Attach { .. }), "{req:?}");
+        respond(
+            &mut second,
+            id,
+            Response::Attached {
+                sessions: vec![SessionResync {
+                    session: k.clone(),
+                    role: SessionRole::Main,
+                    cwd: ".".into(),
+                    pid: 1,
+                    resumed_from: None,
+                    history: None,
+                    events: (1..=3).map(|n| ev(&k, n)).collect(),
+                    running: true,
+                }],
+            },
+        )
+        .await;
+        drain(&mut second, Duration::from_millis(300)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let (sink, got) = recording_sink();
+    backend
+        .start_main(start_req(), Attachment { sink, page_gen: 1 })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while got.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rattachement au même hôte");
+    let evs = got.lock().unwrap().clone();
+    assert_eq!(notices(&evs, "host.stopped"), 0, "{evs:?}");
+    assert_eq!(evs.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+    srv.await.unwrap();
+}
+
+/// Hôte injoignable ou non reconnu au choix du backend : local, état
+/// `Unavailable` exposé (bandeau), `refused` pour un hôte non reconnu.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreachable_or_unknown_host_is_exposed_as_unavailable() {
+    let state = AppState::new(std::env::temp_dir());
+    assert_eq!(
+        state.connect_host(cfg(&pipe_name(), me())).await,
+        BackendKind::Local
+    );
+    assert!(matches!(
+        state.host_status(),
+        Some(HostStatus::Unavailable { refused: false, .. })
+    ));
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        server.connect().await.unwrap();
+        drain(&mut server, Duration::from_millis(300)).await
+    });
+    let root = std::env::temp_dir().join(format!("orch-host-root-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    assert_eq!(
+        state
+            .connect_host(cfg(&name, HostCheck::UnderRoot(root.clone())))
+            .await,
+        BackendKind::Local
+    );
+    match state.host_status() {
+        Some(HostStatus::Unavailable { refused, reason }) => {
+            assert!(refused);
+            assert!(reason.contains("hôte non reconnu"), "{reason}");
+        }
+        s => panic!("Unavailable attendu : {s:?}"),
+    }
+    assert!(srv.await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
 }

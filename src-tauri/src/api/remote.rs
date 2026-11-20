@@ -44,6 +44,25 @@ pub const STOP_ALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Coupure du pipe : délai du rattachement automatique au même hôte (sans
 /// le relancer).
 pub const RECOVER_TIMEOUT: Duration = Duration::from_secs(3);
+/// Pas des essais de rattachement automatique.
+pub const RECOVER_STEP: Duration = Duration::from_millis(300);
+
+/// Erreur d'un envoi (message, réponse à une question) dont la remise est
+/// inconnue : pipe coupé ou délai dépassé après l'écriture. L'interface
+/// l'affiche telle quelle.
+pub const SEND_UNCERTAIN: &str = "envoi incertain : vérifiez la conversation avant de renvoyer";
+
+/// Envoi au résultat inconnu ([`SEND_UNCERTAIN`]) ; autres erreurs
+/// inchangées.
+fn uncertain(e: CoreError) -> CoreError {
+    match &e {
+        CoreError::Io(m) if m.starts_with(client::IN_FLIGHT_LOST) => {
+            CoreError::Io(SEND_UNCERTAIN.into())
+        }
+        CoreError::Timeout(_) => CoreError::Io(SEND_UNCERTAIN.into()),
+        _ => e,
+    }
+}
 /// Événements gardés au plus pour une session encore sans route.
 pub const MAX_UNROUTED: usize = 20_000;
 
@@ -285,6 +304,8 @@ pub struct RemoteBackend {
     holding: AtomicBool,
     /// `host.stopped` déjà émis pour la coupure en cours.
     notified: AtomicBool,
+    /// Délais (ordinaire, lent) : [`REQUEST_TIMEOUT`], [`SLOW_TIMEOUT`].
+    timeouts: Mutex<(Duration, Duration)>,
     /// État de la connexion courante, recopié pour les abonnés.
     status: watch::Sender<HostStatus>,
 }
@@ -305,6 +326,7 @@ impl RemoteBackend {
             page_gen: AtomicU64::new(0),
             holding: AtomicBool::new(false),
             notified: AtomicBool::new(false),
+            timeouts: Mutex::new((REQUEST_TIMEOUT, SLOW_TIMEOUT)),
             status,
         });
         me.follow_status();
@@ -385,6 +407,12 @@ impl RemoteBackend {
                     "hôte de sessions : une autre fenêtre de l'app a pris la main".into(),
                 ))
             }
+            // Jamais l'état d'une connexion (choix du backend seulement).
+            HostStatus::Unavailable { reason, .. } => {
+                return Err(CoreError::Io(format!(
+                    "hôte de sessions injoignable : {reason}"
+                )))
+            }
         }
         self.reconnect().await
     }
@@ -424,19 +452,36 @@ impl RemoteBackend {
             HostStatus::Connected { .. } => return Ok(old),
             s => return Err(CoreError::Io(format!("hôte de sessions : {s:?}"))),
         };
+        let old_pid = old.info().pid;
         let mut cfg = self.cfg.clone();
         if !spawn {
             cfg.spawn = None;
-            cfg.connect_timeout = RECOVER_TIMEOUT;
+            cfg.connect_timeout = RECOVER_STEP;
         }
-        let conn = match client::connect(&cfg, push_handler(&self.router)).await {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                self.host_gone(&reason);
-                return Err(e.into());
+        // Sans relance : nouveaux essais tant que l'ancien hôte vit (il peut
+        // refuser un temps : connexions non vérifiées en surnombre).
+        let deadline = std::time::Instant::now() + RECOVER_TIMEOUT;
+        let conn = loop {
+            match client::connect(&cfg, push_handler(&self.router)).await {
+                Ok(c) => break Arc::new(c),
+                Err(e) => {
+                    let alive = client::process_alive(old_pid);
+                    if !spawn && alive && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(RECOVER_STEP).await;
+                        continue;
+                    }
+                    // Hôte mort, ou injoignable au-delà du délai : sessions
+                    // perdues. Hôte vivant mais refus ponctuel (relance
+                    // demandée) : routes gardées, nouvel essai plus tard.
+                    if !alive || !spawn {
+                        self.host_gone(&reason);
+                    }
+                    return Err(e.into());
+                }
             }
         };
-        let same = conn.info().pid == old.info().pid && !self.notified.load(Ordering::SeqCst);
+        // Même pid : même hôte vivant, ses sessions aussi.
+        let same = conn.info().pid == old_pid;
         if !conn.is_usable() {
             self.host_gone(&reason);
             let s = conn.status();
@@ -452,6 +497,7 @@ impl RemoteBackend {
                 "même hôte de sessions : rattachement sans trou"
             );
             *self.conn.lock().unwrap() = conn.clone();
+            self.notified.store(false, Ordering::SeqCst);
             self.follow_status();
             if let Some(gen) = self.router.resume_gen() {
                 let router = self.router.clone();
@@ -461,7 +507,7 @@ impl RemoteBackend {
                     }
                 });
                 self.router.sent_gen(gen);
-                conn.request_with(Request::Attach { page_gen: gen }, Some(hook), SLOW_TIMEOUT)
+                conn.request_with(Request::Attach { page_gen: gen }, Some(hook), self.t_slow())
                     .await?;
             }
             return Ok(conn);
@@ -486,11 +532,7 @@ impl RemoteBackend {
             });
             self.router.sent_gen(gen);
             let _ = conn
-                .request_with(
-                    Request::Attach { page_gen: gen },
-                    Some(hook),
-                    REQUEST_TIMEOUT,
-                )
+                .request_with(Request::Attach { page_gen: gen }, Some(hook), self.t_req())
                 .await;
         }
         Ok(conn)
@@ -524,10 +566,23 @@ impl RemoteBackend {
     /// (conditions vérifiées par l'hôte : client = exe installé, `old_pid`
     /// = pid du client, `exe` sous `update\`, `restart_id` court).
     pub async fn run_update(self: &Arc<Self>, run: RunUpdate) -> Result<(), CoreError> {
-        match self.call(Request::RunUpdate(run), REQUEST_TIMEOUT).await? {
+        match self.call(Request::RunUpdate(run), self.t_req()).await? {
             Response::Done => Ok(()),
             r => Err(unexpected("run_update", r)),
         }
+    }
+
+    /// Règle les délais de réponse (ordinaire, lent) ; tests.
+    pub fn set_timeouts(&self, request: Duration, slow: Duration) {
+        *self.timeouts.lock().unwrap() = (request, slow);
+    }
+
+    fn t_req(&self) -> Duration {
+        self.timeouts.lock().unwrap().0
+    }
+
+    fn t_slow(&self) -> Duration {
+        self.timeouts.lock().unwrap().1
     }
 
     /// Accès aux routes (tests).
@@ -572,7 +627,7 @@ impl SessionBackend for Arc<RemoteBackend> {
                 }
             });
             match conn
-                .request_with(Request::StartMain(req), Some(hook), SLOW_TIMEOUT)
+                .request_with(Request::StartMain(req), Some(hook), self.t_slow())
                 .await?
             {
                 Response::Started(s) => Ok(s),
@@ -588,8 +643,9 @@ impl SessionBackend for Arc<RemoteBackend> {
     ) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
             match self
-                .call(Request::Send { session, text }, REQUEST_TIMEOUT)
-                .await?
+                .call(Request::Send { session, text }, self.t_req())
+                .await
+                .map_err(uncertain)?
             {
                 Response::Done => Ok(()),
                 r => Err(unexpected("send", r)),
@@ -609,7 +665,7 @@ impl SessionBackend for Arc<RemoteBackend> {
                         session,
                         cancel_queued,
                     },
-                    REQUEST_TIMEOUT,
+                    self.t_req(),
                 )
                 .await?
             {
@@ -627,7 +683,7 @@ impl SessionBackend for Arc<RemoteBackend> {
         Box::pin(async move {
             super::commands::validate_model(&model)?;
             match self
-                .call(Request::SetModel { session, model }, REQUEST_TIMEOUT)
+                .call(Request::SetModel { session, model }, self.t_req())
                 .await?
             {
                 Response::Model { model } => Ok(model),
@@ -652,9 +708,10 @@ impl SessionBackend for Arc<RemoteBackend> {
                         answers,
                         response,
                     },
-                    REQUEST_TIMEOUT,
+                    self.t_req(),
                 )
-                .await?
+                .await
+                .map_err(uncertain)?
             {
                 Response::Done => Ok(()),
                 r => Err(unexpected("answer", r)),
@@ -676,9 +733,10 @@ impl SessionBackend for Arc<RemoteBackend> {
                         request_id,
                         reason,
                     },
-                    REQUEST_TIMEOUT,
+                    self.t_req(),
                 )
-                .await?
+                .await
+                .map_err(uncertain)?
             {
                 Response::Done => Ok(()),
                 r => Err(unexpected("skip", r)),
@@ -693,7 +751,7 @@ impl SessionBackend for Arc<RemoteBackend> {
                     Request::Stop {
                         session: session.clone(),
                     },
-                    SLOW_TIMEOUT,
+                    self.t_slow(),
                 )
                 .await;
             self.router.forget(&session);
@@ -716,7 +774,7 @@ impl SessionBackend for Arc<RemoteBackend> {
                         session,
                         session_id,
                     },
-                    SLOW_TIMEOUT,
+                    self.t_slow(),
                 )
                 .await?
             {
@@ -746,7 +804,7 @@ impl SessionBackend for Arc<RemoteBackend> {
             });
             self.router.sent_gen(gen);
             match conn
-                .request_with(Request::Attach { page_gen: gen }, Some(hook), SLOW_TIMEOUT)
+                .request_with(Request::Attach { page_gen: gen }, Some(hook), self.t_slow())
                 .await?
             {
                 Response::Attached { sessions } => Ok(sessions),
@@ -762,7 +820,7 @@ impl SessionBackend for Arc<RemoteBackend> {
 
     fn all_idle(&self) -> BoxFuture<'_, Result<bool, CoreError>> {
         Box::pin(async move {
-            match self.call(Request::AllIdle, REQUEST_TIMEOUT).await? {
+            match self.call(Request::AllIdle, self.t_req()).await? {
                 Response::Idle { idle } => Ok(idle),
                 r => Err(unexpected("all_idle", r)),
             }
@@ -773,7 +831,7 @@ impl SessionBackend for Arc<RemoteBackend> {
         Box::pin(async move {
             let secs = within.min(RESTART_HOLD_MAX).as_secs();
             match self
-                .call(Request::HoldForRestart { secs }, REQUEST_TIMEOUT)
+                .call(Request::HoldForRestart { secs }, self.t_req())
                 .await?
             {
                 Response::Done => {
