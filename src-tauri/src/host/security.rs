@@ -1,9 +1,14 @@
 //! Hôte de sessions (J17, agent A) : descripteur de sécurité du pipe,
 //! vérification du client (SID, session Windows, image).
 //!
-//! - DACL protégée au seul SID de l'utilisateur ([`pipe_sddl`]) : ni les
-//!   autres comptes, ni les processus de bas niveau d'intégrité (aucune ACE
-//!   pour eux) ; relue par [`handle_dacl_sddl`] (tests).
+//! - DACL protégée au seul SID de l'utilisateur ([`pipe_sddl`]) : les autres
+//!   comptes n'ont aucune ACE. Un processus du même compte à intégrité
+//!   basse (hors AppContainer) a pourtant le **même SID** : ce n'est pas la
+//!   DACL qui l'arrête, mais le label d'intégrité de l'objet (règle
+//!   « no-write-up »). Le descripteur pose ce label explicitement
+//!   (`S:(ML;;NW;;;ME)` : intégrité moyenne, écriture refusée aux niveaux
+//!   inférieurs) au lieu de compter sur le label implicite. DACL et label
+//!   relus par [`handle_dacl_sddl`] et [`handle_label_sddl`] (tests).
 //! - Client : pid donné par le noyau (`GetNamedPipeClientProcessId`), puis
 //!   jeton du processus (même SID, même session Windows) et image
 //!   (`QueryFullProcessImageNameW`) acceptée par [`ImagePolicy`].
@@ -26,7 +31,8 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenSessionId, TokenUser, DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    LABEL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows_sys::Win32::System::Threading::{
@@ -35,9 +41,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 /// SDDL du pipe : DACL protégée (`P` : pas d'héritage), accès complet au
-/// seul `sid`. Relue, `GA` devient `FA` (droits de fichier).
+/// seul `sid` (relue, `GA` devient `FA`, droits de fichier) ; label
+/// d'intégrité moyenne « no-write-up » (`S:(ML;;NW;;;ME)`).
 pub fn pipe_sddl(sid: &str) -> String {
-    format!("D:P(A;;GA;;;{sid})")
+    format!("D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)")
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -117,12 +124,21 @@ impl Drop for PipeSecurity {
 
 /// DACL d'un objet noyau (pipe), en SDDL (`D:P(A;;FA;;;S-1-5-…)`).
 pub fn handle_dacl_sddl(handle: RawHandle) -> io::Result<String> {
+    handle_sddl(handle, DACL_SECURITY_INFORMATION)
+}
+
+/// Label d'intégrité d'un objet noyau, en SDDL (`S:(ML;;NW;;;ME)`).
+pub fn handle_label_sddl(handle: RawHandle) -> io::Result<String> {
+    handle_sddl(handle, LABEL_SECURITY_INFORMATION)
+}
+
+fn handle_sddl(handle: RawHandle, what: OBJECT_SECURITY_INFORMATION) -> io::Result<String> {
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     let err = unsafe {
         GetSecurityInfo(
             handle as HANDLE,
             SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            what,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -138,7 +154,7 @@ pub fn handle_dacl_sddl(handle: RawHandle) -> io::Result<String> {
         ConvertSecurityDescriptorToStringSecurityDescriptorW(
             sd,
             SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
+            what,
             &mut s,
             std::ptr::null_mut(),
         )
@@ -376,7 +392,7 @@ mod tests {
     fn sddl_is_user_only() {
         assert_eq!(
             pipe_sddl("S-1-5-21-1-2-3-1001"),
-            "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)"
+            "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)S:(ML;;NW;;;ME)"
         );
     }
 

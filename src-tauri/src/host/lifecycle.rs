@@ -88,9 +88,15 @@ impl Lifecycle {
     }
 
     /// `HoldForRestart { secs }` : garde annoncée, bornée par
-    /// `restart_hold_max`.
+    /// `restart_hold_max` ; remplace la précédente. Durée nulle : garde
+    /// annulée, régime normal (client présent, sinon `orphan_grace` depuis
+    /// la perte du client).
     pub fn hold(&mut self, now: Instant, within: Duration) {
-        self.hold_until = Some(now + within.min(self.t.restart_hold_max));
+        self.hold_until = if within.is_zero() {
+            None
+        } else {
+            Some(now + within.min(self.t.restart_hold_max))
+        };
     }
 
     /// Échéance de la garde annoncée, s'il y en a une.
@@ -252,6 +258,41 @@ mod tests {
         assert_eq!(l.tick(t0 + 20 * S, obs(1, true, true)), Action::Keep);
         assert_eq!(l.tick(t0 + 21 * S, obs(1, false, false)), Action::Keep);
         assert_eq!(l.tick(t0 + 200 * S, obs(1, false, false)), Action::Keep);
+    }
+
+    #[test]
+    fn new_hold_replaces_and_zero_cancels() {
+        let t0 = Instant::now();
+        let mut l = Lifecycle::new(t(), t0);
+        l.hold(t0, 60 * S);
+        l.hold(t0, 120 * S);
+        assert_eq!(l.hold_until(), Some(t0 + 120 * S), "remplacée");
+        l.hold(t0, 10 * S);
+        assert_eq!(
+            l.hold_until(),
+            Some(t0 + 10 * S),
+            "remplacée, même plus courte"
+        );
+        l.hold(t0, Duration::ZERO);
+        assert_eq!(l.hold_until(), None, "annulée");
+        // Client perdu ensuite : régime ordinaire (`orphan_grace`), pas
+        // d'arrêt immédiat.
+        assert_eq!(l.tick(t0 + S, obs(1, false, false)), Action::Keep);
+        assert_eq!(l.tick(t0 + 300 * S, obs(1, false, false)), Action::Keep);
+        assert_eq!(
+            l.tick(t0 + 301 * S, obs(1, false, false)),
+            Action::StopSessions
+        );
+        // Annulée après la perte du client : délai compté depuis la perte.
+        let mut l = Lifecycle::new(t(), t0);
+        l.hold(t0, 600 * S);
+        assert_eq!(l.tick(t0 + S, obs(1, false, false)), Action::Keep);
+        assert_eq!(l.tick(t0 + 400 * S, obs(1, false, false)), Action::Keep);
+        l.hold(t0 + 400 * S, Duration::ZERO);
+        assert_eq!(
+            l.tick(t0 + 401 * S, obs(1, false, false)),
+            Action::StopSessions
+        );
     }
 
     #[test]

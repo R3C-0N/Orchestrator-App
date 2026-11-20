@@ -38,8 +38,72 @@ pub enum Out {
     Close,
 }
 
-/// File d'écriture d'une connexion.
-pub type Outbox = mpsc::UnboundedSender<Out>;
+/// Capacité de la file d'écriture d'une connexion (trames). Un client qui
+/// ne lit plus la remplit : sa connexion est fermée (il se rattachera en se
+/// reconnectant), au lieu de faire grossir la mémoire de l'hôte.
+pub const OUTBOX_CAP: usize = 1024;
+
+/// File d'écriture bornée d'une connexion, avec signal de fermeture
+/// immédiate (lu par l'écriture et la lecture de la connexion).
+#[derive(Clone)]
+pub struct Outbox {
+    tx: mpsc::Sender<Out>,
+    abort: Arc<watch::Sender<bool>>,
+}
+
+impl Outbox {
+    /// File de capacité `cap`, sa sortie et le signal de fermeture.
+    pub fn new(cap: usize) -> (Outbox, mpsc::Receiver<Out>, watch::Receiver<bool>) {
+        let (tx, rx) = mpsc::channel(cap);
+        let (abort, arx) = watch::channel(false);
+        (
+            Outbox {
+                tx,
+                abort: Arc::new(abort),
+            },
+            rx,
+            arx,
+        )
+    }
+
+    /// Met une trame en file. File pleine (client qui ne lit plus) :
+    /// connexion fermée, faux.
+    pub fn send(&self, f: Frame) -> bool {
+        match self.tx.try_send(Out::Frame(f)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if !self.is_aborted() {
+                    tracing::warn!("client qui ne lit plus (file pleine) : connexion fermée");
+                }
+                self.abort();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Fermeture après les trames déjà en file (immédiate si la file est
+    /// pleine).
+    pub fn close(&self) {
+        if self.tx.try_send(Out::Close).is_err() {
+            self.abort();
+        }
+    }
+
+    /// Fermeture immédiate.
+    pub fn abort(&self) {
+        self.abort.send_replace(true);
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        *self.abort.borrow()
+    }
+
+    /// Nouveau récepteur du signal de fermeture.
+    pub fn aborted(&self) -> watch::Receiver<bool> {
+        self.abort.subscribe()
+    }
+}
 
 /// Client « interface » courant.
 struct ClientSlot {
@@ -132,8 +196,8 @@ impl Registry {
                     pid,
                     "nouveau client : l'ancien est remplacé"
                 );
-                let _ = old.out.send(Out::Frame(Frame::Push(Push::Replaced)));
-                let _ = old.out.send(Out::Close);
+                old.out.send(Frame::Push(Push::Replaced));
+                old.out.close();
             }
             g.client = Some(ClientSlot {
                 conn,
@@ -198,8 +262,7 @@ impl Registry {
             if g.gen != gen {
                 return false;
             }
-            out.send(Out::Frame(Frame::Push(Push::Events { page_gen, batch })))
-                .is_ok()
+            out.send(Frame::Push(Push::Events { page_gen, batch }))
         });
         Some((sink, gen))
     }
@@ -226,10 +289,10 @@ impl Registry {
         // Une session morte est rendue une fois (son `exited` est dans le
         // journal), puis oubliée.
         self.forget_dead();
-        let _ = out.send(Out::Frame(Frame::Response {
+        out.send(Frame::Response {
             id,
             res: Ok(Response::Attached { sessions }),
-        }));
+        });
         drop(g);
         tracing::info!(conn, page_gen, gen, "client rattaché");
     }
@@ -450,5 +513,28 @@ impl Registry {
         .await
         .map_err(|e| CoreError::Io(e.to_string()))??;
         Ok(s.keep_history(h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// File bornée : un client qui ne lit plus est fermé, la mémoire ne
+    /// grossit pas.
+    #[tokio::test]
+    async fn full_outbox_aborts_the_connection() {
+        let (out, mut rx, mut aborted) = Outbox::new(2);
+        assert!(out.send(Frame::ShutdownWhenIdle));
+        assert!(out.send(Frame::ShutdownWhenIdle));
+        assert!(!out.is_aborted());
+        assert!(!out.send(Frame::ShutdownWhenIdle), "file pleine");
+        assert!(out.is_aborted());
+        assert!(*aborted.borrow_and_update());
+        // Fermeture demandée sur une file pleine : immédiate.
+        out.close();
+        assert!(matches!(rx.recv().await, Some(Out::Frame(_))));
+        assert!(matches!(rx.recv().await, Some(Out::Frame(_))));
+        assert!(rx.try_recv().is_err(), "rien au-delà de la capacité");
     }
 }

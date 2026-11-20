@@ -78,6 +78,8 @@ fn config(pipe: &str) -> HostConfig {
         },
         runner: RunnerTimeouts::default(),
         tick: Duration::from_millis(50),
+        hello_timeout: server::HELLO_TIMEOUT,
+        max_unverified: server::MAX_UNVERIFIED,
     }
 }
 
@@ -145,6 +147,13 @@ impl Client {
 
     async fn send(&mut self, f: &Frame) {
         server::write_frame(&mut self.wr, f).await.unwrap();
+    }
+
+    /// Octets bruts (trames malformées) ; l'hôte peut déjà avoir fermé.
+    async fn send_raw(&mut self, b: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let _ = self.wr.write_all(b).await;
+        let _ = self.wr.flush().await;
     }
 
     /// `Hello` puis `HelloAck` : (accepted, reason).
@@ -297,6 +306,14 @@ async fn dacl_is_user_sid_only() {
     let client = ClientOptions::new().open(&pipe).unwrap();
     let dacl = security::handle_dacl_sddl(client.as_raw_handle()).unwrap();
     assert_eq!(dacl, format!("D:P(A;;FA;;;{sid})"));
+    // Label explicite : intégrité moyenne, pas d'écriture depuis un niveau
+    // inférieur (même SID à intégrité basse refusé).
+    let label = security::handle_label_sddl(client.as_raw_handle()).unwrap();
+    // Relu, Windows ajoute le drapeau de contrôle `AI` au SACL.
+    assert!(
+        label == "S:(ML;;NW;;;ME)" || label == "S:AI(ML;;NW;;;ME)",
+        "{label}"
+    );
     assert_eq!(
         security::pipe_server_pid(client.as_raw_handle()).unwrap(),
         std::process::id()
@@ -852,4 +869,221 @@ async fn runner_rolls_back_when_new_exe_does_not_connect() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+// --- Avant `Hello` ------------------------------------------------------------
+
+/// `Hello` absent ou en retard : connexion fermée après le délai, sans
+/// `HelloAck`.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_or_late_hello_is_closed() {
+    let pipe = unique_pipe();
+    let mut c = config(&pipe);
+    c.hello_timeout = Duration::from_millis(300);
+    let host = start_host(c);
+    let mut silent = Client::connect(&pipe).await;
+    let t0 = Instant::now();
+    assert!(silent.wait_closed(Duration::from_secs(5)).await, "fermée");
+    assert!(t0.elapsed() >= Duration::from_millis(250));
+    assert!(silent.log.is_empty(), "aucune trame : {:?}", silent.log);
+
+    let mut late = Client::connect(&pipe).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    late.send_raw(
+        &orchestrator_lib::host::proto::encode(&Frame::Hello {
+            proto: PROTOCOL_VERSION,
+            build_commit: "t".into(),
+            host_fp: "0000000000000000".into(),
+            pid: std::process::id(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(late.wait_closed(Duration::from_secs(5)).await);
+    assert!(
+        !late.log.iter().any(|f| matches!(f, Frame::HelloAck { .. })),
+        "{:?}",
+        late.log
+    );
+    host.abort();
+}
+
+/// JSON malformé ou trame annoncée trop grande avant `Hello` : fermée
+/// aussitôt (rien n'est alloué pour la longueur annoncée).
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_or_oversized_first_frame_is_closed() {
+    let pipe = unique_pipe();
+    let host = start_host(config(&pipe));
+    let mut bad = Client::connect(&pipe).await;
+    let mut b = 5u32.to_le_bytes().to_vec();
+    b.extend_from_slice(b"{oops");
+    bad.send_raw(&b).await;
+    assert!(
+        bad.wait_closed(Duration::from_secs(3)).await,
+        "JSON malformé"
+    );
+    assert!(bad.log.is_empty());
+
+    for n in [
+        server::HELLO_MAX_FRAME as u32 + 1,
+        orchestrator_lib::host::proto::MAX_FRAME as u32,
+    ] {
+        let mut big = Client::connect(&pipe).await;
+        let t0 = Instant::now();
+        big.send_raw(&n.to_le_bytes()).await;
+        assert!(big.wait_closed(Duration::from_secs(3)).await, "{n} octets");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "fermée sans attendre le corps"
+        );
+    }
+    // L'hôte sert toujours.
+    let mut ok = Client::connect(&pipe).await;
+    assert!(ok.hello(PROTOCOL_VERSION).await.0);
+    host.abort();
+}
+
+/// Au plus `max_unverified` connexions non vérifiées : la suivante est
+/// fermée aussitôt ; la place se libère après le délai de `Hello`.
+#[tokio::test(flavor = "multi_thread")]
+async fn unverified_connections_are_capped() {
+    let pipe = unique_pipe();
+    let mut c = config(&pipe);
+    c.max_unverified = 2;
+    c.hello_timeout = Duration::from_millis(1500);
+    let host = start_host(c);
+    let s1 = Client::connect(&pipe).await;
+    let s2 = Client::connect(&pipe).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut third = Client::connect(&pipe).await;
+    assert!(
+        third.wait_closed(Duration::from_millis(800)).await,
+        "troisième connexion non vérifiée fermée aussitôt"
+    );
+    // Les deux muettes expirent : un vrai client passe.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut ok = Client::connect(&pipe).await;
+    assert!(ok.hello(PROTOCOL_VERSION).await.0);
+    drop((s1, s2));
+    host.abort();
+}
+
+// --- Mise à jour : une seule à la fois ----------------------------------------
+
+/// Deux `RunUpdate` : la seconde est refusée tant que la première tourne,
+/// puis le drapeau est rendu. L'« exe installé » est ce binaire de test
+/// (client reconnu) et l'ancienne app est ce processus, qui ne se ferme pas :
+/// le lanceur abandonne au délai d'attente, avant toute copie.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_run_update_is_rejected() {
+    let pipe = unique_pipe();
+    let dir = temp_dir("double");
+    let up = dir.join("update").join("abc");
+    std::fs::create_dir_all(&up).unwrap();
+    let exe = up.join("orchestrator.exe");
+    std::fs::write(&exe, b"nouvel exe").unwrap();
+    let me = std::env::current_exe().unwrap();
+    let mut c = config(&pipe);
+    c.update = Some(UpdatePaths {
+        update_root: dir.join("update"),
+        installed: me.clone(),
+    });
+    c.runner.old_app_exit = Duration::from_millis(1500);
+    let host = start_host(c);
+    let mut cl = Client::connect(&pipe).await;
+    assert!(cl.hello(PROTOCOL_VERSION).await.0);
+    let req = || {
+        Request::RunUpdate(RunUpdate {
+            exe: exe.display().to_string(),
+            sha256: runner::sha256_hex(b"nouvel exe").to_ascii_uppercase(),
+            installed: me.display().to_string(),
+            restart_id: "double".into(),
+            old_pid: std::process::id(),
+        })
+    };
+    assert!(matches!(cl.request(req()).await, Ok(Response::Done)));
+    let r = cl.request(req()).await;
+    assert!(matches!(r, Err(CoreError::Rejected(_))), "{r:?}");
+    // Premier lanceur abandonné (ancienne app toujours là) : drapeau rendu.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(matches!(cl.request(req()).await, Ok(Response::Done)));
+    assert!(me.is_file(), "exe de test intact");
+    assert!(!runner::old_path(&me).exists() && !runner::new_path(&me).exists());
+    host.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Chemin de succès : nouvel exe en place, connecté (simulé par le pid
+/// annoncé au lancement), `.old` gardé.
+#[tokio::test(flavor = "multi_thread")]
+async fn runner_replaces_and_keeps_old() {
+    let f = fake_install(&sys32("where.exe"), &sys32("whoami.exe"));
+    let old_bytes = std::fs::read(&f.paths.installed).unwrap();
+    let new_bytes = std::fs::read(&f.new_exe).unwrap();
+    let mut old = short_lived();
+    let pid = old.id();
+    let sha = runner::sha256_file(&f.new_exe).unwrap();
+    let installed = f.paths.installed.clone();
+    let v = runner::validate(&update_req(&f, &sha, pid), &f.paths, pid, &installed).unwrap();
+    let _ = old.wait();
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let o = runner::run_with(v, rx, RunnerTimeouts::default(), move |p| {
+        // Le nouvel exe « se connecte ».
+        tx.send_replace(Some(p));
+        std::mem::forget(tx);
+    })
+    .await
+    .unwrap();
+    let Outcome::Replaced { pid: new_pid } = o else {
+        panic!("remplacement attendu : {o:?}");
+    };
+    assert_eq!(std::fs::read(&f.paths.installed).unwrap(), new_bytes);
+    assert_eq!(
+        std::fs::read(runner::old_path(&f.paths.installed)).unwrap(),
+        old_bytes,
+        ".old gardé"
+    );
+    assert!(!runner::new_path(&f.paths.installed).exists());
+    assert_exits(new_pid, Duration::from_secs(10), "nouvel exe").await;
+    let t0 = Instant::now();
+    while std::fs::remove_dir_all(&f.dir).is_err() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "dossier temporaire verrouillé"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `HoldForRestart { secs: 0 }` (rattachement abandonné, étape C) annule la
+/// garde annoncée : client perdu ensuite → sessions arrêtées après
+/// `orphan_grace`, comme sans annonce.
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_hold_cancels_previous_hold() {
+    let pipe = unique_pipe();
+    let mut c = config(&pipe);
+    c.timeouts.orphan_grace = Duration::from_millis(300);
+    c.timeouts.idle_exit = Duration::from_millis(300);
+    let host = start_host(c);
+    let dir = temp_dir("hold0");
+    let pid = {
+        let mut cl = Client::connect(&pipe).await;
+        assert!(cl.hello(PROTOCOL_VERSION).await.0);
+        cl.request(Request::Attach { page_gen: 1 }).await.unwrap();
+        let (_, pid) = start_main(&mut cl, &dir).await;
+        cl.request(Request::HoldForRestart { secs: 30 })
+            .await
+            .unwrap();
+        cl.request(Request::HoldForRestart { secs: 0 })
+            .await
+            .unwrap();
+        pid
+    };
+    assert_exits(pid, Duration::from_secs(10), "garde annulée, client perdu").await;
+    tokio::time::timeout(Duration::from_secs(10), host)
+        .await
+        .expect("hôte sorti")
+        .unwrap()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
