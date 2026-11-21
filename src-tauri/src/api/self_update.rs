@@ -34,8 +34,8 @@ use super::backend::SessionBackend;
 use super::commands::AppState;
 use super::events::NoticeLevel;
 use super::types::{
-    CoreError, CoreUpdateStatus, ImproveStatus, ImproveStep, PushStatus, RepoStatus, RestartState,
-    SessionKey, UiInfo, UiSource, IMPROVE_EVENT,
+    CoreError, CoreUpdateStatus, HostState, ImproveStatus, ImproveStep, PushStatus, RepoStatus,
+    RestartState, SessionKey, UiInfo, UiSource, IMPROVE_EVENT,
 };
 use crate::process::locate::{display_path, locate_claude};
 use crate::process::spawn::LaunchOptions;
@@ -874,7 +874,14 @@ pub fn setup<R: Runtime>(app: &AppHandle<R>) {
             if n > 0 {
                 tracing::info!("{n} worktree(s) d'amélioration fusionné(s) supprimé(s)");
             }
-            pipeline.enable_push(push_requested).await;
+            // J17 : `main` renvoyé au démarrage (un envoi en panne à la
+            // fusion n'est pas mis en attente) ; sans effet s'il est à jour.
+            if matches!(
+                pipeline.enable_push(push_requested).await,
+                PushStatus::Enabled { .. }
+            ) {
+                pipeline.resend_main().await;
+            }
         } else if push_requested {
             pipeline.set_push(PushStatus::Disabled {
                 reason: "clone de l'app indisponible".into(),
@@ -888,6 +895,7 @@ fn ui_info(
     su: &SelfUpdate,
     improver: Option<&Improver>,
     core_update: CoreUpdateStatus,
+    host: Option<HostState>,
 ) -> UiInfo {
     let active = ui.active();
     UiInfo {
@@ -906,6 +914,7 @@ fn ui_info(
             .map(|i| i.pipeline.push_status())
             .unwrap_or(PushStatus::Off),
         core_update,
+        host,
     }
 }
 
@@ -925,54 +934,94 @@ pub fn visible_restart_required(pending: Option<String>, current: &str) -> Optio
     pending.filter(|c| !corebuild::same_commit(c, current))
 }
 
+/// État de l'hôte de sessions (`None` sans `AppState` ou en mode local).
+fn host_state<R: Runtime>(app: &AppHandle<R>) -> Option<HostState> {
+    app.try_state::<AppState>().and_then(|s| s.host_state())
+}
+
 /// État de la compilation du cœur (`Idle` si non géré).
 fn core_status<R: Runtime>(app: &AppHandle<R>) -> CoreUpdateStatus {
     app.try_state::<CoreUpdate>()
         .map_or(CoreUpdateStatus::Idle, |c| c.0.status())
 }
 
-/// Hôte de redémarrage par défaut, tant que le client de l'hôte de sessions
-/// n'est pas branché (étape F, [`CoreUpdater::set_host`]) : sessions dans
-/// l'app (repos lu sur `AppState`), aucun hôte (donc repli), pas de lanceur
-/// (`RunUpdate` refusé : état `Failed` avec la raison).
-struct LocalRestartHost<R: Runtime> {
+/// Hôte de redémarrage de l'app ([`CoreUpdater::set_host`]), relu à chaque
+/// appel sur `AppState` : l'hôte de sessions branché (`AppState::remote`,
+/// connecté) quand il y en a un, y compris après une reconnexion à un hôte
+/// relancé ; sinon sessions dans l'app (repos lu sur `AppState`), aucun
+/// hôte (donc repli) et pas de lanceur (`RunUpdate` refusé : état `Failed`
+/// avec la raison). `identity` lit le `HelloAck` gardé en mémoire (appelé à
+/// chaque `get_ui_info`).
+struct AppRestartHost<R: Runtime> {
     app: AppHandle<R>,
 }
 
-impl<R: Runtime> RestartHost for LocalRestartHost<R> {
+impl<R: Runtime> AppRestartHost<R> {
+    /// Hôte branché et connecté.
+    fn remote(&self) -> Option<Arc<crate::api::remote::RemoteBackend>> {
+        self.app.try_state::<AppState>()?.remote().filter(|r| {
+            matches!(
+                r.status(),
+                crate::host::client::HostStatus::Connected { .. }
+            )
+        })
+    }
+}
+
+impl<R: Runtime> RestartHost for AppRestartHost<R> {
     fn identity(&self) -> Option<HostIdentity> {
-        None
+        self.remote().map(|r| {
+            let info = r.host_info();
+            HostIdentity {
+                host_fp: info.host_fp,
+                proto: info.proto,
+            }
+        })
     }
 
     fn all_idle(&self) -> BoxFut<'_, Result<bool, CoreError>> {
         Box::pin(async move {
             let state = self.app.state::<AppState>();
-            SessionBackend::all_idle(&*state).await
+            // Sessions de l'app (repli local) et de l'hôte connecté (pipe
+            // coupé : ses sessions sont mortes avec lui).
+            let local = SessionBackend::all_idle(&*state).await?;
+            match self.remote() {
+                Some(r) if local => SessionBackend::all_idle(&r).await,
+                _ => Ok(local),
+            }
         })
     }
 
-    fn hold_for_restart(&self, _within: Duration) -> BoxFut<'_, Result<(), CoreError>> {
-        Box::pin(async { Ok(()) })
+    fn hold_for_restart(&self, within: Duration) -> BoxFut<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            match self.remote() {
+                Some(r) => SessionBackend::hold_for_restart(&r, within).await,
+                None => Ok(()),
+            }
+        })
     }
 
     fn run_update(
         &self,
-        _update: crate::host::proto::RunUpdate,
+        update: crate::host::proto::RunUpdate,
     ) -> BoxFut<'_, Result<(), CoreError>> {
-        Box::pin(async {
-            Err(CoreError::Unsupported(
-                "hôte de sessions indisponible : pas de lanceur pour remplacer l'exe".into(),
-            ))
+        Box::pin(async move {
+            match self.remote() {
+                Some(r) => r.run_update(update).await,
+                None => Err(CoreError::Unsupported(
+                    "hôte de sessions indisponible : pas de lanceur pour remplacer l'exe".into(),
+                )),
+            }
         })
     }
 }
 
-/// [`CoreUpdater`] de l'app : `tauri build` réel, hôte local par défaut,
-/// fermeture de l'app après un `RunUpdate` accepté (l'hôte attend la fin de
-/// ce processus pour remplacer l'exe).
+/// [`CoreUpdater`] de l'app : `tauri build` réel, hôte lu sur `AppState`
+/// ([`AppRestartHost`]), fermeture de l'app après un `RunUpdate` accepté
+/// (l'hôte attend la fin de ce processus pour remplacer l'exe).
 fn core_updater<R: Runtime>(app: &AppHandle<R>, paths: CorePaths) -> Arc<CoreUpdater> {
     let core = Arc::new(CoreUpdater::new(paths, Arc::new(TauriBuilder::default())));
-    core.set_host(Arc::new(LocalRestartHost { app: app.clone() }));
+    core.set_host(Arc::new(AppRestartHost { app: app.clone() }));
     let handle = app.clone();
     // Cycle `/ameliorer` relu juste avant chaque installation (un cycle
     // lancé pendant l'attente du repos la reporte).
@@ -1069,7 +1118,13 @@ pub fn get_ui_info<R: Runtime>(
     su: State<'_, SelfUpdate>,
 ) -> UiInfo {
     let improver = app.try_state::<Improver>();
-    ui_info(&ui, &su, improver.as_deref(), core_status(&app))
+    ui_info(
+        &ui,
+        &su,
+        improver.as_deref(),
+        core_status(&app),
+        host_state(&app),
+    )
 }
 
 /// Signal « prêt » de l'interface, après son montage et `attach_sessions`.
@@ -1294,6 +1349,7 @@ pub fn ui_rollback(
     }
     let before = ui.active();
     let core_update = core_status(&app);
+    let host = host_state(&app);
     ui.rollback(&app)?;
     let left = match (before.source, before.hash) {
         (UiSource::Disk, Some(h)) => Some(h),
@@ -1338,7 +1394,7 @@ pub fn ui_rollback(
             });
         }
     }
-    Ok(ui_info(&ui, &su, Some(&improver), core_update))
+    Ok(ui_info(&ui, &su, Some(&improver), core_update, host))
 }
 
 #[cfg(test)]

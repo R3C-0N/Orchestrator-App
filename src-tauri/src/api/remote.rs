@@ -863,3 +863,19 @@ impl SessionBackend for Arc<RemoteBackend> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// L'interface reconnaît l'envoi incertain à son texte exact
+    /// (`SEND_UNCERTAIN` de `src/lib/state/restart.ts`).
+    #[test]
+    fn send_uncertain_text_matches_the_interface() {
+        let ts = include_str!("../../../src/lib/state/restart.ts");
+        assert!(
+            ts.contains(&format!("SEND_UNCERTAIN = \"{SEND_UNCERTAIN}\"")),
+            "SEND_UNCERTAIN diffère entre le cœur et l'interface"
+        );
+    }
+}

@@ -18,6 +18,7 @@ import type { CoreEvent } from "./bindings/CoreEvent";
 import type { CoreUpdateStatus } from "./bindings/CoreUpdateStatus";
 import type { EventBody } from "./bindings/EventBody";
 import type { HistoryLoaded } from "./bindings/HistoryLoaded";
+import type { HostState } from "./bindings/HostState";
 import type { ImproveStatus } from "./bindings/ImproveStatus";
 import type { ImproveStep } from "./bindings/ImproveStep";
 import type { ImproveWaiting } from "./bindings/ImproveWaiting";
@@ -683,6 +684,8 @@ export type MockSelfUpdateOptions = {
   mainPush?: MockMainPushOutcome;
   /** J17 : signal de l'hôte des sessions à afficher (`host=stopped|incompatible`). */
   host?: "stopped" | "incompatible";
+  /** J17 : état de l'hôte rendu par `get_ui_info` (`host=unavailable|refused|replaced|connecting`). */
+  hostState?: HostState;
 };
 
 /**
@@ -700,6 +703,9 @@ export type MockCoreScenario = "building" | "ready" | "ready_fallback" | "waitin
 export type MockMainPushOutcome = "pushed" | "rejected" | "failed";
 
 /** Raison d'une compilation du cœur simulée en échec. */
+/** J17 : raison simulée d'un hôte injoignable (`host=unavailable`). */
+export const MOCK_HOST_UNAVAILABLE = "pipe absent après 10 s (simulé)";
+
 export const MOCK_CORE_FAIL = "cargo build : error[E0425] dans src-tauri/src/host/client.rs (simulé)";
 /** Commit du cœur simulé. */
 export const MOCK_CORE_COMMIT = "c0ffee1234567890";
@@ -914,7 +920,8 @@ export function mockLiveSessions(rows: number, historyRows = 0, seed = 15): Sess
  * `force=<ms>` (délai avant « Redémarrer quand même »), `restored=demo|<json>`
  * (`LaunchInfo.restored`, avec les sessions vivantes de ses onglets),
  * `main=pushed|rejected|failed` (envoi de `main`, avec `push=pushed`),
- * `host=stopped|incompatible` (bandeau de l'hôte).
+ * `host=stopped|incompatible` (bandeau de l'hôte tiré d'une `notice`),
+ * `host=unavailable|refused|replaced|connecting` (`UiInfo.host`, bandeau sans session).
  */
 export function mockSelfUpdateFromUrl(search: string): MockSelfUpdateOptions & { stepMs?: number } {
   const p = new URLSearchParams(search);
@@ -965,6 +972,10 @@ export function mockSelfUpdateFromUrl(search: string): MockSelfUpdateOptions & {
   if (main === "pushed" || main === "rejected" || main === "failed") out.mainPush = main;
   const host = p.get("host");
   if (host === "stopped" || host === "incompatible") out.host = host;
+  if (host === "unavailable" || host === "refused")
+    out.hostState = { state: "unavailable", reason: MOCK_HOST_UNAVAILABLE, refused: host === "refused" };
+  if (host === "replaced") out.hostState = { state: "replaced" };
+  if (host === "connecting") out.hostState = { state: "connecting" };
   return out;
 }
 
@@ -1072,6 +1083,7 @@ export class MockSelfUpdate {
     improve: null,
     push: { state: "off" },
     core_update: { state: "idle" },
+    host: null,
   };
   readyCalls: (string | null)[] = [];
   /** Commandes reçues, dans l'ordre (vérifiées par les tests e2e). */
@@ -1122,6 +1134,7 @@ export class MockSelfUpdate {
     if (opts.repo) this.info.repo = opts.repo;
     this.restored = opts.restored ?? null;
     this.host = opts.host ?? null;
+    if (opts.hostState) this.info.host = opts.hostState;
     this.mainPush = opts.mainPush ?? null;
     this.coreBuildMs = opts.coreBuildMs ?? 3000;
     this.forceAfterMs = opts.forceAfterMs ?? 600_000;

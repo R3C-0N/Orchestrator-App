@@ -66,19 +66,30 @@ pub fn default_log_dir() -> Option<PathBuf> {
 /// Installe le journal. Renvoie le dossier, ou `None` si le journal est
 /// indisponible (l'app continue sans journal). Appelée une fois, au démarrage.
 pub fn init() -> Option<PathBuf> {
+    init_with_prefix(APP_LOG_PREFIX)
+}
+
+/// Préfixe du fichier de journal de l'app.
+pub const APP_LOG_PREFIX: &str = "orchestrator";
+/// Préfixe du fichier de journal de l'hôte de sessions (J17, `--host`) :
+/// chaque processus écrit dans son propre fichier.
+pub const HOST_LOG_PREFIX: &str = "orchestrator-host";
+
+/// [`init`] avec un préfixe de fichier choisi.
+pub fn init_with_prefix(prefix: &str) -> Option<PathBuf> {
     let dir = default_log_dir()?;
-    if let Err(e) = init_in(&dir) {
+    if let Err(e) = init_in(&dir, prefix) {
         eprintln!("journal indisponible dans {} : {e}", dir.display());
         return None;
     }
     Some(dir)
 }
 
-fn init_in(dir: &Path) -> io::Result<()> {
+fn init_in(dir: &Path, prefix: &str) -> io::Result<()> {
     fs::create_dir_all(dir.join("raw"))?;
     let appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
-        .filename_prefix("orchestrator")
+        .filename_prefix(prefix)
         .filename_suffix("log")
         .max_log_files(KEEP_DAYS as usize)
         .build(dir)
@@ -115,6 +126,8 @@ fn init_in(dir: &Path) -> io::Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         dir = %dir.display(),
         raw_purged = removed,
+        pid = std::process::id(),
+        journal = prefix,
         "démarrage de l'app"
     );
     Ok(())

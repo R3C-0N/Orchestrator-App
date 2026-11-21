@@ -594,6 +594,48 @@ impl Pipeline {
         sent
     }
 
+    /// J17 : renvoie `main` du clone (tête courante) si l'envoi est activé :
+    /// un envoi de `main` en panne à la fusion n'est pas mis en attente, il
+    /// est refait ici au démarrage (et à la fusion suivante). Avance rapide
+    /// seulement, comme à la fusion (`push::push_main`) ; déjà à jour :
+    /// rien n'est envoyé. `None` : envoi désactivé ou `main` illisible.
+    pub async fn resend_main(&self) -> Option<crate::api::types::MainPushResult> {
+        let PushStatus::Enabled { url } = self.push_status() else {
+            return None;
+        };
+        let _l = self.push_lock.lock().await;
+        let env = self.push_env();
+        let head = env
+            .git(
+                &self.repo.dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "refs/heads/main^{commit}",
+                ],
+            )
+            .await
+            .ok()?;
+        let head = head.trim().to_string();
+        let res = push::push_main(
+            &self.repo.dir,
+            &url,
+            &self.push_origin,
+            &env,
+            &head,
+            push::PUSH_TIMEOUT,
+        )
+        .await;
+        match &res {
+            crate::api::types::MainPushResult::Pushed { commit } => {
+                tracing::info!(commit = %commit, "main du clone à jour sur le dépôt distant")
+            }
+            r => tracing::warn!(?r, "main du clone non renvoyé au démarrage"),
+        }
+        Some(res)
+    }
+
     pub(crate) fn set_push(&self, state: PushStatus) {
         if let Ok(mut p) = self.push.lock() {
             *p = state;

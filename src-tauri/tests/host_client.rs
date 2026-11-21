@@ -876,3 +876,43 @@ async fn unreachable_or_unknown_host_is_exposed_as_unavailable() {
     assert!(srv.await.unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// J17, étape F : hôte compatible d'une autre empreinte (l'ancien hôte après
+/// un redémarrage en repli) : `ShutdownWhenIdle`, attente de sa sortie, puis
+/// nouvelle connexion ; encore là (sessions vivantes, ici le processus de
+/// test) : il reste l'hôte.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_host_is_asked_to_leave_then_kept_while_busy() {
+    let name = pipe_name();
+    let mut first = listen(&name);
+    let n2 = name.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut first, PROTOCOL_VERSION).await;
+        // Seconde instance prête avant que le client ne revienne.
+        let mut second = ServerOptions::new().create(&n2).unwrap();
+        let rest = drain(&mut first, Duration::from_millis(800)).await;
+        handshake(&mut second, PROTOCOL_VERSION).await;
+        (rest, second)
+    });
+    let root = std::env::temp_dir().join(format!("orch-older-host-{}", uuid::Uuid::new_v4()));
+    let mut c = cfg(&name, me());
+    c.spawn = Some(client::SpawnPlan {
+        source: std::env::current_exe().unwrap(),
+        root: root.clone(),
+        host_fp: "ffffffffffffffff".into(),
+    });
+    let state = AppState::new(std::env::temp_dir());
+    let t0 = std::time::Instant::now();
+    assert!(matches!(
+        state.connect_host(c).await,
+        BackendKind::Host { .. }
+    ));
+    assert!(t0.elapsed() >= orchestrator_lib::api::commands::OLDER_HOST_EXIT);
+    let (rest, _second) = srv.await.unwrap();
+    assert!(
+        matches!(rest.as_slice(), [Frame::ShutdownWhenIdle]),
+        "{rest:?}"
+    );
+    assert!(state.remote().is_some());
+    let _ = std::fs::remove_dir_all(root);
+}

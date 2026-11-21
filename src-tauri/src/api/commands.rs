@@ -281,6 +281,20 @@ pub const SESSIONS_ENV: &str = "ORCHESTRATOR_SESSIONS";
 /// J17 : code de la `notice` « hôte injoignable, sessions dans l'app ».
 pub const HOST_UNAVAILABLE: &str = "host.unavailable";
 
+/// J17 : attente de la sortie d'un hôte d'une autre empreinte, vide, avant
+/// de lancer celui de cet exe ([`AppState::connect_host`]).
+pub const OLDER_HOST_EXIT: Duration = Duration::from_secs(5);
+
+/// J17 : hôte connecté d'une autre empreinte que celle que cet exe lancerait
+/// (production seulement : `cfg.spawn` donné).
+fn older_host(r: &RemoteBackend, cfg: &ClientConfig) -> bool {
+    matches!(r.status(), HostStatus::Connected { .. })
+        && cfg
+            .spawn
+            .as_ref()
+            .is_some_and(|s| !s.host_fp.eq_ignore_ascii_case(&r.host_info().host_fp))
+}
+
 /// J17 : où vivent les sessions principales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendPolicy {
@@ -416,7 +430,12 @@ impl AppState {
 
     /// J17 : connexion à l'hôte `cfg` ; branché s'il est compatible.
     pub async fn connect_host(&self, cfg: ClientConfig) -> BackendKind {
-        match RemoteBackend::connect(cfg).await {
+        let first = RemoteBackend::connect(cfg.clone()).await;
+        let res = match first {
+            Ok(r) if older_host(&r, &cfg) => self.retire_older_host(r, cfg).await,
+            other => other,
+        };
+        match res {
             Ok(r) => match r.status() {
                 HostStatus::Connected { pid } => {
                     self.set_remote(Some(r));
@@ -444,6 +463,81 @@ impl AppState {
                 BackendKind::Local
             }
         }
+    }
+
+    /// J17 : hôte compatible mais d'une autre empreinte (`host_fp`) que celle
+    /// de cet exe : en général l'ancien hôte, vidé par un redémarrage en
+    /// repli (le lanceur de mise à jour attend la connexion du nouvel exe
+    /// avant de se retirer). Il lui est demandé de sortir dès qu'il n'a plus
+    /// de session (`ShutdownWhenIdle`) ; sorti dans [`OLDER_HOST_EXIT`] :
+    /// nouvelle connexion, qui lance l'hôte de cet exe. Sinon (sessions
+    /// encore vivantes) il reste l'hôte jusqu'à ce qu'il se vide.
+    async fn retire_older_host(
+        &self,
+        r: Arc<RemoteBackend>,
+        cfg: ClientConfig,
+    ) -> Result<Arc<RemoteBackend>, crate::host::client::HostError> {
+        let info = r.host_info();
+        tracing::info!(
+            pid = info.pid,
+            host_fp = %info.host_fp,
+            expected = crate::build_info::HOST_FINGERPRINT,
+            "hôte de sessions d'une autre empreinte : sortie demandée dès qu'il sera vide"
+        );
+        if let Err(e) = r.shutdown_when_idle() {
+            tracing::warn!("ShutdownWhenIdle non transmis : {e}");
+            return Ok(r);
+        }
+        // Connexion lâchée : l'ancien hôte ne compte plus ce client.
+        drop(r);
+        let deadline = std::time::Instant::now() + OLDER_HOST_EXIT;
+        while crate::host::client::process_alive(info.pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if crate::host::client::process_alive(info.pid) {
+            tracing::info!(
+                pid = info.pid,
+                "ancien hôte encore occupé : gardé jusqu'à la fin de ses sessions"
+            );
+        }
+        RemoteBackend::connect(cfg).await
+    }
+
+    /// J17 : choix du backend abandonné (délai dépassé au démarrage) :
+    /// sessions dans l'app, raison gardée pour le bandeau.
+    pub fn choose_local_instead(&self, reason: String) -> BackendKind {
+        self.set_remote(None);
+        *self.host_note.lock().unwrap() = Some(HostStatus::Unavailable {
+            reason,
+            refused: false,
+        });
+        self.backend_ready.send_replace(true);
+        BackendKind::Local
+    }
+
+    /// J17 : choix du backend terminé ([`AppState::choose_backend`]).
+    pub fn backend_chosen(&self) -> bool {
+        *self.backend_ready.borrow()
+    }
+
+    /// J17 : état de l'hôte pour l'interface (`UiInfo::host`) :
+    /// `Connecting` pendant le choix du backend ; `None` : mode local choisi.
+    pub fn host_state(&self) -> Option<crate::api::types::HostState> {
+        use crate::api::types::HostState;
+        if !self.backend_chosen() {
+            return Some(HostState::Connecting);
+        }
+        self.host_status().map(|s| match s {
+            HostStatus::Connected { pid } => HostState::Connected { pid },
+            HostStatus::Incompatible { pid, proto, reason } => {
+                HostState::Incompatible { pid, proto, reason }
+            }
+            HostStatus::Lost { reason } => HostState::Lost { reason },
+            HostStatus::Replaced => HostState::Replaced,
+            HostStatus::Unavailable { reason, refused } => {
+                HostState::Unavailable { reason, refused }
+            }
+        })
     }
 
     /// J17 : état de l'hôte (branché, ou raison du mode local) ; `None` :

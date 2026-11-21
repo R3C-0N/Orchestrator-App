@@ -11,7 +11,7 @@
 //! une erreur. Sinon il devient le client « interface » et remplace le
 //! précédent (`Push::Replaced`, `registry`).
 //!
-//! Point d'entrée de l'exe : [`main`] (à appeler par `host::run`, étape F).
+//! Point d'entrée de l'exe : [`main`] (appelé par `host::run`).
 #![cfg(windows)]
 
 use std::io;
@@ -550,10 +550,11 @@ async fn start_update(
     Ok(())
 }
 
-/// Point d'entrée de l'exe en hôte (`orchestrator.exe --host`), à appeler
-/// par `host::run` (étape F) ; renvoie le code de sortie.
+/// Point d'entrée de l'exe en hôte (`orchestrator.exe --host`), appelé par
+/// `host::run` ; renvoie le code de sortie. Journal à part
+/// (`orchestrator-host.AAAA-MM-JJ.log`), à côté de celui de l'app.
 pub fn main(_args: &[String]) -> i32 {
-    crate::logging::init();
+    crate::logging::init_with_prefix(crate::logging::HOST_LOG_PREFIX);
     let config = match HostConfig::for_user() {
         Ok(c) => c,
         Err(e) => {

@@ -5,8 +5,8 @@
 //! Forme : le même exe, lancé avec `--host` depuis une copie versionnée
 //! (`%LOCALAPPDATA%\orchestrator\host\<empreinte>\orchestrator.exe`), jamais
 //! depuis l'exe installé (que l'installeur tuerait et qui ne peut être ni
-//! écrasé ni supprimé pendant qu'il tourne). Étape 0 : ébauche ; serveur
-//! (agent A) et client (agent B) à venir.
+//! écrasé ni supprimé pendant qu'il tourne). Serveur : [`server`] ; client
+//! (côté app) : [`client`] et `api::remote`.
 
 pub mod client;
 pub mod lifecycle;
@@ -26,15 +26,10 @@ pub const VERSION_JSON_ARG: &str = "--version-json";
 /// `--restored <restart_id>` (état des onglets dans `restart.json`).
 pub const RESTORED_ARG: &str = "--restored";
 
-/// Code de sortie de l'hôte quand il n'est pas encore implémenté.
-pub const EXIT_NOT_IMPLEMENTED: i32 = 3;
-
 /// Point d'entrée de l'hôte (`orchestrator.exe --host`) ; renvoie le code
-/// de sortie. Étape 0 : pas encore implémenté (agent A).
-pub fn run(_args: &[String]) -> i32 {
-    crate::logging::init();
-    tracing::warn!("hôte de sessions : pas encore implémenté (J17, étape 0)");
-    EXIT_NOT_IMPLEMENTED
+/// de sortie ([`server::main`], qui installe aussi le journal de l'hôte).
+pub fn run(args: &[String]) -> i32 {
+    server::main(args)
 }
 
 /// Texte imprimé par `--version-json`.

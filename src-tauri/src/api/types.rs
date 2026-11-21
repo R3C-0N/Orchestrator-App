@@ -373,6 +373,36 @@ pub struct UiInfo {
     pub push: PushStatus,
     /// J17 : compilation du cœur en arrière-plan et redémarrage.
     pub core_update: CoreUpdateStatus,
+    /// J17 : hôte de sessions (bandeau même sans session ouverte) ; `None` :
+    /// sessions dans l'app par choix (développement, `ORCHESTRATOR_SESSIONS=local`).
+    pub host: Option<HostState>,
+}
+
+/// J17 : état de l'hôte de sessions vu par l'app (`get_ui_info`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+pub enum HostState {
+    /// Choix du backend en cours (connexion ou lancement de l'hôte).
+    Connecting,
+    /// Sessions principales dans l'hôte `pid`.
+    Connected { pid: u32 },
+    /// Hôte d'une autre version de protocole : aucune commande, sessions
+    /// dans l'app.
+    Incompatible {
+        pid: u32,
+        proto: u32,
+        reason: Option<String>,
+    },
+    /// Pipe coupé (hôte arrêté ou planté) ; reconnexion à la commande
+    /// suivante.
+    Lost { reason: String },
+    /// Une autre fenêtre de l'app a pris la main sur l'hôte.
+    Replaced,
+    /// Hôte injoignable au démarrage : sessions dans l'app (elles ne
+    /// survivront pas à un redémarrage). `refused` : image de l'hôte non
+    /// reconnue.
+    Unavailable { reason: String, refused: bool },
 }
 
 /// Envoi des améliorations fusionnées sur le dépôt distant (décision 16) :

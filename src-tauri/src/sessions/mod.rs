@@ -26,8 +26,19 @@ pub struct LaunchDir {
 
 /// Lit le dossier de projet dans les arguments de l'app (le premier qui ne
 /// commence pas par `-`, comme `process::locate::launch_cwd_from_args`).
+/// Le couple `--restored <id>` (relance après une mise à jour du cœur, J17)
+/// est ignoré : son identifiant n'est pas un dossier.
 pub fn launch_dir_from_args<I: IntoIterator<Item = String>>(args: I) -> LaunchDir {
-    let args: Vec<String> = args.into_iter().collect();
+    let mut args: Vec<String> = args.into_iter().collect();
+    if let Some(i) = args
+        .iter()
+        .skip(1)
+        .position(|a| a == crate::host::RESTORED_ARG)
+    {
+        let at = i + 1;
+        let end = (at + 2).min(args.len());
+        args.drain(at..end);
+    }
     let given = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned();
     let current = || {
         crate::process::locate::launch_cwd_from_args(vec![String::new()])
@@ -72,5 +83,27 @@ mod tests {
         let missing = launch_dir_from_args(vec!["app".into(), "n-existe-pas-xyz".into()]);
         assert!(!missing.from_args);
         assert!(missing.error.unwrap().contains("n-existe-pas-xyz"));
+    }
+
+    #[test]
+    fn launch_dir_ignores_the_restored_pair() {
+        let none = launch_dir_from_args(vec!["app".to_string()]);
+        let restored = launch_dir_from_args(vec![
+            "app".into(),
+            "--restored".into(),
+            "0f5a-id-du-redemarrage".into(),
+        ]);
+        assert_eq!(restored, none);
+        let dot = launch_dir_from_args(vec![
+            "app".into(),
+            "--restored".into(),
+            "abc".into(),
+            ".".into(),
+        ]);
+        assert!(dot.from_args);
+        assert_eq!(dot.cwd, none.cwd);
+        // `--restored` seul, en dernier : rien d'autre n'est retiré.
+        let alone = launch_dir_from_args(vec!["app".into(), "--restored".into()]);
+        assert_eq!(alone, none);
     }
 }
