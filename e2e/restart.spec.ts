@@ -216,6 +216,24 @@ test("hôte arrêté : bandeau et « Reprendre » ; hôte incompatible : bandeau
   await expect(page.getByTestId("host-banner")).toHaveCount(0);
 });
 
+test("J17, étape F : bandeau de l'hôte sans session (UiInfo.host) et fermeture", async ({ page }) => {
+  await page.goto("/?mock=demo&rows=0&host=unavailable");
+  const banner = page.getByTestId("host-banner");
+  await expect(banner).toContainText("Hôte des sessions injoignable");
+  await expect(banner).toHaveAttribute("data-kind", "unavailable");
+  await page.getByTestId("host-dismiss").click();
+  await expect(banner).toHaveCount(0);
+
+  await page.goto("/?mock=demo&rows=0&host=refused");
+  await expect(banner).toContainText("non reconnu");
+  await page.goto("/?mock=demo&rows=0&host=replaced");
+  await expect(banner).toHaveAttribute("data-kind", "replaced");
+  // Connexion en cours : aucun bandeau.
+  await page.goto("/?mock=demo&rows=0&host=connecting");
+  await expect(page.getByTestId("prompt")).toBeVisible();
+  await expect(banner).toHaveCount(0);
+});
+
 test("sondage : un échec de get_ui_info ne l'arrête pas", async ({ page }) => {
   await open(page, "&core=building&coreMs=3000");
   await expect(core(page).getByTestId("core-update-text")).toHaveAttribute("role", "status");

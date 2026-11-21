@@ -96,8 +96,12 @@
     coreUpdateView,
     forceOf,
     hostBanner,
+    hostNoticeKind,
+    hostStateBanner,
     isBusy,
     isHostNotice,
+    isSendUncertain,
+    sendUncertainText,
     needsClock,
     parseRestartUi,
     planRestore,
@@ -424,7 +428,8 @@
     try {
       await send(q.requestId);
     } catch (err) {
-      store.addBanner("Error", kind === "answer" ? "answer_question" : "skip_question", describeError(err));
+      if (isSendUncertain(err)) store.addBanner("Warn", "send_uncertain", sendUncertainText("réponse"));
+      else store.addBanner("Error", kind === "answer" ? "answer_question" : "skip_question", describeError(err));
       // Même question : la carte repart de zéro (nouvel objet, même requête).
       if (store.questions.some((x) => x.requestId === q.requestId)) store.putQuestion({ ...q });
     }
@@ -636,7 +641,10 @@
     try {
       await backend.send(trimmed);
     } catch (err) {
-      store.addBanner("Error", "send", describeError(err));
+      // Remise inconnue (hôte coupé pendant l'envoi) : avertissement
+      // distinct, pour ne pas renvoyer le message à l'aveugle.
+      if (isSendUncertain(err)) store.addBanner("Warn", "send_uncertain", sendUncertainText("message"));
+      else store.addBanner("Error", "send", describeError(err));
     }
   }
 
@@ -1047,19 +1055,39 @@
   /** Signaux déjà traités (« Reprendre », ou fermés). */
   let hostDismissed: string[] = $state([]);
 
-  /** Bandeau de l'hôte : `notice` `host.stopped` / `host.incompatible` d'une conversation, ou le simulé. */
+  /**
+   * Bandeau de l'hôte : `notice` `host.*` d'une conversation, sinon l'état de
+   * `UiInfo.host` (même sans session ouverte ; caché si un bandeau du même
+   * genre a été fermé), ou le simulé.
+   */
   const hostShown = $derived.by((): (HostBanner & { key: string }) | null => {
     const stores = [store, ...tabs.filter((t) => t.id !== activeTab).map((t) => t.store)];
     for (const s of stores)
       for (const b of s.banners) {
-        if (!isHostNotice(b.code)) continue;
+        const kind = hostNoticeKind(b.code);
+        if (!kind) continue;
         const key = `${b.code}:${b.seq}:${b.message}`;
         if (hostDismissed.includes(key)) continue;
         const detail = typeof b.detail === "string" ? b.detail : null;
-        return { ...hostBanner(b.code === "host.stopped" ? "stopped" : "incompatible", detail), key };
+        return { ...hostBanner(kind, detail, kind === "unavailable" && b.level === "Error"), key };
       }
+    const info = hostStateBanner(uiInfo?.host);
+    if (info && !hostDismissed.includes(info.key) && !hostDismissed.includes(`kind:${info.kind}`)) return info;
     if (mockHost && !hostDismissed.includes(`mock:${mockHost}`)) return { ...hostBanner(mockHost), key: `mock:${mockHost}` };
     return null;
+  });
+
+  /** Ferme le bandeau de l'hôte (et ceux du même genre tirés de `UiInfo.host`). */
+  function dismissHost(hb: HostBanner & { key: string }): void {
+    hostDismissed = [...hostDismissed, hb.key, `kind:${hb.kind}`];
+  }
+
+  // Hôte en cours de connexion au démarrage : état relu toutes les 2 s
+  // jusqu'à l'issue (bandeau « injoignable » ou « incompatible » sans session).
+  $effect(() => {
+    if (uiInfo?.host?.state !== "connecting") return;
+    const timer = setInterval(() => void refreshUiInfo(), 2000);
+    return () => clearInterval(timer);
   });
 
   /** Magasins dont l'interface a arrêté la session exprès (pas des victimes de l'hôte). */
@@ -1078,7 +1106,9 @@
   function resumeAfterHostStop(key: string): void {
     if (hostResuming || hostDismissed.includes(key)) return;
     hostResuming = true;
-    hostDismissed = [...hostDismissed, key];
+    // `kind:stopped` : l'état « perdu » de `UiInfo.host`, relu plus tard,
+    // ne rouvre pas le bandeau (la reprise reconnecte l'hôte).
+    hostDismissed = [...hostDismissed, key, "kind:stopped"];
     const current = captureTab();
     const all = tabs.map((x) => (x.id === current.id ? current : x));
     const targets = hostResumeTargets(
@@ -2151,7 +2181,7 @@
       {#if hb.kind === "stopped"}
         <button data-testid="host-resume" disabled={hostResuming} onclick={() => resumeAfterHostStop(hb.key)}>Reprendre</button>
       {:else}
-        <button data-testid="host-dismiss" onclick={() => (hostDismissed = [...hostDismissed, hb.key])}>Fermer</button>
+        <button data-testid="host-dismiss" onclick={() => dismissHost(hb)}>Fermer</button>
       {/if}
     </div>
   {/if}

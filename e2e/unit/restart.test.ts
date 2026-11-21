@@ -24,8 +24,13 @@ import {
   forceOf,
   formatDuration,
   hostBanner,
+  hostNoticeKind,
+  hostStateBanner,
   isBusy,
   isHostNotice,
+  isSendUncertain,
+  sendUncertainText,
+  SEND_UNCERTAIN,
   jsonBytes,
   needsClock,
   parseRestartUi,
@@ -287,6 +292,47 @@ describe("bandeaux de l'hôte", () => {
     expect(isHostNotice("improve.merged")).toBe(false);
     expect(hostBanner("stopped").text).toContain("Hôte des sessions arrêté");
     expect(hostBanner("incompatible", "proto 2 ≠ 1").text).toContain("incompatible (proto 2 ≠ 1)");
+  });
+
+  it("J17, étape F : host.unavailable et genres de bandeau", () => {
+    expect(isHostNotice("host.unavailable")).toBe(true);
+    expect(hostNoticeKind("host.stopped")).toBe("stopped");
+    expect(hostNoticeKind("host.incompatible")).toBe("incompatible");
+    expect(hostNoticeKind("host.unavailable")).toBe("unavailable");
+    expect(hostNoticeKind("send")).toBeNull();
+    expect(hostBanner("unavailable", "pipe absent").text).toContain("injoignable (pipe absent)");
+    expect(hostBanner("unavailable", "image", true).text).toContain("non reconnu (image)");
+    expect(hostBanner("replaced").text).toContain("autre fenêtre");
+  });
+
+  it("J17, étape F : bandeau tiré de UiInfo.host, même sans session", () => {
+    expect(hostStateBanner(null)).toBeNull();
+    expect(hostStateBanner(undefined)).toBeNull();
+    expect(hostStateBanner({ state: "connecting" })).toBeNull();
+    expect(hostStateBanner({ state: "connected", pid: 12 })).toBeNull();
+    const lost = hostStateBanner({ state: "lost", reason: "pipe coupé" })!;
+    expect(lost.kind).toBe("stopped");
+    expect(lost.text).toContain("arrêté (pipe coupé)");
+    const inc = hostStateBanner({ state: "incompatible", pid: 3, proto: 2, reason: null })!;
+    expect(inc.kind).toBe("incompatible");
+    expect(inc.text).toContain("protocole 2");
+    expect(hostStateBanner({ state: "replaced" })!.kind).toBe("replaced");
+    const un = hostStateBanner({ state: "unavailable", reason: "délai", refused: false })!;
+    expect(un.kind).toBe("unavailable");
+    expect(un.key).toBe("info:unavailable:délai");
+    expect(hostStateBanner({ state: "unavailable", reason: "x", refused: true })!.text).toContain("non reconnu");
+  });
+});
+
+describe("envoi incertain (J17, étape F)", () => {
+  it("reconnaît l'erreur Io au texte exact du cœur", () => {
+    expect(isSendUncertain({ kind: "io", message: SEND_UNCERTAIN })).toBe(true);
+    expect(isSendUncertain({ kind: "io", message: "autre" })).toBe(false);
+    expect(isSendUncertain({ kind: "timeout", message: SEND_UNCERTAIN })).toBe(false);
+    expect(isSendUncertain(null)).toBe(false);
+    expect(isSendUncertain("envoi incertain")).toBe(false);
+    expect(sendUncertainText("message")).toContain("ce message");
+    expect(sendUncertainText("réponse")).toContain("cette réponse");
   });
 });
 

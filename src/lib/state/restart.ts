@@ -7,9 +7,12 @@
 //   `capRestartState` : 1 Mo comme `capUiSnapshot`) ;
 // - application de `LaunchInfo.restored` au lancement suivant
 //   (`planRestore` : ordre des onglets, onglet actif, saisies, historique ↑↓) ;
-// - bandeaux « hôte arrêté » et « hôte incompatible » (`hostBanner`).
+// - bandeaux de l'hôte : arrêté, incompatible, injoignable, remplacé
+//   (`hostBanner`, `hostStateBanner` d'après `UiInfo.host`) ;
+// - envoi au résultat inconnu (`isSendUncertain`, `sendUncertainText`).
 
 import type { CoreUpdateStatus } from "../core/bindings/CoreUpdateStatus";
+import type { HostState } from "../core/bindings/HostState";
 import type { RestartState } from "../core/bindings/RestartState";
 import type { RestartTab } from "../core/bindings/RestartTab";
 import type { SessionKey } from "../core/bindings/SessionKey";
@@ -447,30 +450,109 @@ export const RESTORED_APPLIED_KEY = "orchestrator.restored.applied.v1";
 // --- bandeaux de l'hôte -----------------------------------------------------------
 
 /**
- * Signal attendu du cœur (étape B/F, pas encore dans le contrat) : une
- * `notice` de code `host.stopped` (hôte des sessions arrêté ou planté : les
- * `claude.exe` sont morts) ou `host.incompatible` (hôte d'un autre
- * `PROTOCOL_VERSION` : aucune commande ne passe), sur n'importe quelle session.
+ * Signaux du cœur sur une session : `notice` de code `host.stopped` (hôte des
+ * sessions arrêté ou planté : les `claude.exe` sont morts), `host.incompatible`
+ * (hôte d'un autre `PROTOCOL_VERSION` : aucune commande ne lui passe, sessions
+ * dans l'app) ou `host.unavailable` (hôte injoignable ou non reconnu au
+ * démarrage : sessions dans l'app). Sans session ouverte, le même état vient
+ * de `UiInfo.host` (`hostStateBanner`).
  */
 export const HOST_STOPPED_CODE = "host.stopped";
 export const HOST_INCOMPATIBLE_CODE = "host.incompatible";
+export const HOST_UNAVAILABLE_CODE = "host.unavailable";
 
-export type HostBanner = { kind: "stopped" | "incompatible"; text: string };
+export type HostBannerKind = "stopped" | "incompatible" | "unavailable" | "replaced";
+export type HostBanner = { kind: HostBannerKind; text: string };
 
 export function isHostNotice(code: string): boolean {
-  return code === HOST_STOPPED_CODE || code === HOST_INCOMPATIBLE_CODE;
+  return code === HOST_STOPPED_CODE || code === HOST_INCOMPATIBLE_CODE || code === HOST_UNAVAILABLE_CODE;
 }
 
-/** Texte du bandeau pour un signal de l'hôte (`detail` : précision du cœur, facultative). */
-export function hostBanner(kind: "stopped" | "incompatible", detail: string | null = null): HostBanner {
+/** Genre de bandeau d'une `notice` `host.*` (`null` : autre code). */
+export function hostNoticeKind(code: string): HostBannerKind | null {
+  if (code === HOST_STOPPED_CODE) return "stopped";
+  if (code === HOST_INCOMPATIBLE_CODE) return "incompatible";
+  if (code === HOST_UNAVAILABLE_CODE) return "unavailable";
+  return null;
+}
+
+const NOT_KEPT = "les sessions tournent dans l'app et ne survivront pas à un redémarrage pour mise à jour";
+
+/**
+ * Texte du bandeau pour un signal de l'hôte (`detail` : précision du cœur,
+ * facultative ; `refused` : hôte injoignable parce que son image n'est pas
+ * reconnue).
+ */
+export function hostBanner(kind: HostBannerKind, detail: string | null = null, refused = false): HostBanner {
   const more = detail ? ` (${detail})` : "";
-  return kind === "stopped"
-    ? {
+  switch (kind) {
+    case "stopped":
+      return {
         kind,
         text: `Hôte des sessions arrêté${more} : les tours en cours sont perdus. « Reprendre » relance chaque conversation par --resume.`,
-      }
-    : {
-        kind,
-        text: `Hôte des sessions incompatible${more} : aucune commande ne lui est envoyée. Redémarrer l'app quand ses sessions sont au repos.`,
       };
+    case "incompatible":
+      return {
+        kind,
+        text: `Hôte des sessions incompatible${more} : aucune commande ne lui est envoyée, ${NOT_KEPT}. Il s'arrêtera quand ses sessions seront finies ; relancer l'app ensuite.`,
+      };
+    case "unavailable":
+      return {
+        kind,
+        text: refused
+          ? `Hôte des sessions non reconnu${more} : il n'est pas utilisé, ${NOT_KEPT}.`
+          : `Hôte des sessions injoignable${more} : ${NOT_KEPT}.`,
+      };
+    case "replaced":
+      return {
+        kind,
+        text: "Une autre fenêtre de l'app a pris la main sur l'hôte des sessions : cette fenêtre ne reçoit plus ses conversations.",
+      };
+  }
+}
+
+/**
+ * Bandeau de l'hôte d'après `UiInfo.host` (même sans session ouverte), avec
+ * une clé stable par état et raison ; `null` : connecté, connexion en cours
+ * ou sessions dans l'app par choix.
+ */
+export function hostStateBanner(h: HostState | null | undefined): (HostBanner & { key: string }) | null {
+  if (!h) return null;
+  switch (h.state) {
+    case "connecting":
+    case "connected":
+      return null;
+    case "incompatible":
+      return { ...hostBanner("incompatible", `protocole ${h.proto}`), key: `info:incompatible:${h.pid}:${h.proto}` };
+    case "lost":
+      return { ...hostBanner("stopped", h.reason), key: `info:lost:${h.reason}` };
+    case "replaced":
+      return { ...hostBanner("replaced"), key: "info:replaced" };
+    case "unavailable":
+      return { ...hostBanner("unavailable", h.reason, h.refused), key: `info:unavailable:${h.reason}` };
+  }
+}
+
+// --- envoi incertain ---------------------------------------------------------------
+
+/**
+ * Message exact de l'erreur `Io` d'un envoi (message, réponse à une question)
+ * dont la remise est inconnue : pipe de l'hôte coupé ou délai dépassé après
+ * l'écriture (`api::remote::SEND_UNCERTAIN` côté cœur).
+ */
+export const SEND_UNCERTAIN = "envoi incertain : vérifiez la conversation avant de renvoyer";
+
+/** Vrai si `err` est l'erreur « envoi incertain » du cœur. */
+export function isSendUncertain(err: unknown): boolean {
+  return (
+    !!err &&
+    typeof err === "object" &&
+    (err as { kind?: unknown }).kind === "io" &&
+    (err as { message?: unknown }).message === SEND_UNCERTAIN
+  );
+}
+
+/** Texte du bandeau d'un envoi au résultat inconnu (`what` : « message », « réponse »). */
+export function sendUncertainText(what: "message" | "réponse"): string {
+  return `Envoi incertain : l'hôte des sessions n'a pas confirmé la remise de ${what === "message" ? "ce message" : "cette réponse"}. Vérifiez la conversation avant de renvoyer, pour ne pas l'envoyer deux fois.`;
 }
