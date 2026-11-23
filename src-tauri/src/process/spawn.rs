@@ -20,6 +20,9 @@ pub const BASE_ARGS: &[&str] = &[
     "--verbose",
     "--include-partial-messages",
     "--forward-subagent-text",
+    // J18 : écho `isReplay` des messages reçus sur stdin et, surtout, des
+    // messages tapés sur claude.ai/code (accès mobile), invisibles sans lui.
+    "--replay-user-messages",
     "--permission-mode",
     "bypassPermissions",
     "--permission-prompt-tool",
@@ -343,7 +346,7 @@ mod tests {
         let joined = a.join(" ");
         assert!(joined.starts_with(
             "-p --input-format stream-json --output-format stream-json --verbose \
-             --include-partial-messages --forward-subagent-text \
+             --include-partial-messages --forward-subagent-text --replay-user-messages \
              --permission-mode bypassPermissions --permission-prompt-tool stdio"
         ));
         assert!(joined.ends_with("--resume abc --model haiku"));

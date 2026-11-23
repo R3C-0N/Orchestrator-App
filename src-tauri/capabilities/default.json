@@ -32,6 +32,8 @@
     "allow-improve-dismiss",
     "allow-prepare-restart",
     "allow-restart-now",
-    "allow-core-build-retry"
+    "allow-core-build-retry",
+    "allow-remote-control",
+    "allow-open-url"
   ]
 }

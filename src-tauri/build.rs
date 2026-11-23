@@ -50,6 +50,9 @@ const COMMANDS: &[&str] = &[
     "prepare_restart",
     "restart_now",
     "core_build_retry",
+    // J18 : accès mobile (Remote Control de claude.ai/code).
+    "remote_control",
+    "open_url",
 ];
 
 /// Fichiers du contrat, relatifs à la racine du dépôt. Un dossier compte pour

@@ -30,8 +30,8 @@ use tokio::task::JoinHandle;
 
 use crate::api::events::{CoreEvent, EventBody, QuestionCloseReason, SessionState};
 use crate::api::types::{
-    Answers, CoreError, ExitInfo, HistoryLoaded, InterruptAck, SessionKey, SessionResync,
-    SessionRole, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
+    SessionKey, SessionResync, SessionRole, SkipReason,
 };
 use crate::errors::{self, NoticeLimiter};
 use crate::logging::{self, RawLog};
@@ -48,6 +48,9 @@ use crate::state::reducer::{Action, Reducer, CAP_UNANSWERED};
 
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+/// J18 : délai de la réponse à `remote_control` (enregistrement réseau
+/// auprès de claude.ai, plus long qu'une requête locale).
+pub const REMOTE_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Attente maximale de la fin de lecture de stderr après la fin du processus
 /// ou un échec de démarrage.
@@ -1183,6 +1186,20 @@ impl Session {
             .and_then(Value::as_str)
             .unwrap_or(model)
             .to_string())
+    }
+
+    /// J18 : accès mobile. `control_request` `remote_control` (non
+    /// documentée, plan J18) : `{enabled, name, keep_session_on_exit: true,
+    /// reattach_session_id}` à l'activation, `{enabled: false}` à la coupure,
+    /// délai [`REMOTE_CONTROL_TIMEOUT`]. Émet `EventBody::Bridge`
+    /// (`Connecting`, puis `Off` ou `Failed` selon la réponse ; `Ready` et
+    /// `Connected` viennent de `system/bridge_state`). Implémentée à
+    /// l'étape A.
+    pub async fn remote_control(
+        &self,
+        _req: &RemoteControlRequest,
+    ) -> Result<BridgeInfo, CoreError> {
+        Err(CoreError::NotImplemented("remote_control".into()))
     }
 
     pub fn answer_question(

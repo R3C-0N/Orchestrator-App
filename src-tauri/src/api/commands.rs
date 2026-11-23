@@ -23,9 +23,9 @@ use super::backend::{BackendKind, SessionBackend};
 use super::events::{CoreEvent, EventBody, NoticeLevel};
 use super::remote::RemoteBackend;
 use super::types::{
-    Answers, CoreError, Diagnostics, ExitInfo, HistoryLoaded, InterruptAck, LaunchInfo,
-    ProjectSummary, SessionKey, SessionResync, SessionRole, SessionStarted, SessionSummary,
-    SkipReason,
+    Answers, BridgeInfo, CoreError, Diagnostics, ExitInfo, HistoryLoaded, InterruptAck, LaunchInfo,
+    ProjectSummary, RemoteControlRequest, SessionKey, SessionResync, SessionRole, SessionStarted,
+    SessionSummary, SkipReason,
 };
 use crate::host::client::{ClientConfig, HostStatus};
 use crate::host::proto::StartMain;
@@ -1535,6 +1535,18 @@ impl AppState {
         s.set_model(model).await
     }
 
+    /// J18 : corps de la commande `remote_control` pour une session dans
+    /// l'app. Refusée pour une session d'amélioration. Validation de `name`
+    /// et de `reattach_session_id` à l'étape B.
+    pub async fn remote_control(
+        &self,
+        session: &SessionKey,
+        req: &RemoteControlRequest,
+    ) -> Result<BridgeInfo, CoreError> {
+        self.refuse_improve(session, "l'accès mobile")?;
+        self.get(session)?.remote_control(req).await
+    }
+
     /// Corps de la commande `answer_question` : refusée pour une session
     /// d'amélioration (`AskUserQuestion` lui est refusé).
     pub fn answer_question(
@@ -1580,6 +1592,28 @@ pub async fn set_model(
 ) -> Result<String, CoreError> {
     let b = state.backend_for(&session).await;
     b.get().set_model(session, model).await
+}
+
+/// J18 : accès mobile d'une session principale (Remote Control de
+/// claude.ai/code) : activation, reconnexion (`reattach_session_id`) ou
+/// coupure. L'état suit en `EventBody::Bridge` dans le flux de la session.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remote_control(
+    state: State<'_, AppState>,
+    session: SessionKey,
+    req: RemoteControlRequest,
+) -> Result<BridgeInfo, CoreError> {
+    let b = state.backend_for(&session).await;
+    b.get().remote_control(session, req).await
+}
+
+/// J18 : ouvre `url` dans le navigateur par défaut. Seules les adresses
+/// `https://claude.ai/` sont acceptées (`InvalidArgument` sinon).
+/// Implémentée à l'étape B.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn open_url(url: String) -> Result<(), CoreError> {
+    let _ = url;
+    Err(CoreError::NotImplemented("open_url".into()))
 }
 
 /// Même règle que l'argument `--model` du lancement

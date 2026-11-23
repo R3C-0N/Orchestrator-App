@@ -83,7 +83,7 @@ Source : tests réels de l'enquête (fixtures) et documentation https://code.cla
 
 ```
 claude.exe -p --input-format stream-json --output-format stream-json --verbose ^
-  --include-partial-messages --forward-subagent-text ^
+  --include-partial-messages --forward-subagent-text --replay-user-messages ^
   --permission-mode bypassPermissions --permission-prompt-tool stdio
 ```
 
@@ -103,7 +103,7 @@ Options testées (une par une dans les fixtures) :
 | `--resume <id>` | reprend une session ; garde le même `session_id` (l'app n'envoie qu'un UUID, voir 4.6) | `t7` |
 | `--model <alias>` | alias vus dans `claude --help` : `fable`, `opus`, `sonnet` (plus `haiku`, accepté) ou nom complet. Tests : `--model haiku` dans `t3` à `t12` (économie de coût, facultatif) ; sans `--model`, le modèle par défaut est `claude-opus-5-5` (`t1`) ; `set_model` vers `sonnet` en cours de session (`t5`) | `t1`, `t3` à `t12` |
 
-**Commande définitive du prototype 1** : celle ci-dessus, testée en entier dans `t8` (qui ajoute `--model haiku`, facultatif, et n'utilise pas `--replay-user-messages`, facultatif). Résultat : le mode `bypassPermissions` est accepté avec `--permission-prompt-tool stdio` et sans `--allow-dangerously-skip-permissions` (`init.permissionMode` = `bypassPermissions`) ; un Bash qui écrit dans le dossier de travail s'exécute sans `can_use_tool` ; `AskUserQuestion` figure dans `init.tools` et arrive en `control_request` `can_use_tool` (seul `control_request` du tour, `t8`). Le SDK documente `allowDangerouslySkipPermissions` comme requis ; le CLI brut ne l'exige pas pour ce test (une note de doc distincte du CLI est à surveiller aux mises à jour).
+**Commande définitive du prototype 1** : celle ci-dessus, testée en entier dans `t8` (qui ajoute `--model haiku`, facultatif, et n'utilise pas `--replay-user-messages`, ajouté au jalon J18 pour voir les messages tapés sur claude.ai/code : écho `isReplay` de chaque message de stdin, avec le `uuid` envoyé s'il y en a un, essai du 2026-11-23, plan J18). Résultat : le mode `bypassPermissions` est accepté avec `--permission-prompt-tool stdio` et sans `--allow-dangerously-skip-permissions` (`init.permissionMode` = `bypassPermissions`) ; un Bash qui écrit dans le dossier de travail s'exécute sans `can_use_tool` ; `AskUserQuestion` figure dans `init.tools` et arrive en `control_request` `can_use_tool` (seul `control_request` du tour, `t8`). Le SDK documente `allowDangerouslySkipPermissions` comme requis ; le CLI brut ne l'exige pas pour ce test (une note de doc distincte du CLI est à surveiller aux mises à jour).
 
 ### 4.2 Message utilisateur (stdin)
 

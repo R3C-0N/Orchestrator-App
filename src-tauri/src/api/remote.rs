@@ -28,8 +28,8 @@ use tokio::sync::watch;
 use super::backend::{BackendKind, BoxFuture, SessionBackend};
 use super::events::{CoreEvent, EventBody, NoticeLevel};
 use super::types::{
-    Answers, CoreError, ExitInfo, HistoryLoaded, InterruptAck, SessionKey, SessionResync,
-    SessionStarted, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
+    SessionKey, SessionResync, SessionStarted, SkipReason,
 };
 use crate::host::client::{self, ClientConfig, Connection, HostError, HostStatus};
 use crate::host::proto::{Push, Request, Response, RunUpdate, StartMain, RESTART_HOLD_MAX};
@@ -688,6 +688,24 @@ impl SessionBackend for Arc<RemoteBackend> {
             {
                 Response::Model { model } => Ok(model),
                 r => Err(unexpected("set_model", r)),
+            }
+        })
+    }
+
+    /// Délai lent : l'hôte attend jusqu'à `REMOTE_CONTROL_TIMEOUT` (30 s)
+    /// la réponse du CLI.
+    fn remote_control(
+        &self,
+        session: SessionKey,
+        req: RemoteControlRequest,
+    ) -> BoxFuture<'_, Result<BridgeInfo, CoreError>> {
+        Box::pin(async move {
+            match self
+                .call(Request::RemoteControl { session, req }, self.t_slow())
+                .await?
+            {
+                Response::Bridge(b) => Ok(b),
+                r => Err(unexpected("remote_control", r)),
             }
         })
     }

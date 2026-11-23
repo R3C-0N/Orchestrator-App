@@ -470,6 +470,10 @@ async fn handle_request(
             Ok(Response::Done)
         }
         Request::RunUpdate(r) => start_update(host, client, r).await.map(|_| Response::Done),
+        Request::RemoteControl { session, req } => reg
+            .remote_control(&session, req)
+            .await
+            .map(Response::Bridge),
     };
     respond(out, id, res);
 }

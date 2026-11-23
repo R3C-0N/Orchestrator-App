@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use super::commands::AppState;
 use super::types::{
-    Answers, CoreError, ExitInfo, HistoryLoaded, InterruptAck, SessionKey, SessionResync,
-    SessionStarted, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
+    SessionKey, SessionResync, SessionStarted, SkipReason,
 };
 use crate::host::proto::StartMain;
 use crate::process::supervisor::Attachment;
@@ -63,6 +63,13 @@ pub trait SessionBackend: Send + Sync {
         session: SessionKey,
         model: String,
     ) -> BoxFuture<'_, Result<String, CoreError>>;
+
+    /// J18 : `remote_control` (accès mobile par claude.ai/code).
+    fn remote_control(
+        &self,
+        session: SessionKey,
+        req: RemoteControlRequest,
+    ) -> BoxFuture<'_, Result<BridgeInfo, CoreError>>;
 
     fn answer_question(
         &self,
@@ -145,6 +152,14 @@ impl SessionBackend for AppState {
         model: String,
     ) -> BoxFuture<'_, Result<String, CoreError>> {
         Box::pin(async move { AppState::set_model(self, &session, &model).await })
+    }
+
+    fn remote_control(
+        &self,
+        session: SessionKey,
+        req: RemoteControlRequest,
+    ) -> BoxFuture<'_, Result<BridgeInfo, CoreError>> {
+        Box::pin(async move { AppState::remote_control(self, &session, &req).await })
     }
 
     fn answer_question(

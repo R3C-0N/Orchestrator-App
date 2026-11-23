@@ -24,13 +24,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::events::CoreEvent;
 use crate::api::types::{
-    Answers, CoreError, ExitInfo, HistoryLoaded, InterruptAck, SessionKey, SessionResync,
-    SessionStarted, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
+    SessionKey, SessionResync, SessionStarted, SkipReason,
 };
 
 /// Version du protocole (hors enveloppe figée). Incrémentée à chaque
-/// changement de [`Request`], [`Response`] ou [`Push`].
-pub const PROTOCOL_VERSION: u32 = 1;
+/// changement de [`Request`], [`Response`] ou [`Push`]. 2 : J18
+/// ([`Request::RemoteControl`], [`Response::Bridge`]).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Taille maximale d'une trame (un `attach` de 10 000 événements tient
 /// largement en dessous).
@@ -161,6 +162,12 @@ pub enum Request {
     /// nouvel exe avec `--restored <restart_id>` ; s'il ne se connecte pas
     /// dans [`NEW_APP_CONNECT_TIMEOUT`], remettre l'ancien et le relancer.
     RunUpdate(RunUpdate),
+    /// J18 : `control_request` `remote_control` vers la session (accès
+    /// mobile). L'hôte valide `name` et `reattach_session_id`.
+    RemoteControl {
+        session: SessionKey,
+        req: RemoteControlRequest,
+    },
 }
 
 /// Paramètres de [`Request::RunUpdate`].
@@ -182,11 +189,19 @@ pub enum Response {
     Started(SessionStarted),
     Done,
     Interrupted(InterruptAck),
-    Model { model: String },
+    Model {
+        model: String,
+    },
     Stopped(ExitInfo),
     History(HistoryLoaded),
-    Attached { sessions: Vec<SessionResync> },
-    Idle { idle: bool },
+    Attached {
+        sessions: Vec<SessionResync>,
+    },
+    Idle {
+        idle: bool,
+    },
+    /// Réponse à [`Request::RemoteControl`].
+    Bridge(BridgeInfo),
 }
 
 /// Messages spontanés de l'hôte.

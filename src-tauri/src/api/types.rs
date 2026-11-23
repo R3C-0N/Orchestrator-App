@@ -549,3 +549,57 @@ pub enum ImproveWaiting {
 
 /// Nom de l'événement global Tauri qui porte un [`ImproveStatus`].
 pub const IMPROVE_EVENT: &str = "improve_status";
+
+// --- J18 : accès mobile (Remote Control de claude.ai/code) --------------------
+
+/// Corps de la commande `remote_control` : la `control_request` non
+/// documentée `remote_control` du CLI (essais du 2026-11-23, plan J18).
+/// L'activation envoie toujours `keep_session_on_exit: true` (la session
+/// claude.ai survit à l'arrêt du `claude.exe`, pour la reconnexion).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RemoteControlRequest {
+    /// `true` : exposer la session ; `false` : couper (la session reste
+    /// listée sur claude.ai, « déconnectée », et n'accepte plus de message).
+    pub enabled: bool,
+    /// Nom affiché sur claude.ai (« <projet> · <titre> ») ; ignoré à la
+    /// coupure.
+    pub name: Option<String>,
+    /// `bridge_session_id` (`cse_…`) d'une exposition précédente de la même
+    /// conversation : reconnexion à la même session claude.ai.
+    pub reattach_session_id: Option<String>,
+}
+
+/// Réponse de `remote_control`. À la coupure, le CLI répond un succès vide :
+/// tous les champs sont `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BridgeInfo {
+    /// `https://claude.ai/code/session_…` : lien à ouvrir sur le mobile.
+    pub session_url: Option<String>,
+    pub connect_url: Option<String>,
+    pub environment_id: Option<String>,
+    /// `cse_…` : à garder pour `reattach_session_id`.
+    pub bridge_session_id: Option<String>,
+    #[ts(type = "number | null")]
+    pub bridge_epoch: Option<u64>,
+}
+
+/// État du pont d'une session (`EventBody::Bridge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BridgeState {
+    /// `remote_control` envoyé, pas encore de réponse.
+    Connecting,
+    /// `system/bridge_state` `ready` : session visible sur claude.ai.
+    Ready,
+    /// `system/bridge_state` `connected` : un client claude.ai est branché.
+    Connected,
+    /// Pont perdu (`bridge_state` autre, ou fin du processus).
+    Disconnected,
+    /// Coupé à la demande (`enabled: false` accepté).
+    Off,
+    /// Activation refusée ou en échec (`error` de l'événement).
+    Failed,
+}

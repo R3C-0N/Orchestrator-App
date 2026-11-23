@@ -22,8 +22,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::proto::{Frame, Push, Response, StartMain};
 use crate::api::types::{
-    Answers, CoreError, ExitInfo, HistoryLoaded, InterruptAck, SessionKey, SessionResync,
-    SessionRole, SessionStarted, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
+    SessionKey, SessionResync, SessionRole, SessionStarted, SkipReason,
 };
 use crate::process::locate::{display_path, locate_claude};
 use crate::process::spawn::{validate_launch_options, LaunchOptions};
@@ -418,6 +418,17 @@ impl Registry {
         })
         .map_err(CoreError::InvalidArgument)?;
         self.get(key)?.set_model(model).await
+    }
+
+    /// J18 : accès mobile (`control_request` `remote_control`). La
+    /// validation de `name` et de `reattach_session_id` est faite à
+    /// l'étape B.
+    pub async fn remote_control(
+        &self,
+        key: &SessionKey,
+        req: RemoteControlRequest,
+    ) -> Result<BridgeInfo, CoreError> {
+        self.get(key)?.remote_control(&req).await
     }
 
     pub fn answer(

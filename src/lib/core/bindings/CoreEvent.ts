@@ -3,6 +3,7 @@ import type { AgentEvent } from "./AgentEvent";
 import type { AgentInfo } from "./AgentInfo";
 import type { BlockDoneKind } from "./BlockDoneKind";
 import type { BlockStartKind } from "./BlockStartKind";
+import type { BridgeState } from "./BridgeState";
 import type { CommandInfo } from "./CommandInfo";
 import type { McpServer } from "./McpServer";
 import type { ModelInfo } from "./ModelInfo";
@@ -17,11 +18,28 @@ import type { ThreadId } from "./ThreadId";
 import type { UserOrigin } from "./UserOrigin";
 import type { JsonValue } from "./serde_json/JsonValue";
 
-export type CoreEvent = { seq: number, t: number, session: SessionKey, } & ({ "kind": "starting", pid: number, cwd: string, args: Array<string>, } | { "kind": "ready", version: string, capabilities: Array<string>, commands: Array<CommandInfo>, agents: Array<AgentInfo>, models: Array<ModelInfo>, permission_mode: string | null, } | { "kind": "init", session_id: string, model: string, permission_mode: string, capabilities: Array<string>, tools: Array<string>, mcp_servers: Array<McpServer>, skills: Array<string>, slash_commands: Array<string>, version: string | null, } | { "kind": "status", state: SessionState, } | { "kind": "user_message", thread: ThreadId, uuid: string | null, text: string, origin: UserOrigin, } | { "kind": "block_start", thread: ThreadId, msg: MsgKey, index: number, block: BlockStartKind, } | { "kind": "text_delta", thread: ThreadId, msg: MsgKey, index: number, text: string, } | { "kind": "block_done", thread: ThreadId, msg: MsgKey, index: number, block: BlockDoneKind, } | { "kind": "tool_result", thread: ThreadId, tool_use_id: string, content: Array<ResultPart>, is_error: boolean, meta: JsonValue | null, } | { "kind": "agent" } & AgentEvent | { "kind": "question", request_id: string, tool_use_id: string | null, 
+export type CoreEvent = { seq: number, t: number, session: SessionKey, } & ({ "kind": "starting", pid: number, cwd: string, args: Array<string>, } | { "kind": "ready", version: string, capabilities: Array<string>, commands: Array<CommandInfo>, agents: Array<AgentInfo>, models: Array<ModelInfo>, permission_mode: string | null, 
+/**
+ * J18 : `remote_control_available` de la réponse à `initialize`
+ * (`None` : drapeau absent, CLI trop ancien ou autre).
+ */
+remote_control_available?: boolean, } | { "kind": "init", session_id: string, model: string, permission_mode: string, capabilities: Array<string>, tools: Array<string>, mcp_servers: Array<McpServer>, skills: Array<string>, slash_commands: Array<string>, version: string | null, } | { "kind": "status", state: SessionState, } | { "kind": "user_message", thread: ThreadId, uuid: string | null, text: string, origin: UserOrigin, } | { "kind": "block_start", thread: ThreadId, msg: MsgKey, index: number, block: BlockStartKind, } | { "kind": "text_delta", thread: ThreadId, msg: MsgKey, index: number, text: string, } | { "kind": "block_done", thread: ThreadId, msg: MsgKey, index: number, block: BlockDoneKind, } | { "kind": "tool_result", thread: ThreadId, tool_use_id: string, content: Array<ResultPart>, is_error: boolean, meta: JsonValue | null, } | { "kind": "agent" } & AgentEvent | { "kind": "question", request_id: string, tool_use_id: string | null, 
 /**
  * Fil qui pose la question : `"main"`, ou le `tool_use_id` de l'appel
  * Agent quand un sous-agent attend la réponse (colonne des agents,
  * groupe « en attente »). Retrouvé par `agent_id` du `can_use_tool`
  * (= `task_id` de l'agent) ou par le fil de l'appel `AskUserQuestion`.
  */
-thread: ThreadId, questions: Array<QuestionItem>, can_skip: boolean, } | { "kind": "question_closed", request_id: string, reason: QuestionCloseReason, } | { "kind": "turn_result", subtype: string, is_error: boolean, terminal_reason: string | null, duration_ms: number, cost_usd: number, num_turns: number, context_used: number | null, context_window: number | null, permission_denials: Array<JsonValue>, result: string | null, } | { "kind": "rate_limit", status: string, resets_at: number | null, limit_kind: string | null, utilization: number | null, } | { "kind": "notice", level: NoticeLevel, code: string, message: string, detail: JsonValue | null, } | { "kind": "stderr", line: string, } | { "kind": "exited", code: number | null, during_turn: boolean, stderr_tail: Array<string>, });
+thread: ThreadId, questions: Array<QuestionItem>, can_skip: boolean, } | { "kind": "question_closed", request_id: string, reason: QuestionCloseReason, } | { "kind": "turn_result", subtype: string, is_error: boolean, terminal_reason: string | null, duration_ms: number, cost_usd: number, num_turns: number, context_used: number | null, context_window: number | null, permission_denials: Array<JsonValue>, result: string | null, } | { "kind": "rate_limit", status: string, resets_at: number | null, limit_kind: string | null, utilization: number | null, } | { "kind": "notice", level: NoticeLevel, code: string, message: string, detail: JsonValue | null, } | { "kind": "stderr", line: string, } | { "kind": "bridge", state: BridgeState, 
+/**
+ * `https://claude.ai/code/session_…`, quand il est connu.
+ */
+session_url: string | null, 
+/**
+ * `cse_…`, pour la reconnexion (`reattach_session_id`).
+ */
+bridge_session_id: string | null, epoch: number | null, 
+/**
+ * Raison d'un refus ou d'un échec (`Failed`), texte du CLI.
+ */
+error: string | null, } | { "kind": "exited", code: number | null, during_turn: boolean, stderr_tail: Array<string>, });

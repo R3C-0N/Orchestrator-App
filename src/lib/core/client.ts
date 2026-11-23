@@ -4,6 +4,8 @@
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { Answer } from "./bindings/Answer";
+import type { BridgeInfo } from "./bindings/BridgeInfo";
+import type { BridgeState } from "./bindings/BridgeState";
 import type { CoreError } from "./bindings/CoreError";
 import type { CoreEvent } from "./bindings/CoreEvent";
 import type { CoreUpdateStatus } from "./bindings/CoreUpdateStatus";
@@ -15,6 +17,7 @@ import type { ImproveWaiting } from "./bindings/ImproveWaiting";
 import type { InterruptAck } from "./bindings/InterruptAck";
 import type { LaunchInfo } from "./bindings/LaunchInfo";
 import type { MainPushResult } from "./bindings/MainPushResult";
+import type { RemoteControlRequest } from "./bindings/RemoteControlRequest";
 import type { RestartState } from "./bindings/RestartState";
 import type { RestartTab } from "./bindings/RestartTab";
 import type { SessionKey } from "./bindings/SessionKey";
@@ -26,6 +29,8 @@ import type { UiInfo } from "./bindings/UiInfo";
 
 export type {
   Answer,
+  BridgeInfo,
+  BridgeState,
   CoreError,
   CoreEvent,
   CoreUpdateStatus,
@@ -37,6 +42,7 @@ export type {
   InterruptAck,
   LaunchInfo,
   MainPushResult,
+  RemoteControlRequest,
   RestartState,
   RestartTab,
   SessionKey,
@@ -81,6 +87,18 @@ export const interrupt = (session: SessionKey, cancel_queued = false) =>
 
 export const setModel = (session: SessionKey, model: string) =>
   invoke<string>("set_model", { session, model });
+
+// --- J18 : accès mobile (Remote Control de claude.ai/code) --------------------
+
+/**
+ * Active, reconnecte (`reattach_session_id`) ou coupe l'accès mobile d'une
+ * session. L'état suit dans le flux de la session (`kind: "bridge"`).
+ */
+export const remoteControl = (session: SessionKey, req: RemoteControlRequest) =>
+  invoke<BridgeInfo>("remote_control", { session, req });
+
+/** Ouvre une adresse `https://claude.ai/…` dans le navigateur par défaut. */
+export const openUrl = (url: string) => invoke<void>("open_url", { url });
 
 export const answerQuestion = (
   session: SessionKey,

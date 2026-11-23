@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use super::types::SessionKey;
+use super::types::{BridgeState, SessionKey};
 
 /// `"main"` ou l'id du `tool_use` Agent (`parent_tool_use_id`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -55,6 +55,11 @@ pub enum EventBody {
         agents: Vec<AgentInfo>,
         models: Vec<ModelInfo>,
         permission_mode: Option<String>,
+        /// J18 : `remote_control_available` de la réponse à `initialize`
+        /// (`None` : drapeau absent, CLI trop ancien ou autre).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        remote_control_available: Option<bool>,
     },
     Init {
         session_id: String,
@@ -148,6 +153,20 @@ pub enum EventBody {
     Stderr {
         line: String,
     },
+    /// J18 : état du pont Remote Control de la session (réponse à
+    /// `remote_control`, `system/bridge_state`). Dans le journal de
+    /// l'`Outlet` : rejoué au rattachement.
+    Bridge {
+        state: BridgeState,
+        /// `https://claude.ai/code/session_…`, quand il est connu.
+        session_url: Option<String>,
+        /// `cse_…`, pour la reconnexion (`reattach_session_id`).
+        bridge_session_id: Option<String>,
+        #[ts(type = "number | null")]
+        epoch: Option<u64>,
+        /// Raison d'un refus ou d'un échec (`Failed`), texte du CLI.
+        error: Option<String>,
+    },
     Exited {
         code: Option<i32>,
         during_turn: bool,
@@ -200,9 +219,13 @@ pub enum SessionState {
 #[ts(export)]
 pub enum UserOrigin {
     Typed,
+    /// Écho (`isReplay`) d'un message envoyé par l'app sur stdin.
     Replay,
     Interrupted,
     History,
+    /// J18 : message tapé ailleurs (claude.ai/code, mobile), reçu en écho
+    /// `isReplay` sans être parti de l'app (`--replay-user-messages`).
+    Remote,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

@@ -105,6 +105,8 @@ pub fn run() {
             commands::send_message,
             commands::interrupt,
             commands::set_model,
+            commands::remote_control,
+            commands::open_url,
             commands::answer_question,
             commands::skip_question,
             commands::list_projects,

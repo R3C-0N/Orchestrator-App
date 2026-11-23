@@ -698,5 +698,7 @@ pub fn ready_from_initialize(resp: &Value) -> EventBody {
             })
             .collect(),
         permission_mode: r.current_permission_mode,
+        // J18 : lu dans la réponse à `initialize` à l'étape A.
+        remote_control_available: None,
     }
 }
