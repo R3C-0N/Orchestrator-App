@@ -1,10 +1,11 @@
 // Tests du magasin de session (plan 1.10, point 5), sur des événements
 // écrits à la main conformes au contrat, en attendant `fixtures/ui-events/`.
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreEvent } from "../../src/lib/core/bindings/CoreEvent";
 import type { EventBody } from "../../src/lib/core/bindings/EventBody";
 import { EventFactory, MockCore, buildHistory } from "../../src/lib/core/mock";
-import { SessionStore } from "../../src/lib/state/session.svelte";
+import { REMOTE_MARK_TEXT, SessionStore } from "../../src/lib/state/session.svelte";
+import { REMOTE_KEY, loadRemoteTable } from "../../src/lib/state/remoteControl";
 import { applyHistory, historyCutText } from "../../src/lib/state/sessions.svelte";
 
 function setup() {
@@ -275,5 +276,152 @@ describe("applyHistory : ligne « Début de l'historique omis »", () => {
     const s = new SessionStore(() => {});
     applyHistory(s, { ...base, omitted_lines: 0, dropped_events: 0, events: [ev] } as never);
     expect(s.rows.map((r) => r.kind)).toEqual(["user"]);
+  });
+});
+
+// --- J18 : accès mobile ---------------------------------------------------------
+
+describe("SessionStore, accès mobile (J18)", () => {
+  /** `localStorage` en mémoire, remplacé à chaque test. */
+  let mem: Map<string, string>;
+  beforeEach(() => {
+    mem = new Map();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => void mem.set(k, v),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const ready = (available?: boolean): EventBody => ({
+    kind: "ready",
+    version: "2.1.330",
+    capabilities: [],
+    commands: [],
+    agents: [],
+    models: [],
+    permission_mode: "bypassPermissions",
+    ...(available === undefined ? {} : { remote_control_available: available }),
+  });
+  const init = (id: string): EventBody => ({
+    kind: "init",
+    session_id: id,
+    model: "m",
+    permission_mode: "bypassPermissions",
+    capabilities: [],
+    tools: [],
+    mcp_servers: [],
+    skills: [],
+    slash_commands: [],
+    version: null,
+  });
+  const bridge = (
+    state: "connecting" | "ready" | "connected" | "disconnected" | "off" | "failed",
+    url: string | null = null,
+    id: string | null = null,
+    error: string | null = null,
+  ): EventBody => ({ kind: "bridge", state, session_url: url, bridge_session_id: id, epoch: id ? 1 : null, error });
+
+  it("lit remote_control_available de ready (absent : inconnu)", () => {
+    const { s, ev } = setup();
+    expect(s.remoteAvailable).toBeNull();
+    s.apply(ev(ready(true)));
+    expect(s.remoteAvailable).toBe(true);
+    s.apply(ev(ready(false)));
+    expect(s.remoteAvailable).toBe(false);
+    s.apply(ev(ready()));
+    expect(s.remoteAvailable).toBeNull();
+  });
+
+  it("suit les transitions du pont et garde le lien connu", () => {
+    const { s, ev } = setup();
+    expect(s.bridge).toBeNull();
+    s.apply(ev(bridge("connecting")));
+    expect(s.bridge?.state).toBe("connecting");
+    s.apply(ev(bridge("ready", "https://claude.ai/code/session_1", "cse_1")));
+    expect(s.bridge).toMatchObject({ state: "ready", sessionUrl: "https://claude.ai/code/session_1", bridgeSessionId: "cse_1" });
+    s.apply(ev(bridge("connected")));
+    expect(s.bridge).toMatchObject({ state: "connected", sessionUrl: "https://claude.ai/code/session_1", bridgeSessionId: "cse_1" });
+    s.apply(ev(bridge("disconnected")));
+    expect(s.bridge).toMatchObject({ state: "disconnected", bridgeSessionId: "cse_1" });
+    s.apply(ev(bridge("off")));
+    expect(s.bridge).toMatchObject({ state: "off", sessionUrl: null, bridgeSessionId: null });
+    s.apply(ev(bridge("failed", null, null, "Remote Control cannot be enabled from inside a remote session")));
+    expect(s.bridge?.state).toBe("failed");
+    expect(s.bridge?.error).toMatch(/remote session/);
+    // Aucun événement du pont ne touche au fil.
+    expect(s.rows).toHaveLength(0);
+  });
+
+  it("noteBridgeInfo complète le pont avant l'événement bridge", () => {
+    const { s } = setup();
+    s.noteBridgeInfo({ session_url: "https://claude.ai/code/session_2", bridge_session_id: "cse_2", bridge_epoch: 1 });
+    expect(s.bridge).toMatchObject({ state: "connecting", sessionUrl: "https://claude.ai/code/session_2", bridgeSessionId: "cse_2" });
+    // Réponse vide (coupure) : rien.
+    const before = s.bridge;
+    s.noteBridgeInfo({ session_url: null, bridge_session_id: null, bridge_epoch: null });
+    expect(s.bridge).toBe(before);
+  });
+
+  it("table de reconnexion : écrite quand session_id arrive après l'activation, effacée à off", () => {
+    const { s, ev } = setup();
+    s.remoteName = "app · titre";
+    s.apply(ev(bridge("ready", "https://claude.ai/code/session_3", "cse_3")));
+    // `session_id` encore inconnu (pas de tour) : rien d'écrit.
+    expect(mem.get(REMOTE_KEY)).toBeUndefined();
+    s.apply(ev(init("sess-3")));
+    expect(loadRemoteTable()["sess-3"]).toMatchObject({ bridgeSessionId: "cse_3", name: "app · titre" });
+    // Processus perdu : l'entrée reste (reconnexion à la reprise).
+    s.apply(ev(bridge("disconnected")));
+    expect(loadRemoteTable()["sess-3"]).toBeDefined();
+    s.apply(ev(bridge("off")));
+    expect(loadRemoteTable()["sess-3"]).toBeUndefined();
+  });
+
+  it("conversation reprise : session_id de la reprise avant init ; nom de l'entrée gardée au rejeu", () => {
+    mem.set(REMOTE_KEY, JSON.stringify({ "sess-4": { bridgeSessionId: "cse_old", name: "app · gardé", at: 1 } }));
+    const { s, ev } = setup();
+    s.resumedFrom = "sess-4";
+    expect(s.cliSessionId).toBe("sess-4");
+    s.apply(ev(bridge("ready", "https://claude.ai/code/session_4", "cse_old")));
+    expect(loadRemoteTable()["sess-4"]).toMatchObject({ bridgeSessionId: "cse_old", name: "app · gardé" });
+  });
+
+  it("stockage en erreur : le pont suit quand même, sans exception", () => {
+    vi.stubGlobal("localStorage", {
+      getItem: () => {
+        throw new Error("refusé");
+      },
+      setItem: () => {
+        throw new Error("refusé");
+      },
+    });
+    const { s, ev } = setup();
+    s.remoteName = "x · y";
+    s.apply(ev(init("sess-5"), bridge("ready", "https://claude.ai/code/session_5", "cse_5"), bridge("off")));
+    expect(s.failed).toBe(0);
+    expect(s.bridge?.state).toBe("off");
+  });
+
+  it("affiche un message venu du mobile (marqué) et ignore les échos Replay", () => {
+    const { s, ev } = setup();
+    s.apply(
+      ev(
+        { kind: "user_message", thread: "main", uuid: "a", text: "tapé dans l'app", origin: "Typed" },
+        // Écho de --replay-user-messages du message tapé : déjà affiché.
+        { kind: "user_message", thread: "main", uuid: "a", text: "tapé dans l'app", origin: "Replay" },
+        { kind: "user_message", thread: "main", uuid: "b", text: "depuis le téléphone", origin: "Remote" },
+        { kind: "status", state: "Requesting" },
+      ),
+    );
+    expect(s.rows.map((r) => r.kind)).toEqual(["user", "user", "plain"]);
+    expect(s.rows.filter((r) => r.kind === "user").map((r) => (r.kind === "user" ? [r.text, r.origin] : null))).toEqual([
+      ["tapé dans l'app", "Typed"],
+      ["depuis le téléphone", "Remote"],
+    ]);
+    const mark = s.rows[2];
+    expect(mark.kind === "plain" && mark.text).toBe(REMOTE_MARK_TEXT);
+    // Tour lancé du mobile : l'onglet passe « en cours » (statut du cœur).
+    expect(s.status).toBe("Requesting");
   });
 });

@@ -1,7 +1,7 @@
 // Onglets de conversation (`src/lib/state/tabs.ts`) : libellé, infobulle et
 // onglet affiché après une fermeture ; J16 : onglet d'amélioration en cours.
 import { describe, expect, it } from "vitest";
-import { afterClose, baseName, NEW_TAB_LABEL, runningImproveTab, snapshotTab, tabLabel, tabTitle } from "../../src/lib/state/tabs";
+import { afterClose, baseName, NEW_TAB_LABEL, runningImproveTab, snapshotTab, tabAntenna, tabLabel, tabTitle } from "../../src/lib/state/tabs";
 
 describe("baseName", () => {
   it("chemins Windows et POSIX, séparateur final", () => {
@@ -88,5 +88,35 @@ describe("snapshotTab (J16)", () => {
 
   it("aucune conversation : null", () => {
     expect(snapshotTab([{ id: 2, kind: "improve" as const }], 2, 0)).toBeNull();
+  });
+});
+
+describe("tabAntenna (J18)", () => {
+  const b = (state: "connecting" | "ready" | "connected" | "disconnected" | "off" | "failed", error: string | null = null) => ({
+    state,
+    sessionUrl: null,
+    bridgeSessionId: null,
+    epoch: null,
+    error,
+  });
+
+  it("gris en cours, accent prêt, vert connecté, rouge en échec ou déconnecté", () => {
+    expect(tabAntenna(b("connecting"))?.tone).toBe("pending");
+    expect(tabAntenna(b("ready"))?.tone).toBe("ready");
+    expect(tabAntenna(b("connected"))?.tone).toBe("connected");
+    expect(tabAntenna(b("disconnected"))?.tone).toBe("error");
+    expect(tabAntenna(b("failed"))?.tone).toBe("error");
+  });
+
+  it("pas d'antenne coupé ou jamais activé", () => {
+    expect(tabAntenna(b("off"))).toBeNull();
+    expect(tabAntenna(null)).toBeNull();
+  });
+
+  it("infobulle : état, et refus traduit", () => {
+    expect(tabAntenna(b("connected"))?.title).toMatch(/téléphone connecté/);
+    expect(tabAntenna(b("failed", "Remote Control cannot be enabled from inside a remote session"))?.title).toMatch(
+      /depuis une session distante/,
+    );
   });
 });

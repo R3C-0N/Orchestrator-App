@@ -7,6 +7,7 @@
   // n'en reste qu'un. J16 : l'onglet d'amélioration porte un badge d'étape
   // (« tour 1 », « tests · 1/3 », « en attente », « fusionné »…) ; sa croix
   // passe par l'app (confirmation dans la page pendant un cycle).
+  // J18 : antenne de l'accès mobile après le nom (`TabView.remote`).
   import type { TabView } from "../state/tabs";
 
   let {
@@ -62,6 +63,23 @@
             <span class="dot busy" aria-label="tour en cours"></span>
           {/if}
           <span class="label">{t.label}</span>
+          {#if t.remote}
+            <!-- J18 : accès mobile actif (gris : activation, accent : prêt, vert : téléphone connecté, rouge : échec). -->
+            <svg
+              class="antenna {t.remote.tone}"
+              data-testid="tab-remote"
+              data-tone={t.remote.tone}
+              width="11"
+              height="11"
+              viewBox="0 0 12 12"
+              role="img"
+              aria-label={t.remote.title}
+            >
+              <title>{t.remote.title}</title>
+              <circle cx="6" cy="5" r="1.3" />
+              <path d="M6 6.3V11.5M3.4 2.6a3.6 3.6 0 0 0 0 4.8M8.6 2.6a3.6 3.6 0 0 1 0 4.8M1.6 0.9a6 6 0 0 0 0 8.2M10.4 0.9a6 6 0 0 1 0 8.2" />
+            </svg>
+          {/if}
           {#if t.improve?.badge}
             <span class="badge {t.improve.badge.tone}" data-testid="tab-badge">{t.improve.badge.text}</span>
           {/if}
@@ -189,6 +207,29 @@
   }
   .dot.waiting {
     background: var(--t-lavender);
+  }
+  /* J18 : antenne de l'accès mobile. */
+  .antenna {
+    flex: 0 0 auto;
+    fill: currentColor;
+    stroke: currentColor;
+    stroke-width: 1.1;
+    stroke-linecap: round;
+  }
+  .antenna path {
+    fill: none;
+  }
+  .antenna.pending {
+    color: var(--dim);
+  }
+  .antenna.ready {
+    color: var(--accent);
+  }
+  .antenna.connected {
+    color: var(--t-ok);
+  }
+  .antenna.error {
+    color: var(--danger);
   }
   .close {
     width: 22px;

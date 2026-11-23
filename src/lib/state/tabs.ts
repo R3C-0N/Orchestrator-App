@@ -7,6 +7,7 @@
 import type { ImproveStep } from "../core/bindings/ImproveStep";
 import type { ImproveStatus } from "../core/bindings/ImproveStatus";
 import { isFinal, type ImproveBadge } from "./improve";
+import { antennaTone, bridgeLabel, translateRemoteError, type AntennaTone, type BridgeView } from "./remoteControl";
 
 /** Ce qu'il faut d'un onglet pour le nommer. */
 export type TabNaming = {
@@ -62,7 +63,24 @@ export type TabView = {
   busy: boolean;
   waiting: boolean;
   improve?: { badge: ImproveBadge | null; step: ImproveStep | null } | null;
+  /** J18 : antenne de l'accès mobile (`null` : pont jamais activé, ou coupé). */
+  remote?: TabAntenna | null;
 };
+
+/** Antenne de l'accès mobile dans l'onglet : couleur et infobulle. */
+export type TabAntenna = { tone: AntennaTone; title: string };
+
+/**
+ * Antenne d'un onglet d'après l'état du pont : gris pendant l'activation,
+ * accent quand le lien est prêt, vert quand le téléphone est connecté, rouge
+ * en échec ou déconnecté ; rien quand le pont est coupé ou jamais activé.
+ */
+export function tabAntenna(bridge: BridgeView | null): TabAntenna | null {
+  const tone = antennaTone(bridge);
+  if (!tone || !bridge) return null;
+  const why = bridge.error ? ` : ${translateRemoteError(bridge.error)}` : "";
+  return { tone, title: bridgeLabel(bridge.state) + why };
+}
 
 /** Genre d'onglet : conversation de l'utilisateur, ou conversation d'une amélioration. */
 export type TabKind = "conversation" | "improve";

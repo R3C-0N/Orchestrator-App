@@ -37,10 +37,17 @@
   // `state/restart.ts`) puis `restart_now` ; au lancement suivant, onglets
   // rouverts depuis `LaunchInfo.restored` ; ligne du fil pour l'envoi de
   // `main` ; bandeaux « hôte arrêté » / « hôte incompatible ».
+  // J18 : accès mobile par onglet (Remote Control de claude.ai/code) : bouton
+  // de la ligne d'état et `/rc` (entrée locale) activent ou coupent le pont,
+  // bulle `RemoteAccess` (lien, QR code), antenne dans l'onglet ; coupure au
+  // mieux (2 s) avant la fermeture de l'onglet ou un changement de
+  // conversation ; reconnexion à la même session claude.ai après chaque
+  // reprise `--resume` d'une conversation exposée (`state/remoteControl.ts`).
   import { onMount, tick } from "svelte";
   import AgentColumn from "./lib/components/agents/AgentColumn.svelte";
   import Conversation from "./lib/components/Conversation.svelte";
   import ImproveControls from "./lib/components/ImproveControls.svelte";
+  import RemoteAccess from "./lib/components/RemoteAccess.svelte";
   import { entriesFrom, filterEntries, nameColumn } from "./lib/components/Palette.svelte";
   import ProjectPicker from "./lib/components/ProjectPicker.svelte";
   import Prompt from "./lib/components/Prompt.svelte";
@@ -59,6 +66,9 @@
     describeError,
     getLaunchInfo,
     interrupt,
+    listSessions,
+    openUrl,
+    remoteControl,
     sendMessage,
     setModel,
     skipQuestion as skipQuestionCmd,
@@ -76,6 +86,8 @@
     type SkipReason,
   } from "./lib/core/client";
   import type { ModelInfo } from "./lib/core/bindings/ModelInfo";
+  import type { BridgeInfo } from "./lib/core/bindings/BridgeInfo";
+  import type { RemoteControlRequest } from "./lib/core/bindings/RemoteControlRequest";
   import type { MockCore, MockSelfUpdate } from "./lib/core/mock";
   import { Keys, keyInput, type KeyAction, type Overlay } from "./lib/state/keys.svelte";
   import { SessionStore } from "./lib/state/session.svelte";
@@ -89,7 +101,32 @@
     type UiSnapshot,
   } from "./lib/state/sessions.svelte";
   import { VERSION_NOTICE_CODE, noticeVersion } from "./lib/state/versionNotice";
-  import { afterClose, runningImproveTab, snapshotTab, tabLabel, tabTitle, type TabKind, type TabView } from "./lib/state/tabs";
+  import {
+    afterClose,
+    baseName,
+    runningImproveTab,
+    snapshotTab,
+    tabAntenna,
+    tabLabel,
+    tabTitle,
+    type TabKind,
+    type TabView,
+  } from "./lib/state/tabs";
+  import {
+    CUT_TEXT,
+    CUT_TIMEOUT_MS,
+    DISABLE_REQUEST,
+    enableRequest,
+    forgetRemote,
+    isExposed,
+    loadRemoteTable,
+    reattachPlan,
+    remoteDisabled,
+    remoteEntry,
+    remoteName,
+    translateRemoteError,
+    withinMs,
+  } from "./lib/state/remoteControl";
   import {
     RESTORED_APPLIED_KEY,
     buildRestartState,
@@ -265,11 +302,13 @@
   /** Entrées locales de l'auto-amélioration (J14), traitées par l'app, jamais envoyées au CLI. */
   const IMPROVE_NAME = "ameliorer";
   const ROLLBACK_NAME = "revenir-version";
+  /** J18 : accès mobile de l'onglet (entrée locale, jamais envoyée au CLI). */
+  const RC_NAME = "rc";
   const paletteEntries = $derived.by(() => {
     const base = entriesFrom(
       store.meta.commands.some((c) => c.name === "model") ? store.meta.commands : [...store.meta.commands, MODEL_ENTRY],
       initNames,
-    ).filter((e) => e.name !== IMPROVE_NAME && e.name !== ROLLBACK_NAME);
+    ).filter((e) => e.name !== IMPROVE_NAME && e.name !== ROLLBACK_NAME && e.name !== RC_NAME);
     return [
       ...base,
       {
@@ -283,6 +322,14 @@
         description: "Revenir à la version précédente de l'interface",
         argumentHint: null,
         disabled: rollbackDisabled,
+      },
+      {
+        name: RC_NAME,
+        description: isExposed(store.bridge)
+          ? "Couper l'accès mobile de cette conversation"
+          : "Accès mobile : piloter cette conversation depuis claude.ai/code",
+        argumentHint: null,
+        disabled: remoteReason,
       },
     ];
   });
@@ -610,6 +657,12 @@
       void rollbackUi();
       return;
     }
+    // J18 : `/rc` active ou coupe l'accès mobile de l'onglet.
+    if (/^\/rc\s*$/.test(trimmed)) {
+      draft = "";
+      void toggleRemote();
+      return;
+    }
     // Onglet d'amélioration : le message va à la session dédiée (`improve_send`).
     if (tabKind === "improve") {
       if (/^\/model(?:\s|$)/.test(trimmed)) {
@@ -815,6 +868,8 @@
       improveTab: () => ({ kind: tabKind, id: improveId, status: activeImprove, store }),
       // J17 : état que le redémarrage confierait au cœur maintenant.
       restartState,
+      // J18 : pont de l'onglet actif, bulle ouverte, table de reconnexion.
+      remote: () => ({ bridge: store.bridge, open: remoteOpen, available: store.remoteAvailable, table: loadRemoteTable() }),
     };
   }
 
@@ -1150,8 +1205,12 @@
       startFailed = null;
     } else tabs = tabs.map((t) => (t.id === tabId ? { ...t, store: s, session: null, startError: null, startFailed: null } : t));
     try {
+      s.resumedFrom = id;
       const { started } = await resumeSession({ startSession, stopSession }, { current: old, cwd: path, sessionId: id, store: s });
-      if (s.status !== "Exited") updateTabOf(s, { session: started.session });
+      if (s.status !== "Exited") {
+        updateTabOf(s, { session: started.session });
+        void reattachRemote(s, started.session, id);
+      }
     } catch (err) {
       updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: id } });
     }
@@ -1899,6 +1958,8 @@
 
   /** Nouvelle session dans `path`, sur un magasin neuf. */
   async function startNew(path: string): Promise<void> {
+    // J18 : la conversation quittée n'est plus exposée.
+    await cutBeforeLeaving(store, session);
     const s = switchStore(path);
     try {
       const started = await startSession(path, s.push);
@@ -1917,13 +1978,19 @@
    * la ligne « Début de l'historique omis » en tête du fil.
    */
   async function resume(path: string, id: string): Promise<void> {
+    // J18 : la conversation quittée n'est plus exposée.
+    await cutBeforeLeaving(store, session);
     stoppedStores.add(store);
     const s = switchStore(path);
+    s.resumedFrom = id;
     const current = session;
     session = null;
     try {
       const { started } = await resumeSession({ startSession, stopSession }, { current, cwd: path, sessionId: id, store: s });
-      if (s.status !== "Exited") updateTabOf(s, { session: started.session });
+      if (s.status !== "Exited") {
+        updateTabOf(s, { session: started.session });
+        void reattachRemote(s, started.session, id);
+      }
     } catch (err) {
       updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: id } });
     }
@@ -2038,6 +2105,7 @@
     improveId = t.improveId;
     if (t.kind === "conversation") lastConversationTab = t.id;
     closeConfirm = false;
+    remoteOpen = false;
     // Palette, sélecteur de modèle et Échap armé appartiennent à l'onglet quitté.
     ctrlK = null;
     slashDismissed = null;
@@ -2108,7 +2176,12 @@
     }
     tabs = tabs.filter((t) => t.id !== id);
     if (closing) stoppedStores.add(closing.store);
-    if (closing?.session && closing.kind !== "improve" && !mockMode) void stopSession(closing.session).catch(() => {});
+    if (!closing || closing.kind === "improve") return;
+    const key = closing.session;
+    // J18 : pont actif : `enabled:false` au mieux (2 s), puis l'arrêt.
+    void cutBeforeLeaving(closing.store, mockMode ? (closing.mockReady ? "mock-1" : null) : key).then(() => {
+      if (key && !mockMode) void stopSession(key).catch(() => {});
+    });
   }
 
   /** Onglets tels que la barre les affiche (l'actif d'après les variables de l'app). */
@@ -2135,9 +2208,177 @@
         title: tabTitle(naming),
         busy,
         waiting: s.question !== null,
+        remote: tabAntenna(s.bridge),
       };
     }),
   );
+
+  // --- J18 : accès mobile (Remote Control) -------------------------------------------
+
+  /** Bulle de l'accès mobile de l'onglet actif ouverte. */
+  let remoteOpen = $state(false);
+  /** Magasins dont une requête `remote_control` est en cours. */
+  let remotePending: SessionStore[] = $state.raw([]);
+  /** Dernier refus de `remote_control` (texte du CLI), par magasin. */
+  let remoteErrors: Map<SessionStore, string> = $state.raw(new Map());
+
+  const remoteBusy = $derived(remotePending.includes(store));
+  const remoteError = $derived(remoteErrors.get(store) ?? null);
+
+  /** Raison du grisage du bouton « Accès mobile » de l'onglet actif, ou `null`. */
+  const remoteReason = $derived(
+    remoteDisabled({
+      kind: tabKind,
+      available: store.remoteAvailable,
+      hasSession: mockMode ? mockReady : session !== null,
+      status: store.status,
+      exposed: isExposed(store.bridge),
+    }),
+  );
+
+  function setRemoteError(s: SessionStore, text: string | null): void {
+    const m = new Map(remoteErrors);
+    if (text === null) m.delete(s);
+    else m.set(s, text);
+    remoteErrors = m;
+  }
+
+  /** `remote_control` pour la session `key` (mode simulé : `MockCore.remoteControl`). */
+  async function callRemote(key: SessionKey | null, req: RemoteControlRequest): Promise<BridgeInfo> {
+    if (mockMode) {
+      mockCalls.push({ cmd: "remote_control", args: { req } });
+      const m = mock as unknown as { remoteControl?: (r: RemoteControlRequest) => Promise<BridgeInfo> } | null;
+      if (!m?.remoteControl) throw new Error("pont simulé indisponible");
+      return m.remoteControl(req);
+    }
+    if (!key) throw new Error("session non démarrée");
+    return remoteControl(key, req);
+  }
+
+  /** Envoie `req` pour le magasin `s` ; refus : bandeau de l'onglet et bulle. Rend vrai si accepté. */
+  async function sendRemote(s: SessionStore, key: SessionKey | null, req: RemoteControlRequest): Promise<boolean> {
+    remotePending = [...remotePending, s];
+    setRemoteError(s, null);
+    try {
+      const info = await callRemote(key, req);
+      if (req.enabled) s.noteBridgeInfo(info);
+      return true;
+    } catch (err) {
+      const raw = describeError(err);
+      setRemoteError(s, raw);
+      s.addBanner("Error", "remote_control", `Accès mobile : ${translateRemoteError(raw)}`);
+      return false;
+    } finally {
+      remotePending = remotePending.filter((x) => x !== s);
+    }
+  }
+
+  /** Titre de la conversation (`SessionSummary.title`) et son dernier prompt, s'ils sont connus. */
+  async function conversationTitle(
+    s: SessionStore,
+    path: string,
+  ): Promise<{ title: string | null; lastPrompt: string | null }> {
+    let title: string | null = null;
+    let lastPrompt: string | null = null;
+    const id = s.cliSessionId;
+    if (id && !mockMode && path) {
+      try {
+        const found = (await listSessions(path)).find((x) => x.id === id);
+        title = found?.title ?? null;
+        lastPrompt = found?.last_prompt ?? null;
+      } catch {
+        // Liste illisible : le dernier prompt du fil suffit.
+      }
+    }
+    for (let i = s.rows.length - 1; i >= 0 && !lastPrompt; i--) {
+      const r = s.rows[i];
+      if (r.kind === "user" && r.origin !== "Replay" && r.origin !== "Interrupted") lastPrompt = r.text;
+    }
+    return { title, lastPrompt };
+  }
+
+  /** Active l'accès mobile de l'onglet actif (bulle ouverte). */
+  async function activateRemote(): Promise<void> {
+    const reason = remoteReason;
+    if (reason) {
+      showNotice(`Accès mobile indisponible : ${reason}`);
+      return;
+    }
+    const s = store;
+    const key = mainKey();
+    const path = s.meta.cwd ?? cwd;
+    remoteOpen = true;
+    const { title, lastPrompt } = await conversationTitle(s, path);
+    const name = remoteName(baseName(path || "orchestrator"), title, lastPrompt);
+    s.remoteName = name;
+    // Conversation déjà exposée avant (entrée gardée) : même session claude.ai.
+    const prev = remoteEntry(s.cliSessionId);
+    await sendRemote(s, key, enableRequest(name, prev?.bridgeSessionId ?? null));
+  }
+
+  /** Coupe l'accès mobile du magasin `s` (entrée de reconnexion effacée). Rend vrai si accepté. */
+  async function cutRemote(s: SessionStore, key: SessionKey | null): Promise<boolean> {
+    forgetRemote(s.cliSessionId);
+    const ok = await sendRemote(s, key, DISABLE_REQUEST);
+    if (ok && s === store) {
+      remoteOpen = false;
+      showNotice(CUT_TEXT);
+    }
+    return ok;
+  }
+
+  /** Bouton de la ligne d'état et `/rc` : active, ou coupe si le pont est actif. */
+  async function toggleRemote(): Promise<void> {
+    if (remotePending.includes(store)) return;
+    if (isExposed(store.bridge)) await cutRemote(store, mainKey());
+    else await activateRemote();
+  }
+
+  /**
+   * Fermeture de l'onglet ou changement de conversation : pont actif coupé
+   * au mieux (2 s au plus), entrée de reconnexion effacée.
+   */
+  async function cutBeforeLeaving(s: SessionStore, key: SessionKey | null): Promise<void> {
+    if (!isExposed(s.bridge)) return;
+    forgetRemote(s.cliSessionId);
+    await withinMs(callRemote(key, DISABLE_REQUEST), CUT_TIMEOUT_MS);
+  }
+
+  /** Attend `ready` du magasin `s` (drapeau `remote_control_available` lu), 30 s au plus. */
+  async function readyOf(s: SessionStore): Promise<boolean> {
+    for (let i = 0; i < 300; i++) {
+      if (s.status === "Exited") return false;
+      if (s.meta.version !== null || s.remoteAvailable !== null) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+  }
+
+  /**
+   * Après une reprise `--resume` de `cliId` : conversation exposée avant
+   * (table de reconnexion) → `remote_control` avec `reattach_session_id`,
+   * même session claude.ai.
+   */
+  async function reattachRemote(s: SessionStore, key: SessionKey, cliId: string): Promise<void> {
+    const req = reattachPlan(cliId, loadRemoteTable());
+    if (!req) return;
+    s.remoteName = req.name;
+    if (!(await readyOf(s))) return;
+    if (s.remoteAvailable === false) {
+      s.addBanner("Warn", "remote_control", "Accès mobile non rétabli : Remote Control indisponible pour ce compte");
+      return;
+    }
+    await sendRemote(s, key, req);
+  }
+
+  /** « Ouvrir » de la bulle : le lien dans le navigateur par défaut. */
+  function openRemoteUrl(url: string): void {
+    if (mockMode) {
+      mockCalls.push({ cmd: "open_url", args: { url } });
+      return;
+    }
+    openUrl(url).catch((err) => showNotice(`Ouverture impossible : ${describeError(err)}`));
+  }
 
   /** Après un échec de démarrage : même demande, magasin neuf. */
   function retryStart(): void {
@@ -2269,13 +2510,32 @@
             onpalettemove={movePalette}
             onpalettechoose={choosePalette}
           />
-          <StatusLine
-            {store}
-            core={coreView}
-            {corePending}
-            {coreError}
-            oncore={(k) => void onCoreAction(k)}
-          />
+          <div class="status-wrap">
+            {#if remoteOpen && tabKind === "conversation"}
+              <RemoteAccess
+                bridge={store.bridge}
+                error={remoteError}
+                pending={remoteBusy}
+                onopen={openRemoteUrl}
+                oncut={() => void cutRemote(store, mainKey())}
+                onclose={() => {
+                  remoteOpen = false;
+                  prompt?.focus();
+                }}
+              />
+            {/if}
+            <StatusLine
+              {store}
+              core={coreView}
+              {corePending}
+              {coreError}
+              oncore={(k) => void onCoreAction(k)}
+              remoteDisabled={remoteReason}
+              remotePending={remoteBusy}
+              onremote={() => void toggleRemote()}
+              onremoteshow={() => (remoteOpen = !remoteOpen)}
+            />
+          </div>
         {/if}
       {/if}
     </div>
@@ -2327,6 +2587,11 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
+  }
+  /* J18 : la bulle de l'accès mobile s'ouvre au-dessus de la ligne d'état. */
+  .status-wrap {
+    position: relative;
+    flex: none;
   }
   .start-failed {
     flex: none;

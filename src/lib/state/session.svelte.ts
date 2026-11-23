@@ -26,6 +26,7 @@ import type { ResultPart } from "../core/bindings/ResultPart";
 import type { SessionState } from "../core/bindings/SessionState";
 import type { UserOrigin } from "../core/bindings/UserOrigin";
 import { IMPROVE_TURN_END, IMPROVE_UNMERGED, improvePromptLine, isImproveNotice } from "./improve";
+import { forgetRemote, rememberRemote, remoteEntry, type BridgeView } from "./remoteControl";
 
 /** `at` : horodatage `t` de l'événement source (ms epoch), pour le rendu (heure, durée). */
 export type UserRow = { kind: "user"; id: string; text: string; origin: UserOrigin; at: number };
@@ -137,6 +138,9 @@ const AGENT_OVER = new Set<AgentEvent["status"]>(["Completed", "Failed", "Stoppe
 
 const INTERRUPTED_TEXT = "Interrupted · What should Claude do instead?";
 
+/** J18 : marque d'un message tapé sur le téléphone (ligne grise sous le message). */
+export const REMOTE_MARK_TEXT = "depuis le mobile";
+
 export class SessionStore {
   /** Fil principal à plat (une ligne virtualisée par `Row`). */
   rows: Row[] = $state.raw([]);
@@ -185,6 +189,28 @@ export class SessionStore {
     mcp: [],
   });
   status: SessionState | "Starting" = $state("Starting");
+  /**
+   * J18 : `remote_control_available` de `ready` (`null` : drapeau absent ou
+   * `ready` pas encore reçu ; le bouton « Accès mobile » reste grisé).
+   */
+  remoteAvailable: boolean | null = $state(null);
+  /** J18 : état du pont (`bridge`), `null` tant qu'il n'a jamais été activé. */
+  bridge: BridgeView | null = $state(null);
+  /**
+   * J18 : nom donné à l'activation (« <projet> · <titre> »), gardé avec le
+   * `bridge_session_id` pour la reconnexion (`remoteControl.ts`).
+   */
+  remoteName: string | null = null;
+  /**
+   * J18 : conversation reprise (`--resume <id>`) : son `session_id` du CLI,
+   * connu avant le premier `init` (qui n'arrive qu'au premier tour).
+   */
+  resumedFrom: string | null = null;
+
+  /** `session_id` du CLI de la conversation (`init`, sinon celui de la reprise), ou `null`. */
+  get cliSessionId(): string | null {
+    return this.meta.sessionId ?? this.resumedFrom;
+  }
   banners: Notice[] = $state([]);
   /** Durée de réflexion (blocs Thinking) du tour en cours, en ms : « thought for Ns » (`k1`). */
   thinkingMs = $state(0);
@@ -349,6 +375,8 @@ export class SessionStore {
         this.meta.commands = ev.commands;
         this.meta.models = ev.models;
         if (ev.permission_mode) this.meta.permissionMode = ev.permission_mode;
+        // Absent (CLI ancien, ou rejeu d'un journal d'avant J18) : inconnu, pas « faux ».
+        this.remoteAvailable = ev.remote_control_available ?? null;
         break;
       case "init":
         // Arrive à chaque tour : on fusionne, on ne réinitialise pas (spec 4.8).
@@ -358,6 +386,8 @@ export class SessionStore {
         if (ev.version) this.meta.version = ev.version;
         this.meta.capabilities = [...new Set([...this.meta.capabilities, ...ev.capabilities])];
         this.meta.mcp = ev.mcp_servers;
+        // `session_id` connu après l'activation : l'entrée de reconnexion est écrite maintenant.
+        this.#syncRemote();
         break;
       case "status":
         this.status = ev.state;
@@ -367,8 +397,8 @@ export class SessionStore {
         // fil d'un sous-agent, c'est sa consigne (jamais affichée ailleurs) :
         // on la garde pour le fil déroulé de la colonne des agents (J9).
         if (ev.origin === "Replay" && ev.thread === "main") break;
-        // Nouveau tour : la durée de réflexion repart de zéro.
-        if (ev.origin === "Typed" && ev.thread === "main") this.thinkingMs = 0;
+        // Nouveau tour (tapé dans l'app ou sur le téléphone) : la durée de réflexion repart de zéro.
+        if ((ev.origin === "Typed" || ev.origin === "Remote") && ev.thread === "main") this.thinkingMs = 0;
         // Premier message d'une amélioration : le prompt complet du pipeline,
         // replié en une ligne (« Consigne d'amélioration · <demande> »).
         if (this.role === "improve" && ev.thread === "main" && !this.#promptSeen && ev.origin !== "Interrupted") {
@@ -381,8 +411,11 @@ export class SessionStore {
           ev.origin === "Interrupted"
             ? { kind: "interrupted", id: this.#id("i", ev.seq), text: INTERRUPTED_TEXT }
             : { kind: "user", id: this.#id("u", ev.seq), text: ev.text, origin: ev.origin, at: ev.t };
-        if (ev.thread === "main") this.#append(row);
-        else this.#threadRows(ev.thread).push(row);
+        if (ev.thread === "main") {
+          this.#append(row);
+          // J18 : message venu du téléphone, marqué sous la ligne.
+          if (ev.origin === "Remote") this.#append({ kind: "plain", id: this.#id("m", ev.seq), text: REMOTE_MARK_TEXT });
+        } else this.#threadRows(ev.thread).push(row);
         break;
       }
       case "block_start": {
@@ -585,6 +618,17 @@ export class SessionStore {
         } else this.addBanner(ev.level, ev.code, ev.message, ev.seq, ev.detail);
         break;
       }
+      case "bridge":
+        // Un état sans lien (`ready` après la réponse) garde le lien connu ; `off` l'oublie.
+        this.bridge = {
+          state: ev.state,
+          sessionUrl: ev.session_url ?? (ev.state === "off" ? null : (this.bridge?.sessionUrl ?? null)),
+          bridgeSessionId: ev.bridge_session_id ?? (ev.state === "off" ? null : (this.bridge?.bridgeSessionId ?? null)),
+          epoch: ev.epoch ?? this.bridge?.epoch ?? null,
+          error: ev.error,
+        };
+        this.#syncRemote();
+        break;
       case "rate_limit":
       case "stderr":
         break;
@@ -597,6 +641,44 @@ export class SessionStore {
         if (this.role === "improve" && this.#turnEnded) break;
         this.addBanner("Error", "exited", `claude.exe s'est arrêté (code ${ev.code ?? "?"})`, ev.seq);
         break;
+    }
+  }
+
+  /**
+   * J18 : réponse de `remote_control` (lien, `bridge_session_id`) reçue avant
+   * ou sans l'événement `bridge` : complète l'état du pont.
+   */
+  noteBridgeInfo(info: { session_url: string | null; bridge_session_id: string | null; bridge_epoch: number | null }): void {
+    if (!info.session_url && !info.bridge_session_id) return;
+    const b = this.bridge;
+    this.bridge = {
+      state: b && b.state !== "off" && b.state !== "failed" && b.state !== "disconnected" ? b.state : "connecting",
+      sessionUrl: info.session_url ?? b?.sessionUrl ?? null,
+      bridgeSessionId: info.bridge_session_id ?? b?.bridgeSessionId ?? null,
+      epoch: info.bridge_epoch ?? b?.epoch ?? null,
+      error: null,
+    };
+    this.#syncRemote();
+  }
+
+  /**
+   * Table de reconnexion (`localStorage`) : entrée écrite quand le pont est
+   * actif et que `session_id` et `bridge_session_id` sont connus ; effacée à
+   * la coupure (`off`). Ni `disconnected` (processus perdu : on se
+   * reconnectera) ni `failed` n'y touchent. Après un rechargement (journal
+   * rejoué), le nom est celui de l'entrée existante.
+   */
+  #syncRemote(): void {
+    const b = this.bridge;
+    const id = this.cliSessionId;
+    if (!b || !id || this.role !== "main") return;
+    if (b.state === "off") {
+      forgetRemote(id);
+      return;
+    }
+    if ((b.state === "connecting" || b.state === "ready" || b.state === "connected") && b.bridgeSessionId) {
+      const name = this.remoteName ?? remoteEntry(id)?.name ?? null;
+      if (name) rememberRemote(id, { bridgeSessionId: b.bridgeSessionId, name, at: Date.now() });
     }
   }
 
