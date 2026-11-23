@@ -14,6 +14,9 @@
 // n'existe : `?mock=tN` se replie sur la session synthétique.
 
 import type { AgentEvent } from "./bindings/AgentEvent";
+import type { BridgeInfo } from "./bindings/BridgeInfo";
+import type { BridgeState } from "./bindings/BridgeState";
+import type { RemoteControlRequest } from "./bindings/RemoteControlRequest";
 import type { CoreEvent } from "./bindings/CoreEvent";
 import type { CoreUpdateStatus } from "./bindings/CoreUpdateStatus";
 import type { EventBody } from "./bindings/EventBody";
@@ -274,12 +277,46 @@ export function buildHistory(
   return { events: ev, stats };
 }
 
+/**
+ * J18 : scénarios de l'accès mobile simulé (`?rc=`) :
+ * - `ok` : activation acceptée (`connecting`, réponse, `ready`, puis
+ *   `connected` 50 ms après) ; coupure : réponse vide, `off` ;
+ * - `refuse` : refus du CLI (`MOCK_RC_REFUSED`), état `failed` ;
+ * - `unavailable` : `remote_control_available: false` dans `ready` (bouton
+ *   grisé) ; une requête quand même envoyée est refusée ;
+ * - `slow` : réponse après `rcMs` (6 s par défaut : plus que le délai de
+ *   contrôle ordinaire, moins que celui du pont) ;
+ * - `failed` : pas de réponse dans le délai du pont : erreur `timeout`
+ *   (`MOCK_RC_TIMEOUT`), état `failed` ;
+ * - `drop` : comme `ok`, puis `disconnected` 1 s après `connected` ;
+ * - `mobile` : comme `ok`, puis un message tapé « sur le mobile »
+ *   (`MOCK_RC_MOBILE_TEXT`) 300 ms après `connected`, et sa réponse.
+ * Sans `?rc=` : comme `ok`, sans écho `Replay` des messages envoyés.
+ */
+export type MockRcScenario = "ok" | "refuse" | "unavailable" | "slow" | "failed" | "drop" | "mobile";
+
+/** Refus simulé (texte du CLI 2.1.330, relevé dans le binaire). */
+export const MOCK_RC_REFUSED = "Remote Control cannot be enabled from inside a remote session";
+/** Délai dépassé simulé (`REMOTE_CONTROL_TIMEOUT` du cœur : 30 s). */
+export const MOCK_RC_TIMEOUT = "remote_control : pas de réponse du CLI en 30 s (simulé)";
+/** Refus simulé quand le compte ne propose pas le pont (`?rc=unavailable`, requête envoyée quand même). */
+export const MOCK_RC_UNAVAILABLE = "Remote control isn't available in this environment yet (simulé)";
+/** Message simulé tapé sur le mobile (`?rc=mobile`). */
+export const MOCK_RC_MOBILE_TEXT = "Message envoyé depuis le téléphone (simulé)";
+/** Préfixes des identifiants simulés (`session_url`, `bridge_session_id`). */
+export const MOCK_RC_URL_PREFIX = "https://claude.ai/code/session_";
+export const MOCK_RC_ID_PREFIX = "cse_mock";
+
 export type MockOptions = {
   /** Lignes d'historique chargées au démarrage. */
   rows?: number;
   /** `text_delta` par seconde pendant le streaming. */
   rate?: number;
   seed?: number;
+  /** J18 : scénario de l'accès mobile (`?rc=`), `null` : comme `ok`, sans écho `Replay`. */
+  rc?: MockRcScenario | null;
+  /** J18 : délai (ms) de la réponse à `remote_control` (`rcMs=`) ; `slow` : 6000 par défaut, sinon 60. */
+  rcMs?: number;
 };
 
 /** Faux cœur : même forme d'API que `client.ts` côté événements. */
@@ -310,8 +347,20 @@ export class MockCore {
   #asked = 0;
 
   constructor(opts: MockOptions = {}) {
-    this.opts = { rows: opts.rows ?? 3000, rate: opts.rate ?? 100, seed: opts.seed ?? 15 };
+    const rc = opts.rc ?? null;
+    this.opts = {
+      rows: opts.rows ?? 3000,
+      rate: opts.rate ?? 100,
+      seed: opts.seed ?? 15,
+      rc,
+      rcMs: opts.rcMs ?? (rc === "slow" ? 6000 : 60),
+    };
     this.#r = rng(this.opts.seed + 1);
+  }
+
+  /** J18 : `remote_control_available` annoncé par `ready` (faux seulement pour `?rc=unavailable`). */
+  get remoteControlAvailable(): boolean {
+    return this.opts.rc !== "unavailable";
   }
 
   /** Démarre : `starting`, `ready`, `init`, puis l'historique par lots de 256. */
@@ -328,6 +377,7 @@ export class MockCore {
         agents: [],
         models: [],
         permission_mode: "bypassPermissions",
+        remote_control_available: this.remoteControlAvailable,
       } as EventBody),
       f.make({
         kind: "init",
@@ -365,7 +415,11 @@ export class MockCore {
   /** Comme `send_message` : écho `user_message`, puis une réponse en streaming. */
   send(text: string, replyChars = 1200): void {
     this.stopStream();
-    this.#emit({ kind: "user_message", thread: "main", uuid: null, text, origin: "Typed" });
+    const uuid = this.opts.rc ? this.#uuid() : null;
+    this.#emit({ kind: "user_message", thread: "main", uuid, text, origin: "Typed" });
+    // J18 (`?rc=` seulement) : `--replay-user-messages` renvoie le message
+    // avec le même `uuid` ; le cœur le marque `Replay` et l'interface l'ignore.
+    if (uuid) this.#emit({ kind: "user_message", thread: "main", uuid, text, origin: "Replay" });
     this.streamReply(replyChars);
   }
 
@@ -527,6 +581,127 @@ export class MockCore {
     this.streamReply(160);
   }
 
+  // --- J18 : accès mobile (Remote Control) ------------------------------------
+  //
+  // Imite `Session::remote_control` et le réducteur (plan J18) : `bridge`
+  // `connecting` dès la requête, puis, selon le scénario (`?rc=`), réponse
+  // `BridgeInfo` et `bridge` `ready` puis `connected`, ou refus (`failed`
+  // avec l'erreur). La coupure (`enabled: false`) répond un succès vide et
+  // `off` (le CLI n'envoie pas de `bridge_state` : c'est le cœur qui le
+  // déduit). La reconnexion (`reattach_session_id`) rend le même
+  // `bridge_session_id` et la même `session_url`.
+
+  /** Requêtes `remote_control` reçues, dans l'ordre (vérifiées par les e2e). */
+  readonly remoteControlCalls: RemoteControlRequest[] = [];
+  /** Adresses passées à `openUrl` : journalisées, jamais ouvertes. */
+  readonly openedUrls: string[] = [];
+  #bridges = 0;
+  #rcTimers: ReturnType<typeof setTimeout>[] = [];
+  /** Pont actif (`bridge_session_id`), `null` : coupé ou jamais activé. */
+  #bridge: string | null = null;
+
+  /** Comme la commande `remote_control` (session `mock-1`). */
+  remoteControl(req: RemoteControlRequest): Promise<BridgeInfo> {
+    this.remoteControlCalls.push(structuredClone(req));
+    const sc = this.opts.rc ?? "ok";
+    if (!req.enabled) {
+      this.#clearRc();
+      this.#bridge = null;
+      this.#bridgeEvent("off", null, null, null);
+      return Promise.resolve({
+        session_url: null,
+        connect_url: null,
+        environment_id: null,
+        bridge_session_id: null,
+        bridge_epoch: null,
+      });
+    }
+    if (req.reattach_session_id !== null && !/^cse_[A-Za-z0-9_-]{1,100}$/.test(req.reattach_session_id))
+      return Promise.reject({ kind: "invalid_argument", message: `reattach_session_id invalide : ${req.reattach_session_id}` });
+    this.#clearRc();
+    this.#bridgeEvent("connecting", null, null, null);
+    return new Promise((resolve, reject) => {
+      const fail = (err: { kind: "rejected" | "timeout"; message: string }) => {
+        this.#bridgeEvent("failed", null, null, err.message);
+        reject(err);
+      };
+      this.#rcAfter(sc === "failed" ? 0 : this.opts.rcMs, () => {
+        if (sc === "refuse") return fail({ kind: "rejected", message: MOCK_RC_REFUSED });
+        if (sc === "unavailable") return fail({ kind: "rejected", message: MOCK_RC_UNAVAILABLE });
+        if (sc === "failed") return fail({ kind: "timeout", message: MOCK_RC_TIMEOUT });
+        const id = req.reattach_session_id ?? `${MOCK_RC_ID_PREFIX}${String(++this.#bridges).padStart(4, "0")}`;
+        const url = `${MOCK_RC_URL_PREFIX}${id.slice(4)}`;
+        this.#bridge = id;
+        const info: BridgeInfo = {
+          session_url: url,
+          connect_url: "https://claude.ai/code?environment=",
+          environment_id: "",
+          bridge_session_id: id,
+          bridge_epoch: 1,
+        };
+        resolve(info);
+        this.#bridgeEvent("ready", url, id, null);
+        this.#rcAfter(50, () => {
+          this.#bridgeEvent("connected", url, id, null);
+          if (sc === "drop") this.#rcAfter(1000, () => this.#bridgeEvent("disconnected", url, id, null));
+          if (sc === "mobile") this.#rcAfter(300, () => this.remoteMessage());
+        });
+      });
+    });
+  }
+
+  /** Pont actif (`bridge_session_id`), pour les tests. */
+  get bridge(): string | null {
+    return this.#bridge;
+  }
+
+  /**
+   * Message tapé sur le mobile : le tour commence (`command_lifecycle`
+   * `started` d'un `command_uuid` inconnu : `Requesting`), puis l'écho
+   * `isReplay` d'un `uuid` inconnu (`user_message` d'origine `Remote`),
+   * puis la réponse.
+   */
+  remoteMessage(text = MOCK_RC_MOBILE_TEXT, replyChars = 300): void {
+    this.stopStream();
+    this.#emit({ kind: "status", state: "Requesting" });
+    this.#emit({ kind: "user_message", thread: "main", uuid: this.#uuid(), text, origin: "Remote" });
+    this.streamReply(replyChars);
+  }
+
+  /** Comme la commande `open_url` : journalisée, n'ouvre rien ; seules les adresses `https://claude.ai/` passent. */
+  openUrl(url: string): Promise<void> {
+    this.openedUrls.push(url);
+    if (!url.startsWith("https://claude.ai/"))
+      return Promise.reject({ kind: "invalid_argument", message: `adresse refusée : ${url}` });
+    return Promise.resolve();
+  }
+
+  #bridgeEvent(state: BridgeState, url: string | null, id: string | null, error: string | null): void {
+    this.#emit({
+      kind: "bridge",
+      state,
+      session_url: url,
+      bridge_session_id: id,
+      epoch: id ? 1 : null,
+      error,
+    } as EventBody);
+  }
+
+  #rcAfter(ms: number, fn: () => void): void {
+    this.#rcTimers.push(setTimeout(fn, ms));
+  }
+
+  #clearRc(): void {
+    this.#rcTimers.forEach(clearTimeout);
+    this.#rcTimers = [];
+  }
+
+  /** `uuid` v4 déterministe (tiré du générateur de la session). */
+  #uuid(): string {
+    const h = () => Math.floor(this.#r() * 0x10000).toString(16).padStart(4, "0");
+    return `${h()}${h()}-${h()}-4${h().slice(1)}-a${h().slice(1)}-${h()}${h()}${h()}`;
+  }
+
   /**
    * Regroupement du cœur (`state/batcher.rs`) : 256 événements, ou échéance
    * 16 ms après le dernier lot ; immédiat au bord avant d'une rafale (aucun
@@ -562,7 +737,11 @@ export class MockCore {
   }
 }
 
-/** Paramètres du mode simulé lus dans l'URL : `?mock=long&rows=3000&rate=100`. */
+/**
+ * Paramètres du mode simulé lus dans l'URL : `?mock=long&rows=3000&rate=100`.
+ * J18 : `rc=ok|refuse|unavailable|slow|failed|drop|mobile` (accès mobile,
+ * `MockRcScenario`), `rcMs=<ms>` (délai de la réponse à `remote_control`).
+ */
 export function mockOptionsFromUrl(search: string): (MockOptions & { name: string }) | null {
   const p = new URLSearchParams(search);
   const name = p.get("mock");
@@ -571,11 +750,15 @@ export function mockOptionsFromUrl(search: string): (MockOptions & { name: strin
     const v = p.get(k);
     return v === null || v === "" || Number.isNaN(Number(v)) ? undefined : Number(v);
   };
+  const rc = p.get("rc");
+  const scenarios: readonly string[] = ["ok", "refuse", "unavailable", "slow", "failed", "drop", "mobile"];
   return {
     name: name || "long",
     rows: num("rows") ?? (name === "demo" ? 60 : 3000),
     rate: num("rate"),
     seed: num("seed"),
+    rc: rc !== null && scenarios.includes(rc) ? (rc as MockRcScenario) : null,
+    rcMs: num("rcMs"),
   };
 }
 
@@ -854,6 +1037,7 @@ export function mockLiveSessions(rows: number, historyRows = 0, seed = 15): Sess
         agents: [],
         models: [],
         permission_mode: "bypassPermissions",
+        remote_control_available: true,
       } as EventBody,
       T0,
     ),
