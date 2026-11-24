@@ -39,6 +39,12 @@ use crate::process::supervisor::Attachment;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lancement d'une session, historique : `claude.exe` peut être lent.
 pub const SLOW_TIMEOUT: Duration = Duration::from_secs(90);
+
+// J18 : `remote_control` passe par le délai lent ; il doit couvrir l'attente
+// de la réponse du CLI dans l'hôte (`REMOTE_CONTROL_TIMEOUT`), sinon le
+// client abandonnerait une activation encore en cours.
+const _: () =
+    assert!(SLOW_TIMEOUT.as_secs() > crate::process::supervisor::REMOTE_CONTROL_TIMEOUT.as_secs());
 /// `StopAll` à la fermeture de l'app (3 s par session, en parallèle côté hôte).
 pub const STOP_ALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Coupure du pipe : délai du rattachement automatique au même hôte (sans

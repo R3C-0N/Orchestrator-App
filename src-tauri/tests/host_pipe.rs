@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use orchestrator_lib::api::events::{CoreEvent, EventBody};
-use orchestrator_lib::api::types::CoreError;
+use orchestrator_lib::api::types::{BridgeState, CoreError, RemoteControlRequest, SessionKey};
 use orchestrator_lib::host::lifecycle::Timeouts;
 use orchestrator_lib::host::proto::{
     Frame, Push, Request, Response, RunUpdate, StartMain, PROTOCOL_VERSION,
@@ -195,12 +195,21 @@ impl Client {
     /// Envoie une requête et attend sa réponse (les autres trames vont au
     /// journal).
     async fn request(&mut self, req: Request) -> Result<Response, CoreError> {
+        self.request_within(req, Duration::from_secs(30)).await
+    }
+
+    /// Comme [`Client::request`], avec une attente maximale `within`.
+    async fn request_within(
+        &mut self,
+        req: Request,
+        within: Duration,
+    ) -> Result<Response, CoreError> {
         let id = self.next;
         self.next += 1;
         self.send(&Frame::Request { id, req }).await;
         let t0 = Instant::now();
         loop {
-            let left = Duration::from_secs(30).saturating_sub(t0.elapsed());
+            let left = within.saturating_sub(t0.elapsed());
             match self.recv(left).await {
                 Some(Frame::Response { id: rid, res }) if rid == id => {
                     self.log.push(Frame::Response {
@@ -675,6 +684,161 @@ async fn invalid_launch_options_are_refused() {
         .await;
     assert!(r.is_err(), "{r:?}");
     host.abort();
+}
+
+// --- J18 : accès mobile ------------------------------------------------------
+
+fn rc(name: Option<&str>, reattach: Option<&str>) -> RemoteControlRequest {
+    RemoteControlRequest {
+        enabled: true,
+        name: name.map(str::to_string),
+        reattach_session_id: reattach.map(str::to_string),
+    }
+}
+
+fn bridge_events(log: &[Frame]) -> usize {
+    pushed(log)
+        .iter()
+        .filter(|(_, e)| matches!(e.body, EventBody::Bridge { .. }))
+        .count()
+}
+
+/// J18 : `RemoteControl` est validé par l'hôte (décision 25 : nom trop long,
+/// caractère de contrôle, `reattach_session_id` mal formé → `InvalidArgument`
+/// sans rien envoyer au CLI ; session inconnue ou arrêtée → `NotRunning`),
+/// puis relayé à la session (faux CLI : `Bridge` avec le `reattach` rendu,
+/// état `Connected`). Un client qui se rattache ensuite (app redémarrée,
+/// même hôte) retrouve l'état du pont dans le journal (critère 4).
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_control_is_validated_then_relayed() {
+    let pipe = unique_pipe();
+    let host = start_host(config(&pipe));
+    let mut cl = Client::connect(&pipe).await;
+    assert!(cl.hello(PROTOCOL_VERSION).await.0);
+    let dir = temp_dir("rc");
+    let (key, pid) = start_main(&mut cl, &dir).await;
+
+    let too_long = "a".repeat(101);
+    for (what, req) in [
+        ("nom trop long", rc(Some(too_long.as_str()), None)),
+        ("saut de ligne", rc(Some("projet\ntitre"), None)),
+        ("échappement", rc(Some("a\u{1b}[2J"), None)),
+        ("nom vide", rc(Some(""), None)),
+        (
+            "reattach sans préfixe",
+            rc(Some("p · t"), Some("session_abc")),
+        ),
+        ("reattach vide", rc(None, Some("cse_"))),
+        ("reattach avec espace", rc(None, Some("cse_ab cd"))),
+        ("reattach en chemin", rc(None, Some("cse_../x"))),
+    ] {
+        let r = cl
+            .request(Request::RemoteControl {
+                session: key.clone(),
+                req,
+            })
+            .await;
+        assert!(
+            matches!(r, Err(CoreError::InvalidArgument(_))),
+            "{what} : {r:?}"
+        );
+    }
+    // Refus de l'hôte : rien n'est parti vers la session (pas d'état du pont).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Some(f) = cl.recv(Duration::from_millis(50)).await {
+        cl.log.push(f);
+    }
+    assert_eq!(bridge_events(&cl.log), 0, "événement Bridge après un refus");
+    assert!(alive(pid), "session toujours vivante");
+
+    // Session inconnue : `NotRunning`.
+    let r = cl
+        .request(Request::RemoteControl {
+            session: SessionKey("inconnue".into()),
+            req: rc(Some("p · t"), None),
+        })
+        .await;
+    assert!(matches!(r, Err(CoreError::NotRunning)), "{r:?}");
+
+    // Requête valide : relayée à la session (délai du superviseur : 30 s).
+    let r = cl
+        .request_within(
+            Request::RemoteControl {
+                session: key.clone(),
+                req: rc(Some("orchestrator · onglet"), Some("cse_01AbC_d-9")),
+            },
+            Duration::from_secs(45),
+        )
+        .await;
+    // Faux CLI (étape A) : `ok` par défaut, `reattach_session_id` rendu
+    // comme `bridge_session_id`.
+    match r {
+        Ok(Response::Bridge(info)) => {
+            assert_eq!(info.bridge_session_id.as_deref(), Some("cse_01AbC_d-9"));
+            assert!(
+                info.session_url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("https://claude.ai/")),
+                "{info:?}"
+            );
+        }
+        r => panic!("Bridge attendu : {r:?}"),
+    }
+    cl.wait_log("pont connecté", Duration::from_secs(10), |log| {
+        pushed(log).iter().any(|(_, e)| {
+            matches!(
+                e.body,
+                EventBody::Bridge {
+                    state: BridgeState::Connected,
+                    ..
+                }
+            )
+        })
+    })
+    .await;
+
+    // App redémarrée, même hôte : un nouveau client se rattache ; l'état du
+    // pont revient par le journal, sans rien redemander au CLI.
+    drop(cl);
+    let mut cl = Client::connect(&pipe).await;
+    assert!(cl.hello(PROTOCOL_VERSION).await.0);
+    let sessions = match cl.request(Request::Attach { page_gen: 2 }).await {
+        Ok(Response::Attached { sessions }) => sessions,
+        r => panic!("Attached attendu : {r:?}"),
+    };
+    let s = sessions
+        .iter()
+        .find(|s| s.session == key)
+        .expect("session rendue");
+    let last = s.events.iter().rev().find_map(|e| match &e.body {
+        EventBody::Bridge {
+            state,
+            bridge_session_id,
+            ..
+        } => Some((*state, bridge_session_id.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        last,
+        Some((BridgeState::Connected, Some("cse_01AbC_d-9".into())))
+    );
+
+    // Session arrêtée : `NotRunning`.
+    let r = cl
+        .request(Request::Stop {
+            session: key.clone(),
+        })
+        .await;
+    assert!(matches!(r, Ok(Response::Stopped(_))), "{r:?}");
+    let r = cl
+        .request(Request::RemoteControl {
+            session: key,
+            req: rc(None, None),
+        })
+        .await;
+    assert!(matches!(r, Err(CoreError::NotRunning)), "{r:?}");
+    host.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // --- Hôte tué -----------------------------------------------------------------

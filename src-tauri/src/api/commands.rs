@@ -29,6 +29,7 @@ use super::types::{
 };
 use crate::host::client::{ClientConfig, HostStatus};
 use crate::host::proto::StartMain;
+use crate::host::registry::validate_remote_control;
 use crate::process::locate::{display_path, locate_claude, EXPECTED_CLAUDE_VERSION};
 use crate::process::spawn::LaunchOptions;
 use crate::process::supervisor::{now_ms, Attachment, Outlet, Session, SessionConfig, TurnWait};
@@ -1536,15 +1537,21 @@ impl AppState {
     }
 
     /// J18 : corps de la commande `remote_control` pour une session dans
-    /// l'app. Refusée pour une session d'amélioration. Validation de `name`
-    /// et de `reattach_session_id` à l'étape B.
+    /// l'app (mode local). Refusée pour une session d'amélioration ; mêmes
+    /// règles que l'hôte ([`crate::host::registry::validate_remote_control`]) ; session connue et
+    /// vivante, sinon `NotRunning`.
     pub async fn remote_control(
         &self,
         session: &SessionKey,
         req: &RemoteControlRequest,
     ) -> Result<BridgeInfo, CoreError> {
         self.refuse_improve(session, "l'accès mobile")?;
-        self.get(session)?.remote_control(req).await
+        validate_remote_control(req)?;
+        let s = self.get(session)?;
+        if !s.is_running() {
+            return Err(CoreError::NotRunning);
+        }
+        s.remote_control(req).await
     }
 
     /// Corps de la commande `answer_question` : refusée pour une session
@@ -1608,12 +1615,94 @@ pub async fn remote_control(
 }
 
 /// J18 : ouvre `url` dans le navigateur par défaut. Seules les adresses
-/// `https://claude.ai/` sont acceptées (`InvalidArgument` sinon).
-/// Implémentée à l'étape B.
+/// `https://claude.ai/…` sont acceptées ([`validate_open_url`] ;
+/// `InvalidArgument` sinon, rien n'est ouvert).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn open_url(url: String) -> Result<(), CoreError> {
-    let _ = url;
-    Err(CoreError::NotImplemented("open_url".into()))
+    validate_open_url(&url)?;
+    tokio::task::spawn_blocking(move || shell_open(&url))
+        .await
+        .map_err(|e| CoreError::Io(format!("open_url : {e}")))?
+}
+
+/// J18 : longueur maximale d'une adresse ouverte par [`open_url`].
+pub const OPEN_URL_MAX: usize = 2048;
+
+/// J18 : `url` est-elle une adresse `https://claude.ai/…` ? Analyse
+/// stricte, sans normalisation : préfixe exact `https://claude.ai/` (schéma
+/// `https` en minuscules, hôte exactement `claude.ai`, ni identifiants ni
+/// port : `@` ou `:` avant le premier `/` ne passent pas le préfixe), puis
+/// seulement des caractères ASCII imprimables sans espace, sans `\` (lu
+/// comme `/` par les navigateurs) ni `"<>^`{|}`, et au plus
+/// [`OPEN_URL_MAX`] octets.
+pub fn validate_open_url(url: &str) -> Result<(), CoreError> {
+    const PREFIX: &str = "https://claude.ai/";
+    let refuse = || {
+        Err(CoreError::InvalidArgument(
+            "seules les adresses https://claude.ai/ sont ouvertes".into(),
+        ))
+    };
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return refuse();
+    };
+    if url.len() > OPEN_URL_MAX {
+        return refuse();
+    }
+    let bad = |b: u8| !b.is_ascii_graphic() || b"\\\"<>^`{|}".contains(&b);
+    if rest.bytes().any(bad) {
+        return refuse();
+    }
+    Ok(())
+}
+
+/// Ouvre une adresse déjà validée avec le gestionnaire par défaut
+/// (`ShellExecuteW`, verbe `open`). Déclaration directe de `shell32` : la
+/// fonctionnalité `Win32_UI_Shell` de `windows-sys` n'est pas activée.
+#[cfg(windows)]
+fn shell_open(url: &str) -> Result<(), CoreError> {
+    use std::ffi::c_void;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut c_void;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, file) = (wide("open"), wide(url));
+    // SAFETY : chaînes UTF-16 terminées par 0, vivantes pendant l'appel ;
+    // pointeurs nuls permis pour la fenêtre, les paramètres et le dossier.
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Succès : valeur > 32 (documentation de ShellExecuteW).
+    if r as usize > 32 {
+        Ok(())
+    } else {
+        Err(CoreError::Io(format!(
+            "ouverture du navigateur impossible (ShellExecuteW : {})",
+            r as usize
+        )))
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_open(_url: &str) -> Result<(), CoreError> {
+    Err(CoreError::NotImplemented("open_url hors Windows".into()))
 }
 
 /// Même règle que l'argument `--model` du lancement
@@ -1761,6 +1850,7 @@ pub fn get_diagnostics(state: State<'_, AppState>) -> Diagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::registry::{REATTACH_ID_MAX, REMOTE_CONTROL_NAME_MAX};
 
     #[test]
     fn set_model_value_is_validated_like_the_launch_argument() {
@@ -1778,6 +1868,107 @@ mod tests {
         ] {
             assert!(
                 matches!(validate_model(bad), Err(CoreError::InvalidArgument(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    fn rc(name: Option<&str>, reattach: Option<&str>) -> RemoteControlRequest {
+        RemoteControlRequest {
+            enabled: true,
+            name: name.map(str::to_string),
+            reattach_session_id: reattach.map(str::to_string),
+        }
+    }
+
+    /// J18 : `name` et `reattach_session_id` (mêmes règles que l'hôte).
+    #[test]
+    fn remote_control_request_is_validated() {
+        let at_max = "é".repeat(REMOTE_CONTROL_NAME_MAX);
+        let id_max = format!("cse_{}", "a".repeat(REATTACH_ID_MAX));
+        for (name, id) in [
+            (None, None),
+            (Some("orchestrator · Refonte de l'onglet"), None),
+            (Some(at_max.as_str()), None),
+            (Some("p · t"), Some("cse_01AbCdEf_9-x")),
+            (None, Some(id_max.as_str())),
+        ] {
+            assert_eq!(
+                validate_remote_control(&rc(name, id)),
+                Ok(()),
+                "{name:?} {id:?}"
+            );
+        }
+        let too_long = "a".repeat(REMOTE_CONTROL_NAME_MAX + 1);
+        let id_long = format!("cse_{}", "a".repeat(REATTACH_ID_MAX + 1));
+        for (name, id) in [
+            (Some(""), None),
+            (Some("   "), None),
+            (Some(too_long.as_str()), None),
+            (Some("a\nb"), None),
+            (Some("a\u{1b}[31m"), None),
+            (Some("a\u{7f}"), None),
+            (Some("a\u{85}"), None),
+            (None, Some("")),
+            (None, Some("cse_")),
+            (None, Some("cse")),
+            (None, Some("session_abc")),
+            (None, Some("CSE_abc")),
+            (None, Some("cse_abc def")),
+            (None, Some("cse_abc/../x")),
+            (None, Some("cse_abc\"")),
+            (None, Some("cse_é")),
+            (None, Some(id_long.as_str())),
+        ] {
+            assert!(
+                matches!(
+                    validate_remote_control(&rc(name, id)),
+                    Err(CoreError::InvalidArgument(_))
+                ),
+                "{name:?} {id:?}"
+            );
+        }
+    }
+
+    /// J18 : `open_url` n'accepte que `https://claude.ai/…` (validation
+    /// seule : aucun navigateur ouvert).
+    #[test]
+    fn open_url_accepts_only_claude_ai_https() {
+        for ok in [
+            "https://claude.ai/",
+            "https://claude.ai/code/session_01AbC",
+            "https://claude.ai/code?environment=",
+            "https://claude.ai/code/session_x#frag",
+        ] {
+            assert_eq!(validate_open_url(ok), Ok(()), "{ok}");
+        }
+        let long = format!("https://claude.ai/{}", "a".repeat(OPEN_URL_MAX));
+        for bad in [
+            "",
+            "https://claude.ai",
+            "http://claude.ai/",
+            "HTTPS://claude.ai/",
+            "https://Claude.ai/",
+            "https://claude.ai.evil.com/",
+            "https://claude.ai:8443/",
+            "https://claude.ai@evil.com/",
+            "https://user:pw@claude.ai/",
+            "https://evil.com/https://claude.ai/",
+            "https://www.claude.ai/",
+            " https://claude.ai/",
+            "https://claude.ai/ x",
+            "https://claude.ai/\\\\evil.com",
+            "https://claude.ai/\"&calc",
+            "https://claude.ai/a\nb",
+            "https://claude.ai/é",
+            "https://claude.ai/a|b",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "ms-settings:",
+            long.as_str(),
+        ] {
+            assert!(
+                matches!(validate_open_url(bad), Err(CoreError::InvalidArgument(_))),
                 "{bad:?}"
             );
         }

@@ -12,7 +12,8 @@ use orchestrator_lib::api::commands::AppState;
 use orchestrator_lib::api::events::{CoreEvent, EventBody, NoticeLevel};
 use orchestrator_lib::api::remote::RemoteBackend;
 use orchestrator_lib::api::types::{
-    CoreError, SessionKey, SessionResync, SessionRole, SessionStarted,
+    BridgeInfo, BridgeState, CoreError, RemoteControlRequest, SessionKey, SessionResync,
+    SessionRole, SessionStarted,
 };
 use orchestrator_lib::host::client::{
     self, read_frame, write_frame, ClientConfig, HelloInfo, HostCheck, HostError, HostStatus,
@@ -915,4 +916,198 @@ async fn older_host_is_asked_to_leave_then_kept_while_busy() {
     );
     assert!(state.remote().is_some());
     let _ = std::fs::remove_dir_all(root);
+}
+
+// --- J18 : accès mobile ------------------------------------------------------
+
+fn rc_req() -> RemoteControlRequest {
+    RemoteControlRequest {
+        enabled: true,
+        name: Some("orchestrator · onglet".into()),
+        reattach_session_id: Some("cse_01AbC".into()),
+    }
+}
+
+fn bridge_ev(session: &SessionKey, seq: u64, state: BridgeState) -> CoreEvent {
+    CoreEvent {
+        seq,
+        t: seq,
+        session: session.clone(),
+        body: EventBody::Bridge {
+            state,
+            session_url: Some("https://claude.ai/code/session_01AbC".into()),
+            bridge_session_id: Some("cse_01AbC".into()),
+            epoch: Some(1),
+            error: None,
+        },
+    }
+}
+
+/// J18 : aller-retour `RemoteControl` → `Bridge` par le délai lent (la
+/// réponse arrive après le délai ordinaire, avant le délai lent) ; un refus
+/// de l'hôte revient tel quel, lisible.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_control_round_trip_uses_the_slow_timeout() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let info = BridgeInfo {
+        session_url: Some("https://claude.ai/code/session_01AbC".into()),
+        connect_url: Some("https://claude.ai/code?environment=".into()),
+        environment_id: Some(String::new()),
+        bridge_session_id: Some("cse_01AbC".into()),
+        bridge_epoch: Some(1),
+    };
+    let sent = info.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut server).await;
+        match req {
+            Request::RemoteControl { session, req } => {
+                assert_eq!(session, SessionKey("s1".into()));
+                assert_eq!(req, rc_req());
+            }
+            r => panic!("RemoteControl attendu : {r:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        respond(&mut server, id, Response::Bridge(sent)).await;
+        let (id, req) = next_request(&mut server).await;
+        assert!(matches!(req, Request::RemoteControl { .. }), "{req:?}");
+        write_frame(
+            &mut server,
+            &Frame::Response {
+                id,
+                res: Err(CoreError::Rejected(
+                    "Remote Control cannot be enabled from inside a remote session".into(),
+                )),
+            },
+        )
+        .await
+        .unwrap();
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    backend.set_timeouts(Duration::from_millis(150), Duration::from_secs(5));
+    let got = backend
+        .remote_control(SessionKey("s1".into()), rc_req())
+        .await;
+    assert_eq!(got, Ok(info));
+    let e = backend
+        .remote_control(SessionKey("s1".into()), rc_req())
+        .await;
+    assert_eq!(
+        e,
+        Err(CoreError::Rejected(
+            "Remote Control cannot be enabled from inside a remote session".into()
+        ))
+    );
+    srv.await.unwrap();
+}
+
+/// J18 : en mode hôte, une session d'amélioration reste dans l'app :
+/// `remote_control` y est refusé, sans requête à l'hôte.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_control_of_an_improve_session_is_refused_without_the_host() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        drain(&mut server, Duration::from_millis(500)).await
+    });
+    let state = Arc::new(AppState::new(std::env::temp_dir()));
+    assert!(matches!(
+        state.connect_host(cfg(&name, me())).await,
+        BackendKind::Host { .. }
+    ));
+    let key = SessionKey("8a7c1f3e-2b4d-4e6f-9a0b-1c2d3e4f5a6b".into());
+    state.improve_conversation(&key, &std::env::temp_dir());
+    let b = state.backend_for(&key).await;
+    let e = b.get().remote_control(key.clone(), rc_req()).await;
+    assert!(
+        matches!(&e, Err(CoreError::InvalidArgument(m)) if m.contains("amélioration")),
+        "{e:?}"
+    );
+    let frames = srv.await.unwrap();
+    assert!(
+        !frames.iter().any(|f| matches!(
+            f,
+            Frame::Request {
+                req: Request::RemoteControl { .. },
+                ..
+            }
+        )),
+        "{frames:?}"
+    );
+}
+
+/// J18, critère 4 : app redémarrée, même hôte : l'état du pont revient par
+/// le journal de la session (`Attach`), sans aucune requête `RemoteControl`
+/// (rien à renvoyer au CLI).
+#[tokio::test(flavor = "multi_thread")]
+async fn restarted_app_gets_the_bridge_state_back_without_asking_the_cli() {
+    let name = pipe_name();
+    let key = SessionKey("s1".into());
+    let mut server = listen(&name);
+    let k = key.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut server).await;
+        assert!(matches!(req, Request::Attach { .. }), "{req:?}");
+        respond(
+            &mut server,
+            id,
+            Response::Attached {
+                sessions: vec![SessionResync {
+                    session: k.clone(),
+                    role: SessionRole::Main,
+                    cwd: ".".into(),
+                    pid: 1,
+                    resumed_from: None,
+                    history: None,
+                    events: vec![
+                        ev(&k, 0),
+                        bridge_ev(&k, 1, BridgeState::Connecting),
+                        bridge_ev(&k, 2, BridgeState::Ready),
+                        bridge_ev(&k, 3, BridgeState::Connected),
+                    ],
+                    running: true,
+                }],
+            },
+        )
+        .await;
+        drain(&mut server, Duration::from_millis(500)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let (sink, _) = recording_sink();
+    let resync = backend
+        .attach_all(Attachment { sink, page_gen: 1 })
+        .await
+        .unwrap();
+    assert_eq!(resync.len(), 1);
+    let last_bridge = resync[0].events.iter().rev().find_map(|e| match &e.body {
+        EventBody::Bridge {
+            state,
+            bridge_session_id,
+            session_url,
+            ..
+        } => Some((*state, bridge_session_id.clone(), session_url.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        last_bridge,
+        Some((
+            BridgeState::Connected,
+            Some("cse_01AbC".into()),
+            Some("https://claude.ai/code/session_01AbC".into())
+        ))
+    );
+    let rest = srv.await.unwrap();
+    assert!(
+        !rest.iter().any(|f| matches!(
+            f,
+            Frame::Request {
+                req: Request::RemoteControl { .. },
+                ..
+            }
+        )),
+        "{rest:?}"
+    );
 }

@@ -30,6 +30,52 @@ use crate::process::spawn::{validate_launch_options, LaunchOptions};
 use crate::process::supervisor::{Attachment, Session, SessionConfig};
 use crate::state::batcher::Sink;
 
+/// J18 : longueur maximale du nom affiché sur claude.ai (caractères).
+pub const REMOTE_CONTROL_NAME_MAX: usize = 100;
+
+/// J18 : longueur maximale de la partie après `cse_` d'un
+/// `reattach_session_id`.
+pub const REATTACH_ID_MAX: usize = 100;
+
+/// J18 : règles de [`RemoteControlRequest`], dans l'app (mode local) comme
+/// dans l'hôte (décision 25 : l'hôte valide ses entrées). `name` : non vide,
+/// au plus [`REMOTE_CONTROL_NAME_MAX`] caractères, sans caractère de
+/// contrôle. `reattach_session_id` : `cse_` suivi de 1 à
+/// [`REATTACH_ID_MAX`] caractères `[A-Za-z0-9_-]`. Sinon `InvalidArgument`,
+/// sans rien envoyer au CLI.
+pub fn validate_remote_control(req: &RemoteControlRequest) -> Result<(), CoreError> {
+    if let Some(name) = &req.name {
+        let n = name.chars().count();
+        if name.trim().is_empty() {
+            return Err(CoreError::InvalidArgument("accès mobile : nom vide".into()));
+        }
+        if n > REMOTE_CONTROL_NAME_MAX {
+            return Err(CoreError::InvalidArgument(format!(
+                "accès mobile : nom trop long ({n} caractères, {REMOTE_CONTROL_NAME_MAX} au plus)"
+            )));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(CoreError::InvalidArgument(
+                "accès mobile : caractère de contrôle dans le nom".into(),
+            ));
+        }
+    }
+    if let Some(id) = &req.reattach_session_id {
+        let ok = id.strip_prefix("cse_").is_some_and(|rest| {
+            (1..=REATTACH_ID_MAX).contains(&rest.len())
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        });
+        if !ok {
+            return Err(CoreError::InvalidArgument(
+                "accès mobile : identifiant de reconnexion invalide (cse_… attendu)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Élément de la file d'écriture d'une connexion.
 #[derive(Debug)]
 pub enum Out {
@@ -420,15 +466,22 @@ impl Registry {
         self.get(key)?.set_model(model).await
     }
 
-    /// J18 : accès mobile (`control_request` `remote_control`). La
-    /// validation de `name` et de `reattach_session_id` est faite à
-    /// l'étape B.
+    /// J18 : accès mobile (`control_request` `remote_control`). Requête
+    /// typée, pas d'ordre libre (décision 25) : `name` et
+    /// `reattach_session_id` validés comme dans l'app
+    /// ([`validate_remote_control`]) ; session connue et vivante, sinon
+    /// `NotRunning`. Rien n'est envoyé au CLI en cas de refus.
     pub async fn remote_control(
         &self,
         key: &SessionKey,
         req: RemoteControlRequest,
     ) -> Result<BridgeInfo, CoreError> {
-        self.get(key)?.remote_control(&req).await
+        validate_remote_control(&req)?;
+        let s = self.get(key)?;
+        if !s.is_running() {
+            return Err(CoreError::NotRunning);
+        }
+        s.remote_control(&req).await
     }
 
     pub fn answer(

@@ -366,3 +366,113 @@ fn journal_size_on_raw_log() {
         println!("  {k:<16} {n:>7} événements {:>8.1} Ko", b as f64 / 1024.0);
     }
 }
+
+/// J18 : les états du pont (`EventBody::Bridge`) sont dans le journal de
+/// l'`Outlet` comme tout `CoreEvent` : un rattachement (page rechargée, app
+/// redémarrée avec le même hôte) les rend dans l'instantané, sans rien
+/// redemander au CLI ; ils passent la réponse `Attached` du pipe (JSON).
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_state_is_replayed_on_attach() {
+    use orchestrator_lib::api::types::BridgeState;
+    use orchestrator_lib::host::proto::{Frame, Response};
+
+    let bridge = |state, error: Option<&str>| EventBody::Bridge {
+        state,
+        session_url: Some("https://claude.ai/code/session_01AbC".into()),
+        bridge_session_id: Some("cse_01AbC".into()),
+        epoch: Some(1),
+        error: error.map(str::to_string),
+    };
+    let (a, got_a) = recorder();
+    let key = SessionKey("s".into());
+    let outlet = Outlet::spawn(
+        key.clone(),
+        Some(Attachment {
+            sink: a,
+            page_gen: 0,
+        }),
+    );
+    outlet.emit(line(0), 0);
+    outlet.emit(bridge(BridgeState::Connecting, None), 1);
+    outlet.emit(bridge(BridgeState::Ready, None), 2);
+    outlet.emit(line(3), 3);
+    outlet.emit(bridge(BridgeState::Connected, None), 4);
+    wait_until("livrés", Duration::from_secs(2), || {
+        got_a.lock().unwrap().len() == 5
+    })
+    .await;
+
+    // Page fermée (app arrêtée, hôte gardé), puis nouvelle page.
+    assert!(outlet.detach_before(1));
+    let (b, got_b) = recorder();
+    let events = outlet.attach(b, 1);
+    let resync = SessionResync {
+        session: key.clone(),
+        role: SessionRole::Main,
+        cwd: "C:\\x".into(),
+        pid: 1,
+        resumed_from: None,
+        history: None,
+        events,
+        running: true,
+    };
+    // Aller-retour par le format du pipe.
+    let frame = Frame::Response {
+        id: 1,
+        res: Ok(Response::Attached {
+            sessions: vec![resync],
+        }),
+    };
+    let back: Frame = serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+    let Frame::Response {
+        res: Ok(Response::Attached { sessions }),
+        ..
+    } = back
+    else {
+        panic!("Attached attendu");
+    };
+    let states: Vec<BridgeState> = sessions[0]
+        .events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::Bridge { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            BridgeState::Connecting,
+            BridgeState::Ready,
+            BridgeState::Connected
+        ]
+    );
+    match &sessions[0].events.last().unwrap().body {
+        EventBody::Bridge {
+            state,
+            session_url,
+            bridge_session_id,
+            epoch,
+            error,
+        } => {
+            assert_eq!(*state, BridgeState::Connected);
+            assert_eq!(
+                session_url.as_deref(),
+                Some("https://claude.ai/code/session_01AbC")
+            );
+            assert_eq!(bridge_session_id.as_deref(), Some("cse_01AbC"));
+            assert_eq!(*epoch, Some(1));
+            assert!(error.is_none());
+        }
+        b => panic!("Bridge attendu en dernier : {b:?}"),
+    }
+    let seqs: Vec<u64> = sessions[0].events.iter().map(|e| e.seq).collect();
+    assert_contiguous(&seqs, 0, "instantané");
+
+    // La suite (coupure) arrive sur la nouvelle page, après l'instantané.
+    outlet.emit(bridge(BridgeState::Off, None), 5);
+    wait_until("coupure livrée", Duration::from_secs(2), || {
+        got_b.lock().unwrap().as_slice() == [5]
+    })
+    .await;
+}
