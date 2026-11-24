@@ -291,9 +291,11 @@ export function buildHistory(
  * - `drop` : comme `ok`, puis `disconnected` 1 s après `connected` ;
  * - `mobile` : comme `ok`, puis un message tapé « sur le mobile »
  *   (`MOCK_RC_MOBILE_TEXT`) 300 ms après `connected`, et sa réponse.
+ * - `badurl` : comme `ok`, mais une `session_url` hors de `https://claude.ai/`
+ *   (`MOCK_RC_BAD_URL_PREFIX`) : la bulle ne doit ni la montrer en QR ni l'ouvrir.
  * Sans `?rc=` : comme `ok`, sans écho `Replay` des messages envoyés.
  */
-export type MockRcScenario = "ok" | "refuse" | "unavailable" | "slow" | "failed" | "drop" | "mobile";
+export type MockRcScenario = "ok" | "refuse" | "unavailable" | "slow" | "failed" | "drop" | "mobile" | "badurl";
 
 /** Refus simulé (texte du CLI 2.1.330, relevé dans le binaire). */
 export const MOCK_RC_REFUSED = "Remote Control cannot be enabled from inside a remote session";
@@ -306,6 +308,8 @@ export const MOCK_RC_MOBILE_TEXT = "Message envoyé depuis le téléphone (simul
 /** Préfixes des identifiants simulés (`session_url`, `bridge_session_id`). */
 export const MOCK_RC_URL_PREFIX = "https://claude.ai/code/session_";
 export const MOCK_RC_ID_PREFIX = "cse_mock";
+/** `session_url` hors de claude.ai (`?rc=badurl`). */
+export const MOCK_RC_BAD_URL_PREFIX = "https://example.invalid/code/session_";
 
 export type MockOptions = {
   /** Lignes d'historique chargées au démarrage. */
@@ -630,7 +634,7 @@ export class MockCore {
         if (sc === "unavailable") return fail({ kind: "rejected", message: MOCK_RC_UNAVAILABLE });
         if (sc === "failed") return fail({ kind: "timeout", message: MOCK_RC_TIMEOUT });
         const id = req.reattach_session_id ?? `${MOCK_RC_ID_PREFIX}${String(++this.#bridges).padStart(4, "0")}`;
-        const url = `${MOCK_RC_URL_PREFIX}${id.slice(4)}`;
+        const url = sc === "badurl" ? `${MOCK_RC_BAD_URL_PREFIX}${id.slice(4)}` : `${MOCK_RC_URL_PREFIX}${id.slice(4)}`;
         this.#bridge = id;
         const info: BridgeInfo = {
           session_url: url,
@@ -739,7 +743,7 @@ export class MockCore {
 
 /**
  * Paramètres du mode simulé lus dans l'URL : `?mock=long&rows=3000&rate=100`.
- * J18 : `rc=ok|refuse|unavailable|slow|failed|drop|mobile` (accès mobile,
+ * J18 : `rc=ok|refuse|unavailable|slow|failed|drop|mobile|badurl` (accès mobile,
  * `MockRcScenario`), `rcMs=<ms>` (délai de la réponse à `remote_control`).
  */
 export function mockOptionsFromUrl(search: string): (MockOptions & { name: string }) | null {
@@ -751,7 +755,7 @@ export function mockOptionsFromUrl(search: string): (MockOptions & { name: strin
     return v === null || v === "" || Number.isNaN(Number(v)) ? undefined : Number(v);
   };
   const rc = p.get("rc");
-  const scenarios: readonly string[] = ["ok", "refuse", "unavailable", "slow", "failed", "drop", "mobile"];
+  const scenarios: readonly string[] = ["ok", "refuse", "unavailable", "slow", "failed", "drop", "mobile", "badurl"];
   return {
     name: name || "long",
     rows: num("rows") ?? (name === "demo" ? 60 : 3000),
