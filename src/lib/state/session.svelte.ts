@@ -26,7 +26,7 @@ import type { ResultPart } from "../core/bindings/ResultPart";
 import type { SessionState } from "../core/bindings/SessionState";
 import type { UserOrigin } from "../core/bindings/UserOrigin";
 import { IMPROVE_TURN_END, IMPROVE_UNMERGED, improvePromptLine, isImproveNotice } from "./improve";
-import { forgetRemote, rememberRemote, remoteEntry, type BridgeView } from "./remoteControl";
+import { forgetRemote, migrateRemote, rememberRemote, remoteEntry, type BridgeView } from "./remoteControl";
 
 /** `at` : horodatage `t` de l'événement source (ms epoch), pour le rendu (heure, durée). */
 export type UserRow = { kind: "user"; id: string; text: string; origin: UserOrigin; at: number };
@@ -206,6 +206,14 @@ export class SessionStore {
    * connu avant le premier `init` (qui n'arrive qu'au premier tour).
    */
   resumedFrom: string | null = null;
+  /**
+   * J18 : exposition voulue par l'utilisateur. `true` : activée (ou
+   * reconnexion) dans cet onglet ; `false` : coupée, onglet fermé ou
+   * conversation quittée : plus rien n'écrit l'entrée de reconnexion, même
+   * une réponse ou un `bridge` arrivé après ; `null` (rattachement après un
+   * rechargement) : seule une entrée déjà présente est rafraîchie.
+   */
+  remoteWanted: boolean | null = null;
 
   /** `session_id` du CLI de la conversation (`init`, sinon celui de la reprise), ou `null`. */
   get cliSessionId(): string | null {
@@ -380,6 +388,11 @@ export class SessionStore {
         break;
       case "init":
         // Arrive à chaque tour : on fusionne, on ne réinitialise pas (spec 4.8).
+        // J18 : `--resume` a donné un autre `session_id` : l'entrée de reconnexion suit.
+        if (this.role === "main" && this.remoteWanted !== false && this.resumedFrom && ev.session_id !== this.resumedFrom) {
+          migrateRemote(this.resumedFrom, ev.session_id);
+          this.resumedFrom = ev.session_id;
+        }
         this.meta.sessionId = ev.session_id;
         this.meta.model = ev.model;
         this.meta.permissionMode = ev.permission_mode;
@@ -672,12 +685,15 @@ export class SessionStore {
     const b = this.bridge;
     const id = this.cliSessionId;
     if (!b || !id || this.role !== "main") return;
-    if (b.state === "off") {
-      forgetRemote(id);
+    if (b.state === "off" || this.remoteWanted === false) {
+      if (b.state === "off") forgetRemote(id);
       return;
     }
     if ((b.state === "connecting" || b.state === "ready" || b.state === "connected") && b.bridgeSessionId) {
-      const name = this.remoteName ?? remoteEntry(id)?.name ?? null;
+      const known = remoteEntry(id);
+      // Rattachement sans activation dans cet onglet : seulement rafraîchir une entrée existante.
+      if (this.remoteWanted !== true && !known) return;
+      const name = this.remoteName ?? known?.name ?? null;
       if (name) rememberRemote(id, { bridgeSessionId: b.bridgeSessionId, name, at: Date.now() });
     }
   }

@@ -5,7 +5,7 @@ import type { CoreEvent } from "../../src/lib/core/bindings/CoreEvent";
 import type { EventBody } from "../../src/lib/core/bindings/EventBody";
 import { EventFactory, MockCore, buildHistory } from "../../src/lib/core/mock";
 import { REMOTE_MARK_TEXT, SessionStore } from "../../src/lib/state/session.svelte";
-import { REMOTE_KEY, loadRemoteTable } from "../../src/lib/state/remoteControl";
+import { REMOTE_KEY, forgetRemote, loadRemoteTable } from "../../src/lib/state/remoteControl";
 import { applyHistory, historyCutText } from "../../src/lib/state/sessions.svelte";
 
 function setup() {
@@ -366,6 +366,7 @@ describe("SessionStore, accès mobile (J18)", () => {
   it("table de reconnexion : écrite quand session_id arrive après l'activation, effacée à off", () => {
     const { s, ev } = setup();
     s.remoteName = "app · titre";
+    s.remoteWanted = true; // activé dans cet onglet
     s.apply(ev(bridge("ready", "https://claude.ai/code/session_3", "cse_3")));
     // `session_id` encore inconnu (pas de tour) : rien d'écrit.
     expect(mem.get(REMOTE_KEY)).toBeUndefined();
@@ -379,7 +380,7 @@ describe("SessionStore, accès mobile (J18)", () => {
   });
 
   it("conversation reprise : session_id de la reprise avant init ; nom de l'entrée gardée au rejeu", () => {
-    mem.set(REMOTE_KEY, JSON.stringify({ "sess-4": { bridgeSessionId: "cse_old", name: "app · gardé", at: 1 } }));
+    mem.set(REMOTE_KEY, JSON.stringify({ "sess-4": { bridgeSessionId: "cse_old", name: "app · gardé", at: Date.now() } }));
     const { s, ev } = setup();
     s.resumedFrom = "sess-4";
     expect(s.cliSessionId).toBe("sess-4");
@@ -423,5 +424,79 @@ describe("SessionStore, accès mobile (J18)", () => {
     expect(mark.kind === "plain" && mark.text).toBe(REMOTE_MARK_TEXT);
     // Tour lancé du mobile : l'onglet passe « en cours » (statut du cœur).
     expect(s.status).toBe("Requesting");
+  });
+});
+
+// --- Relecture de c5ff84b : entrée de reconnexion jamais réécrite après fermeture -----
+
+describe("SessionStore, exposition voulue (J18)", () => {
+  let mem: Map<string, string>;
+  beforeEach(() => {
+    mem = new Map();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => void mem.set(k, v),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const init = (id: string): EventBody => ({
+    kind: "init",
+    session_id: id,
+    model: "m",
+    permission_mode: "bypassPermissions",
+    capabilities: [],
+    tools: [],
+    mcp_servers: [],
+    skills: [],
+    slash_commands: [],
+    version: null,
+  });
+  const bridge = (state: "ready" | "connected" | "disconnected", id: string | null = "cse_9"): EventBody => ({
+    kind: "bridge",
+    state,
+    session_url: id ? "https://claude.ai/code/session_9" : null,
+    bridge_session_id: id,
+    epoch: 1,
+    error: null,
+  });
+
+  it("onglet fermé avec le pont disconnected : entrée effacée, jamais réécrite ensuite", () => {
+    const { s, ev } = setup();
+    s.remoteWanted = true;
+    s.remoteName = "app · x";
+    s.apply(ev(init("sess-9"), bridge("ready"), bridge("disconnected")));
+    expect(loadRemoteTable()["sess-9"]).toBeDefined();
+    // Fermeture de l'onglet (App : `unwantRemote` puis coupure au mieux).
+    s.remoteWanted = false;
+    forgetRemote(s.cliSessionId);
+    expect(loadRemoteTable()["sess-9"]).toBeUndefined();
+    // Réponse ou événements arrivés après la fermeture : rien n'est réécrit.
+    s.noteBridgeInfo({ session_url: "https://claude.ai/code/session_9", bridge_session_id: "cse_9", bridge_epoch: 1 });
+    s.apply(ev(bridge("ready"), bridge("connected"), init("sess-9")));
+    expect(loadRemoteTable()["sess-9"]).toBeUndefined();
+  });
+
+  it("rattachement sans activation dans l'onglet : n'écrit pas d'entrée nouvelle, rafraîchit une existante", () => {
+    const { s, ev } = setup();
+    s.remoteName = "app · x";
+    s.apply(ev(init("sess-10"), bridge("ready", "cse_10")));
+    expect(loadRemoteTable()["sess-10"]).toBeUndefined();
+    mem.set(REMOTE_KEY, JSON.stringify({ "sess-11": { bridgeSessionId: "cse_11", name: "app · y", at: Date.now() - 1000 } }));
+    const t = setup();
+    t.s.apply(t.ev(init("sess-11"), bridge("connected", "cse_11")));
+    expect(loadRemoteTable()["sess-11"]?.name).toBe("app · y");
+  });
+
+  it("init avec un autre session_id après --resume : l'entrée migre", () => {
+    mem.set(REMOTE_KEY, JSON.stringify({ ancien: { bridgeSessionId: "cse_12", name: "app · z", at: Date.now() } }));
+    const { s, ev } = setup();
+    s.resumedFrom = "ancien";
+    s.remoteWanted = true;
+    s.apply(ev(init("nouveau")));
+    const t = loadRemoteTable();
+    expect(Object.keys(t)).toEqual(["nouveau"]);
+    expect(t.nouveau.bridgeSessionId).toBe("cse_12");
+    expect(s.cliSessionId).toBe("nouveau");
   });
 });

@@ -15,6 +15,10 @@ import {
   isClaudeUrl,
   isExposed,
   loadRemoteTable,
+  migrateRemote,
+  OnceAtATime,
+  REMOTE_TTL_MS,
+  shownUrl,
   qrPath,
   reattachPlan,
   rememberRemote,
@@ -73,7 +77,7 @@ describe("remoteName", () => {
 });
 
 describe("table de reconnexion", () => {
-  const entry = { bridgeSessionId: "cse_abc", name: "app · titre", at: 1 };
+  const entry = { bridgeSessionId: "cse_abc", name: "app · titre", at: Date.now() };
 
   it("écrit, relit et efface une entrée par session_id du CLI", () => {
     const st = memory();
@@ -218,5 +222,96 @@ describe("lien et QR code", () => {
     expect(covered).toBe(dark);
     // Le motif de repérage en haut à gauche (7 modules sombres sur la première ligne).
     expect(q.d.startsWith("M0 0h7")).toBe(true);
+  });
+});
+
+// --- Relecture de c5ff84b ------------------------------------------------------
+
+describe("OnceAtATime : double activation", () => {
+  it("deux déclenchements concurrents : un seul enabled:true envoyé", async () => {
+    const ops = new OnceAtATime<string>();
+    const sent: boolean[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const activate = () =>
+      ops.run("onglet-1", async () => {
+        // Comme activateRemote : un `await` (titre) AVANT l'envoi.
+        await gate;
+        sent.push(true);
+        return true;
+      });
+    const a = activate();
+    const b = activate(); // double clic, ou second `/rc`
+    expect(ops.has("onglet-1")).toBe(true);
+    release();
+    expect(await a).toBe(true);
+    expect(await b).toBeNull();
+    expect(sent).toEqual([true]);
+    // Une fois fini, une nouvelle opération repart.
+    expect(ops.has("onglet-1")).toBe(false);
+    expect(await ops.run("onglet-1", async () => 1)).toBe(1);
+  });
+
+  it("autre clé : indépendante ; erreur : la clé est libérée", async () => {
+    const ops = new OnceAtATime<string>();
+    expect(ops.begin("a")).toBe(true);
+    expect(ops.begin("b")).toBe(true);
+    expect(ops.begin("a")).toBe(false);
+    ops.end("a");
+    await expect(ops.run("a", async () => Promise.reject(new Error("x")))).rejects.toThrow("x");
+    expect(ops.has("a")).toBe(false);
+  });
+});
+
+describe("shownUrl : lien filtré à la source", () => {
+  it("seul https://claude.ai/ est affiché (copiable, QR)", () => {
+    expect(shownUrl("https://claude.ai/code/session_1")).toEqual({ url: "https://claude.ai/code/session_1", unknown: false });
+  });
+
+  it("autre adresse : « lien non reconnu », rien d'affiché", () => {
+    expect(shownUrl("https://evil.example/code")).toEqual({ url: null, unknown: true });
+    expect(shownUrl("javascript:alert(1)")).toEqual({ url: null, unknown: true });
+    expect(shownUrl("https://claude.ai.evil.example/")).toEqual({ url: null, unknown: true });
+  });
+
+  it("pas encore de lien : ni lien ni avertissement", () => {
+    expect(shownUrl(null)).toEqual({ url: null, unknown: false });
+    expect(shownUrl(undefined)).toEqual({ url: null, unknown: false });
+  });
+});
+
+describe("table de reconnexion : expiration et migration", () => {
+  function mem(init: Record<string, string> = {}) {
+    const m = new Map(Object.entries(init));
+    return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v), m };
+  }
+
+  it("une entrée de plus de 7 jours est ignorée et purgée", () => {
+    const now = 1_000_000_000_000;
+    const st = mem({
+      [REMOTE_KEY]: JSON.stringify({
+        vieille: { bridgeSessionId: "cse_v", name: "a · b", at: now - REMOTE_TTL_MS - 1 },
+        recente: { bridgeSessionId: "cse_r", name: "a · c", at: now - REMOTE_TTL_MS + 1000 },
+      }),
+    });
+    const t = loadRemoteTable(st, now);
+    expect(Object.keys(t)).toEqual(["recente"]);
+    // Purgée du stockage, pas seulement ignorée.
+    expect(Object.keys(JSON.parse(st.m.get(REMOTE_KEY)!))).toEqual(["recente"]);
+    expect(reattachPlan("vieille", t)).toBeNull();
+  });
+
+  it("--resume avec un autre session_id : l'entrée passe sous le nouveau, sans orpheline", () => {
+    const now = Date.now();
+    const st = mem();
+    rememberRemote("ancien", { bridgeSessionId: "cse_1", name: "a · b", at: now }, st);
+    expect(migrateRemote("ancien", "nouveau", st, now)).toBe(true);
+    const t = loadRemoteTable(st, now);
+    expect(Object.keys(t)).toEqual(["nouveau"]);
+    expect(t.nouveau.bridgeSessionId).toBe("cse_1");
+    // Même id, id absent ou entrée inconnue : rien.
+    expect(migrateRemote("nouveau", "nouveau", st, now)).toBe(false);
+    expect(migrateRemote(null, "x", st, now)).toBe(false);
+    expect(migrateRemote("inconnu", "x", st, now)).toBe(false);
   });
 });

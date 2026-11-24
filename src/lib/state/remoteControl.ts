@@ -40,8 +40,14 @@ function isEntry(v: unknown): v is RemoteEntry {
   return typeof e.bridgeSessionId === "string" && e.bridgeSessionId !== "" && typeof e.name === "string" && typeof e.at === "number";
 }
 
-/** Table lue (entrées invalides écartées) ; vide si le stockage est absent, illisible ou en erreur. */
-export function loadRemoteTable(storage: Store | null = defaultStorage()): RemoteTable {
+/** Durée de vie d'une entrée (champ `at`) : au-delà, ignorée et purgée. */
+export const REMOTE_TTL_MS = 7 * 24 * 3600 * 1000;
+
+/**
+ * Table lue : entrées invalides ou de plus de 7 jours écartées (et purgées
+ * du stockage) ; vide si le stockage est absent, illisible ou en erreur.
+ */
+export function loadRemoteTable(storage: Store | null = defaultStorage(), now: number = Date.now()): RemoteTable {
   if (!storage) return {};
   try {
     const raw = storage.getItem(REMOTE_KEY);
@@ -49,7 +55,12 @@ export function loadRemoteTable(storage: Store | null = defaultStorage()): Remot
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const out: RemoteTable = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) if (isEntry(v)) out[k] = v;
+    let dropped = false;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (isEntry(v) && now - v.at <= REMOTE_TTL_MS) out[k] = v;
+      else dropped = true;
+    }
+    if (dropped) saveTable(out, storage);
     return out;
   } catch {
     return {};
@@ -78,10 +89,28 @@ export function rememberRemote(
   entry: RemoteEntry,
   storage: Store | null = defaultStorage(),
 ): boolean {
-  const t = loadRemoteTable(storage);
-  const prev = t[cliSessionId];
-  if (prev && prev.bridgeSessionId === entry.bridgeSessionId && prev.name === entry.name) return true;
+  const t = loadRemoteTable(storage, entry.at);
   t[cliSessionId] = entry;
+  return saveTable(t, storage);
+}
+
+/**
+ * `--resume` a donné un autre `session_id` du CLI : l'entrée de `oldId`
+ * passe sous `newId` (pas d'entrée orpheline). Rend vrai si une entrée a
+ * été déplacée.
+ */
+export function migrateRemote(
+  oldId: string | null,
+  newId: string | null,
+  storage: Store | null = defaultStorage(),
+  now: number = Date.now(),
+): boolean {
+  if (!oldId || !newId || oldId === newId) return false;
+  const t = loadRemoteTable(storage, now);
+  const e = t[oldId];
+  if (!e) return false;
+  delete t[oldId];
+  t[newId] = { ...e, at: now };
   return saveTable(t, storage);
 }
 
@@ -253,6 +282,47 @@ export async function withinMs(p: Promise<unknown>, ms: number): Promise<boolean
 /** Lien ouvrable par `open_url` (le cœur n'accepte que `https://claude.ai/…`). */
 export function isClaudeUrl(url: string | null): url is string {
   return !!url && /^https:\/\/claude\.ai\//.test(url);
+}
+
+/**
+ * Lien à montrer dans la bulle : seulement `https://claude.ai/…` (affiché,
+ * copiable, encodé en QR) ; une autre adresse donne `unknown` (« lien non
+ * reconnu ») et n'est jamais montrée.
+ */
+export function shownUrl(url: string | null | undefined): { url: string | null; unknown: boolean } {
+  if (!url) return { url: null, unknown: false };
+  return isClaudeUrl(url) ? { url, unknown: false } : { url: null, unknown: true };
+}
+
+export const UNKNOWN_URL_TEXT = "lien non reconnu";
+
+/**
+ * Une seule opération à la fois par clé (onglet, magasin) : `begin` rend
+ * faux si une opération est déjà en cours pour cette clé (double clic, deux
+ * `/rc`, second changement de conversation concurrent).
+ */
+export class OnceAtATime<K> {
+  readonly #running = new Set<K>();
+  begin(key: K): boolean {
+    if (this.#running.has(key)) return false;
+    this.#running.add(key);
+    return true;
+  }
+  end(key: K): void {
+    this.#running.delete(key);
+  }
+  has(key: K): boolean {
+    return this.#running.has(key);
+  }
+  /** `fn` si rien n'est en cours pour `key` (sinon `null`, rien n'est lancé). */
+  async run<T>(key: K, fn: () => Promise<T>): Promise<T | null> {
+    if (!this.begin(key)) return null;
+    try {
+      return await fn();
+    } finally {
+      this.end(key);
+    }
+  }
 }
 
 /** QR code d'une URL : taille en modules et tracé SVG (un carré par module sombre). */

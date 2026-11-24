@@ -5,7 +5,14 @@
   // téléphone, « Ouvrir » (navigateur par défaut, `open_url`) et « Couper »
   // (`enabled:false` : la session reste listée sur claude.ai, déconnectée).
   // Échap ou « Fermer » ferment la bulle sans couper le pont.
-  import { bridgeLabel, isClaudeUrl, qrPath, translateRemoteError, type BridgeView } from "../state/remoteControl";
+  import {
+    UNKNOWN_URL_TEXT,
+    bridgeLabel,
+    qrPath,
+    shownUrl,
+    translateRemoteError,
+    type BridgeView,
+  } from "../state/remoteControl";
 
   let {
     bridge,
@@ -25,7 +32,9 @@
     onclose: () => void;
   } = $props();
 
-  const url = $derived(bridge?.sessionUrl ?? null);
+  // Seul un lien https://claude.ai/ est affiché, copiable et encodé en QR.
+  const link = $derived(shownUrl(bridge?.sessionUrl));
+  const url = $derived(link.url);
   const qr = $derived(url ? qrPath(url) : null);
   const shownError = $derived.by(() => {
     const raw = error ?? (bridge?.state === "failed" ? bridge.error : null);
@@ -114,7 +123,7 @@
         />
         <div class="actions">
           <button type="button" data-testid="remote-copy" onclick={() => void copy()}>Copier</button>
-          <button type="button" data-testid="remote-open" disabled={!isClaudeUrl(url)} onclick={() => onopen(url)}>Ouvrir</button>
+          <button type="button" data-testid="remote-open" onclick={() => onopen(url)}>Ouvrir</button>
           <button type="button" class="cut" data-testid="remote-cut" disabled={!cuttable || pending} onclick={oncut}>Couper</button>
         </div>
         {#if copied === "ok"}
@@ -126,6 +135,13 @@
         <div class="hint warn">Le téléphone pilote cette conversation sans confirmation (bypassPermissions).</div>
       </div>
     </div>
+  {:else if link.unknown}
+    <div class="error" data-testid="remote-url-unknown">{UNKNOWN_URL_TEXT}</div>
+    {#if cuttable}
+      <div class="actions">
+        <button type="button" class="cut" data-testid="remote-cut" disabled={pending} onclick={oncut}>Couper</button>
+      </div>
+    {/if}
   {:else if !shownError}
     <div class="hint">Activation du pont…</div>
     {#if cuttable}

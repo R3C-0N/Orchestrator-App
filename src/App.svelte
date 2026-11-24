@@ -116,8 +116,10 @@
     CUT_TEXT,
     CUT_TIMEOUT_MS,
     DISABLE_REQUEST,
+    OnceAtATime,
     enableRequest,
     forgetRemote,
+    isClaudeUrl,
     isExposed,
     loadRemoteTable,
     reattachPlan,
@@ -1958,15 +1960,26 @@
 
   /** Nouvelle session dans `path`, sur un magasin neuf. */
   async function startNew(path: string): Promise<void> {
-    // J18 : la conversation quittée n'est plus exposée.
-    await cutBeforeLeaving(store, session);
-    const s = switchStore(path);
+    // J18 : magasin et session quittés pris AVANT la coupure (qui attend) ;
+    // un second déclenchement pendant ce temps est ignoré.
+    const from = store;
+    const fromKey = session;
+    if (!switching.begin(from)) return;
     try {
-      const started = await startSession(path, s.push);
-      // Un `exited` arrivé pendant le démarrage ne doit pas être écrasé.
-      if (s.status !== "Exited") updateTabOf(s, { session: started.session });
-    } catch (err) {
-      updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: null } });
+      // La conversation quittée n'est plus exposée.
+      await cutBeforeLeaving(from, fromKey);
+      // Onglet changé pendant la coupure : rien n'est démarré ailleurs.
+      if (store !== from) return;
+      const s = switchStore(path);
+      try {
+        const started = await startSession(path, s.push);
+        // Un `exited` arrivé pendant le démarrage ne doit pas être écrasé.
+        if (s.status !== "Exited") updateTabOf(s, { session: started.session });
+      } catch (err) {
+        updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: null } });
+      }
+    } finally {
+      switching.end(from);
     }
   }
 
@@ -1978,21 +1991,31 @@
    * la ligne « Début de l'historique omis » en tête du fil.
    */
   async function resume(path: string, id: string): Promise<void> {
-    // J18 : la conversation quittée n'est plus exposée.
-    await cutBeforeLeaving(store, session);
-    stoppedStores.add(store);
-    const s = switchStore(path);
-    s.resumedFrom = id;
+    // J18 : magasin et session quittés pris AVANT la coupure (qui attend) ;
+    // un second déclenchement pendant ce temps est ignoré.
+    const from = store;
     const current = session;
-    session = null;
+    if (!switching.begin(from)) return;
     try {
-      const { started } = await resumeSession({ startSession, stopSession }, { current, cwd: path, sessionId: id, store: s });
-      if (s.status !== "Exited") {
-        updateTabOf(s, { session: started.session });
-        void reattachRemote(s, started.session, id);
+      // La conversation quittée n'est plus exposée.
+      await cutBeforeLeaving(from, current);
+      // Onglet changé pendant la coupure : rien n'est repris ailleurs.
+      if (store !== from) return;
+      stoppedStores.add(from);
+      const s = switchStore(path);
+      s.resumedFrom = id;
+      session = null;
+      try {
+        const { started } = await resumeSession({ startSession, stopSession }, { current, cwd: path, sessionId: id, store: s });
+        if (s.status !== "Exited") {
+          updateTabOf(s, { session: started.session });
+          void reattachRemote(s, started.session, id);
+        }
+      } catch (err) {
+        updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: id } });
       }
-    } catch (err) {
-      updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: id } });
+    } finally {
+      switching.end(from);
     }
   }
 
@@ -2255,21 +2278,51 @@
     return remoteControl(key, req);
   }
 
+  /** Une seule requête `remote_control` à la fois par magasin (double clic, deux `/rc`). */
+  const remoteOps = new OnceAtATime<SessionStore>();
+  /** Changement de conversation en cours dans un onglet (`resume`, `startNew`). */
+  const switching = new OnceAtATime<SessionStore>();
+
+  /** Magasin encore porté par un onglet (actif ou rangé). */
+  function storeIsOpen(s: SessionStore): boolean {
+    return s === store || tabs.some((t) => t.store === s);
+  }
+
+  /**
+   * `fn` pour le magasin `s`, marqué en attente AVANT tout `await` ; rien
+   * (`null`) si une requête est déjà en cours pour lui.
+   */
+  async function guardedRemote(s: SessionStore, fn: () => Promise<boolean>): Promise<boolean | null> {
+    if (!remoteOps.begin(s)) return null;
+    remotePending = [...remotePending, s];
+    try {
+      return await fn();
+    } finally {
+      remoteOps.end(s);
+      remotePending = remotePending.filter((x) => x !== s);
+    }
+  }
+
   /** Envoie `req` pour le magasin `s` ; refus : bandeau de l'onglet et bulle. Rend vrai si accepté. */
   async function sendRemote(s: SessionStore, key: SessionKey | null, req: RemoteControlRequest): Promise<boolean> {
-    remotePending = [...remotePending, s];
     setRemoteError(s, null);
     try {
       const info = await callRemote(key, req);
-      if (req.enabled) s.noteBridgeInfo(info);
+      if (req.enabled) {
+        // Coupé, onglet fermé ou conversation quittée pendant l'activation :
+        // la réponse n'expose rien, le pont est recoupé au mieux.
+        if (s.remoteWanted !== true || !storeIsOpen(s)) {
+          void withinMs(callRemote(key, DISABLE_REQUEST), CUT_TIMEOUT_MS);
+          return false;
+        }
+        s.noteBridgeInfo(info);
+      }
       return true;
     } catch (err) {
       const raw = describeError(err);
       setRemoteError(s, raw);
       s.addBanner("Error", "remote_control", `Accès mobile : ${translateRemoteError(raw)}`);
       return false;
-    } finally {
-      remotePending = remotePending.filter((x) => x !== s);
     }
   }
 
@@ -2307,47 +2360,62 @@
     const s = store;
     const key = mainKey();
     const path = s.meta.cwd ?? cwd;
-    remoteOpen = true;
-    const { title, lastPrompt } = await conversationTitle(s, path);
-    const name = remoteName(baseName(path || "orchestrator"), title, lastPrompt);
-    s.remoteName = name;
-    // Conversation déjà exposée avant (entrée gardée) : même session claude.ai.
-    const prev = remoteEntry(s.cliSessionId);
-    await sendRemote(s, key, enableRequest(name, prev?.bridgeSessionId ?? null));
+    // En attente dès maintenant : un second clic ou `/rc` n'envoie rien.
+    await guardedRemote(s, async () => {
+      s.remoteWanted = true;
+      remoteOpen = true;
+      const { title, lastPrompt } = await conversationTitle(s, path);
+      // Coupé ou onglet fermé pendant la recherche du titre : rien n'est envoyé.
+      if (s.remoteWanted !== true || !storeIsOpen(s)) return false;
+      const name = remoteName(baseName(path || "orchestrator"), title, lastPrompt);
+      s.remoteName = name;
+      // Conversation déjà exposée avant (entrée gardée) : même session claude.ai.
+      const prev = remoteEntry(s.cliSessionId);
+      return sendRemote(s, key, enableRequest(name, prev?.bridgeSessionId ?? null));
+    });
+  }
+
+  /** Oublie l'exposition voulue de `s` : entrée de reconnexion effacée, plus jamais réécrite. */
+  function unwantRemote(s: SessionStore): void {
+    s.remoteWanted = false;
+    forgetRemote(s.cliSessionId);
+    if (s.resumedFrom && s.resumedFrom !== s.cliSessionId) forgetRemote(s.resumedFrom);
   }
 
   /** Coupe l'accès mobile du magasin `s` (entrée de reconnexion effacée). Rend vrai si accepté. */
   async function cutRemote(s: SessionStore, key: SessionKey | null): Promise<boolean> {
-    forgetRemote(s.cliSessionId);
-    const ok = await sendRemote(s, key, DISABLE_REQUEST);
+    unwantRemote(s);
+    const ok = await guardedRemote(s, () => sendRemote(s, key, DISABLE_REQUEST));
     if (ok && s === store) {
       remoteOpen = false;
       showNotice(CUT_TEXT);
     }
-    return ok;
+    return ok === true;
   }
 
   /** Bouton de la ligne d'état et `/rc` : active, ou coupe si le pont est actif. */
   async function toggleRemote(): Promise<void> {
-    if (remotePending.includes(store)) return;
+    if (remoteOps.has(store)) return;
     if (isExposed(store.bridge)) await cutRemote(store, mainKey());
     else await activateRemote();
   }
 
   /**
-   * Fermeture de l'onglet ou changement de conversation : pont actif coupé
-   * au mieux (2 s au plus), entrée de reconnexion effacée.
+   * Fermeture de l'onglet ou changement de conversation : entrée de
+   * reconnexion toujours effacée (quel que soit l'état du pont, même
+   * `disconnected`, `failed` ou en activation) et plus jamais réécrite ;
+   * pont actif coupé au mieux (2 s au plus).
    */
   async function cutBeforeLeaving(s: SessionStore, key: SessionKey | null): Promise<void> {
-    if (!isExposed(s.bridge)) return;
-    forgetRemote(s.cliSessionId);
+    unwantRemote(s);
+    if (!isExposed(s.bridge) && !remoteOps.has(s)) return;
     await withinMs(callRemote(key, DISABLE_REQUEST), CUT_TIMEOUT_MS);
   }
 
   /** Attend `ready` du magasin `s` (drapeau `remote_control_available` lu), 30 s au plus. */
   async function readyOf(s: SessionStore): Promise<boolean> {
     for (let i = 0; i < 300; i++) {
-      if (s.status === "Exited") return false;
+      if (s.status === "Exited" || s.remoteWanted === false) return false;
       if (s.meta.version !== null || s.remoteAvailable !== null) return true;
       await new Promise((r) => setTimeout(r, 100));
     }
@@ -2356,23 +2424,27 @@
 
   /**
    * Après une reprise `--resume` de `cliId` : conversation exposée avant
-   * (table de reconnexion) → `remote_control` avec `reattach_session_id`,
-   * même session claude.ai.
+   * (table de reconnexion, entrée de moins de 7 jours) : `remote_control`
+   * avec `reattach_session_id`, même session claude.ai. Rien si l'onglet a
+   * été fermé ou la conversation quittée entre-temps.
    */
   async function reattachRemote(s: SessionStore, key: SessionKey, cliId: string): Promise<void> {
     const req = reattachPlan(cliId, loadRemoteTable());
-    if (!req) return;
+    if (!req || s.remoteWanted === false) return;
+    s.remoteWanted = true;
     s.remoteName = req.name;
     if (!(await readyOf(s))) return;
+    if (s.remoteWanted !== true || !storeIsOpen(s)) return;
     if (s.remoteAvailable === false) {
       s.addBanner("Warn", "remote_control", "Accès mobile non rétabli : Remote Control indisponible pour ce compte");
       return;
     }
-    await sendRemote(s, key, req);
+    await guardedRemote(s, () => sendRemote(s, key, req));
   }
 
   /** « Ouvrir » de la bulle : le lien dans le navigateur par défaut. */
   function openRemoteUrl(url: string): void {
+    if (!isClaudeUrl(url)) return;
     if (mockMode) {
       mockCalls.push({ cmd: "open_url", args: { url } });
       return;
