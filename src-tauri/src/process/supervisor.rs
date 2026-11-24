@@ -41,6 +41,9 @@ use crate::process::spawn::{
     build_args, spawn_claude_env, validate_launch_options, Job, LaunchOptions,
 };
 use crate::process::writer;
+use crate::protocol::control::{
+    InControlRequest, InControlRequestBody, OutControlRequest, RemoteControlResponse,
+};
 use crate::protocol::inbound::Inbound;
 use crate::protocol::outbound;
 use crate::state::batcher::{run_batcher, Sink};
@@ -83,6 +86,8 @@ pub struct SessionConfig {
     pub stop_grace: Duration,
     pub exit_flush: Duration,
     pub max_line_bytes: usize,
+    /// J18 : délai de `remote_control` ([`REMOTE_CONTROL_TIMEOUT`]).
+    pub remote_control_timeout: Duration,
 }
 
 impl Default for SessionConfig {
@@ -90,6 +95,7 @@ impl Default for SessionConfig {
         SessionConfig {
             initialize_timeout: INITIALIZE_TIMEOUT,
             control_timeout: CONTROL_TIMEOUT,
+            remote_control_timeout: REMOTE_CONTROL_TIMEOUT,
             interrupt_result_timeout: INTERRUPT_RESULT_TIMEOUT,
             stop_grace: STOP_GRACE,
             exit_flush: EXIT_FLUSH,
@@ -533,6 +539,21 @@ impl Supervision {
                     Ok(msg) => {
                         for k in msg.unknown_kinds() {
                             tracing::info!(session = %self.key.0, kind = %k, "type inconnu ignoré");
+                        }
+                        // J18 : requête du CLI (du pont Remote Control, par
+                        // exemple) que l'app refuse : sous-type au journal,
+                        // à relever en recette.
+                        if let Inbound::ControlRequest(InControlRequest {
+                            request_id,
+                            request: InControlRequestBody::Other { subtype, .. },
+                        }) = &msg
+                        {
+                            tracing::warn!(
+                                session = %self.key.0,
+                                subtype = subtype.as_deref().unwrap_or("?"),
+                                request_id = request_id.as_deref().unwrap_or("?"),
+                                "requête de contrôle du CLI non gérée : refusée"
+                            );
                         }
                         let mut r = self.reducer.lock().unwrap();
                         let actions = r.handle_inbound_at(&msg, t);
@@ -1041,6 +1062,23 @@ impl Session {
         extra: Map<String, Value>,
         timeout: Duration,
     ) -> Result<Value, CoreError> {
+        self.control_typed(
+            request_id,
+            subtype,
+            OutControlRequest::raw(subtype, extra),
+            timeout,
+        )
+        .await
+    }
+
+    /// Requête de contrôle typée ; `subtype` ne sert qu'aux messages.
+    async fn control_typed(
+        &self,
+        request_id: &str,
+        subtype: &str,
+        request: OutControlRequest,
+        timeout: Duration,
+    ) -> Result<Value, CoreError> {
         if !self.is_running() {
             return Err(CoreError::NotRunning);
         }
@@ -1049,7 +1087,7 @@ impl Session {
             .lock()
             .unwrap()
             .insert(request_id.to_string(), tx);
-        if let Err(e) = self.write(outbound::control_request(request_id, subtype, extra)) {
+        if let Err(e) = self.write(outbound::control_request_typed(request_id, request)) {
             self.pending.lock().unwrap().remove(request_id);
             return Err(e);
         }
@@ -1067,7 +1105,8 @@ impl Session {
         }
     }
 
-    /// Envoie un message utilisateur (spec 4.2).
+    /// Envoie un message utilisateur (spec 4.2), avec un `uuid` v4 de premier
+    /// niveau (J18 : son écho `isReplay` est reconnu comme le nôtre).
     pub fn send_message(&self, text: &str) -> Result<(), CoreError> {
         if !self.is_running() {
             return Err(CoreError::NotRunning);
@@ -1079,8 +1118,9 @@ impl Session {
         if !r.questions.is_empty() {
             return Err(CoreError::QuestionPending);
         }
-        self.write(outbound::user_message(text))?;
-        let out = r.user_sent(text);
+        let uuid = uuid::Uuid::new_v4().to_string();
+        self.write(outbound::user_message_with_uuid(text, &uuid))?;
+        let out = r.user_sent_with_uuid(text, Some(&uuid));
         self.emitter.emit_actions(out, now_ms());
         Ok(())
     }
@@ -1193,13 +1233,83 @@ impl Session {
     /// reattach_session_id}` à l'activation, `{enabled: false}` à la coupure,
     /// délai [`REMOTE_CONTROL_TIMEOUT`]. Émet `EventBody::Bridge`
     /// (`Connecting`, puis `Off` ou `Failed` selon la réponse ; `Ready` et
-    /// `Connected` viennent de `system/bridge_state`). Implémentée à
-    /// l'étape A.
+    /// `Connected` viennent de `system/bridge_state`). Une réponse arrivée
+    /// après le délai produit encore `bridge` (le réducteur garde le
+    /// `request_id`). `name` et `reattach_session_id` sont transmis tels
+    /// quels : leur validation est faite avant (hôte, `AppState`).
     pub async fn remote_control(
         &self,
-        _req: &RemoteControlRequest,
+        req: &RemoteControlRequest,
     ) -> Result<BridgeInfo, CoreError> {
-        Err(CoreError::NotImplemented("remote_control".into()))
+        if !self.is_running() {
+            return Err(CoreError::NotRunning);
+        }
+        let id = self.new_request_id("rc");
+        let registered = self.with_reducer(now_ms(), |r, out| {
+            if r.state == Some(SessionState::Exited) {
+                return false;
+            }
+            r.expect_remote_control(&id, req.enabled, out);
+            true
+        });
+        if !registered {
+            return Err(CoreError::NotRunning);
+        }
+        let request = OutControlRequest::remote_control(
+            req.enabled,
+            req.name.as_deref(),
+            req.reattach_session_id.as_deref(),
+        );
+        tracing::info!(
+            session = %self.key.0,
+            enabled = req.enabled,
+            reattach = req.reattach_session_id.is_some(),
+            "remote_control envoyé"
+        );
+        let timeout = self.config.remote_control_timeout;
+        match self
+            .control_typed(&id, "remote_control", request, timeout)
+            .await
+        {
+            Ok(v) => {
+                let r = RemoteControlResponse::from_value(&v);
+                tracing::info!(
+                    session = %self.key.0,
+                    enabled = req.enabled,
+                    bridge_session_id = r.bridge_session_id.as_deref().unwrap_or(""),
+                    "remote_control accepté"
+                );
+                Ok(BridgeInfo {
+                    session_url: r.session_url,
+                    connect_url: r.connect_url,
+                    environment_id: r.environment_id,
+                    bridge_session_id: r.bridge_session_id,
+                    bridge_epoch: r.bridge_epoch,
+                })
+            }
+            Err(e) => {
+                tracing::warn!(session = %self.key.0, enabled = req.enabled, "remote_control : {e}");
+                match &e {
+                    CoreError::Timeout(_) => {
+                        let msg =
+                            format!("pas de réponse à remote_control en {} s", timeout.as_secs());
+                        self.with_reducer(now_ms(), |r, out| {
+                            r.remote_control_timed_out(&id, &msg, out)
+                        });
+                    }
+                    // Refus du CLI : `bridge` `Failed` déjà émis par le
+                    // réducteur à la lecture de la réponse.
+                    CoreError::Rejected(_) => {}
+                    _ => {
+                        let msg = e.to_string();
+                        self.with_reducer(now_ms(), |r, out| {
+                            r.remote_control_not_sent(&id, &msg, out)
+                        });
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn answer_question(

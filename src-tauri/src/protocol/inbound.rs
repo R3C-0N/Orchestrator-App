@@ -36,6 +36,7 @@ pub const DECODED_TYPES: &[&str] = &[
     "control_response",
     "control_cancel_request",
     "tool_progress",
+    "command_lifecycle",
 ];
 
 /// Types de premier niveau définis par `sdk.d.ts` (`StdoutMessage`), reconnus
@@ -63,6 +64,7 @@ pub const DECODED_SYSTEM_SUBTYPES: &[&str] = &[
     "hook_progress",
     "hook_response",
     "thinking_tokens",
+    "bridge_state",
 ];
 
 /// Sous-types `system/*` définis par `sdk.d.ts` (`SDKMessage`), reconnus mais
@@ -86,6 +88,9 @@ pub const IGNORED_SYSTEM_SUBTYPES: &[&str] = &[
     "mirror_error",
     "informational",
     "session_writes_lost",
+    // J18 : résumé de fin de tour (vu après un tour lancé du mobile, plan
+    // J18 essai 4) ; sans effet.
+    "post_turn_summary",
 ];
 
 /// Une ligne de stdout décodée.
@@ -107,6 +112,9 @@ pub enum Inbound {
     ControlResponse(InControlResponse),
     ControlCancelRequest(ControlCancelRequest),
     ToolProgress(ToolProgress),
+    /// J18 : file des commandes du CLI (`queued`, `started`, `completed`),
+    /// émise pour un message envoyé avec un `uuid` ou tapé sur le mobile.
+    CommandLifecycle(CommandLifecycle),
     /// Type de [`IGNORED_TYPES`] : connu, sans effet.
     Ignored(String),
     /// Type inconnu, ou ligne sans `type` textuel (`None`).
@@ -130,6 +138,7 @@ impl Inbound {
             "control_response" => Inbound::ControlResponse(from_value(v)),
             "control_cancel_request" => Inbound::ControlCancelRequest(from_value(v)),
             "tool_progress" => Inbound::ToolProgress(from_value(v)),
+            "command_lifecycle" => Inbound::CommandLifecycle(from_value(v)),
             k if IGNORED_TYPES.contains(&k) => Inbound::Ignored(k.to_string()),
             k => Inbound::Unknown(Some(k.to_string())),
         }
@@ -183,6 +192,7 @@ impl Inbound {
             "control_response" => Inbound::ControlResponse(src.read()?),
             "control_cancel_request" => Inbound::ControlCancelRequest(src.read()?),
             "tool_progress" => Inbound::ToolProgress(src.read()?),
+            "command_lifecycle" => Inbound::CommandLifecycle(src.read()?),
             k if IGNORED_TYPES.contains(&k) => Inbound::Ignored(k.to_string()),
             _ => Inbound::Unknown(Some(kind)),
         })
@@ -303,6 +313,8 @@ pub enum SystemMessage {
     /// `hook_started`, `hook_progress`, `hook_response`.
     Hook(HookEvent),
     ThinkingTokens(ThinkingTokens),
+    /// J18 : état du pont Remote Control (`ready`, `connected`, …).
+    BridgeState(BridgeStateMessage),
     /// Sous-type de [`IGNORED_SYSTEM_SUBTYPES`].
     Ignored(String),
     /// Sous-type inconnu, ou absent (`None`).
@@ -331,6 +343,7 @@ impl SystemMessage {
             "background_tasks_changed" => SystemMessage::BackgroundTasksChanged(src.read()?),
             "hook_started" | "hook_progress" | "hook_response" => SystemMessage::Hook(src.read()?),
             "thinking_tokens" => SystemMessage::ThinkingTokens(src.read()?),
+            "bridge_state" => SystemMessage::BridgeState(src.read()?),
             s if IGNORED_SYSTEM_SUBTYPES.contains(&s) => SystemMessage::Ignored(s.to_string()),
             s => SystemMessage::Unknown(Some(s.to_string())),
         })
@@ -507,6 +520,22 @@ pub struct ThinkingTokens {
     pub estimated_tokens: Option<u64>,
     #[serde(deserialize_with = "opt")]
     pub estimated_tokens_delta: Option<i64>,
+}
+
+/// `system/bridge_state` (J18, plan essai 1) : `{"state":"ready"|"connected"|…,
+/// "bridge_epoch":1, …}` après une activation de `remote_control`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct BridgeStateMessage {
+    #[serde(deserialize_with = "opt")]
+    pub state: Option<String>,
+    #[serde(deserialize_with = "opt")]
+    pub bridge_epoch: Option<u64>,
+    /// Raison éventuelle (forme non observée : `error`, sinon `reason`).
+    #[serde(deserialize_with = "opt")]
+    pub error: Option<String>,
+    #[serde(deserialize_with = "opt")]
+    pub reason: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -818,9 +847,21 @@ pub struct UserMessage {
     pub session_id: Option<String>,
     #[serde(rename = "isReplay", deserialize_with = "opt")]
     pub is_replay: Option<bool>,
+    /// J18 : `{"kind":"human"}` pour un message tapé sur claude.ai/code
+    /// (absent pour l'écho d'un message envoyé sur stdin, plan essais 4 et 5).
+    #[serde(deserialize_with = "obj")]
+    pub origin: Option<MessageOrigin>,
     /// Résultat structuré de l'outil (forme propre à chaque outil, `t13`).
     #[serde(deserialize_with = "raw")]
     pub tool_use_result: Option<Value>,
+}
+
+/// `origin` d'un message `user`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MessageOrigin {
+    #[serde(deserialize_with = "opt")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -969,6 +1010,18 @@ pub struct ToolProgress {
     pub elapsed_time_seconds: Option<f64>,
 }
 
+/// `command_lifecycle` (J18, plan essais 4 et 5) : `command_uuid` = `uuid` du
+/// message envoyé sur stdin (ou tiré pour un message du mobile) ; `state` :
+/// `queued`, `started`, `completed`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CommandLifecycle {
+    #[serde(deserialize_with = "opt")]
+    pub command_uuid: Option<String>,
+    #[serde(deserialize_with = "opt")]
+    pub state: Option<String>,
+}
+
 /// `control_cancel_request` : le CLI retire l'une de ses requêtes.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -1082,6 +1135,46 @@ mod tests {
             panic!()
         };
         assert_eq!(e.rate_limit_info.unwrap().utilization(), Some(0.25));
+    }
+
+    #[test]
+    fn j18_bridge_state_command_lifecycle_and_origin() {
+        let l = r#"{"type":"system","subtype":"bridge_state","state":"connected","bridge_epoch":2,"session_id":"s"}"#;
+        let m = Inbound::from_line(l).unwrap();
+        assert_eq!(m, Inbound::from_value(&serde_json::from_str(l).unwrap()));
+        let Inbound::System(SystemMessage::BridgeState(b)) = &m else {
+            panic!("{m:?}")
+        };
+        assert_eq!(b.state.as_deref(), Some("connected"));
+        assert_eq!(b.bridge_epoch, Some(2));
+        assert!(m.unknown_kinds().is_empty());
+
+        let l = r#"{"type":"command_lifecycle","command_uuid":"u1","state":"started","session_id":"s"}"#;
+        let m = Inbound::from_line(l).unwrap();
+        assert_eq!(m, Inbound::from_value(&serde_json::from_str(l).unwrap()));
+        assert_eq!(
+            m,
+            Inbound::CommandLifecycle(CommandLifecycle {
+                command_uuid: Some("u1".into()),
+                state: Some("started".into())
+            })
+        );
+        assert!(m.unknown_kinds().is_empty());
+
+        let m = Inbound::from_value(&json!({"type":"system","subtype":"post_turn_summary"}));
+        assert_eq!(
+            m,
+            Inbound::System(SystemMessage::Ignored("post_turn_summary".into()))
+        );
+        assert!(m.unknown_kinds().is_empty());
+
+        let Inbound::User(u) = Inbound::from_value(
+            &json!({"type":"user","message":{"role":"user","content":"x"},"isReplay":true,"origin":{"kind":"human"},"uuid":"u2"}),
+        ) else {
+            panic!()
+        };
+        assert_eq!(u.is_replay, Some(true));
+        assert_eq!(u.origin.and_then(|o| o.kind).as_deref(), Some("human"));
     }
 
     #[test]

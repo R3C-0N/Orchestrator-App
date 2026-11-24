@@ -19,6 +19,12 @@ pub enum Outbound {
     /// `{"type":"user","message":{"role":"user","content":"…"}}` (spec 4.2).
     User {
         message: OutUserMessage,
+        /// J18 : `uuid` de premier niveau. Avec `--replay-user-messages`, le
+        /// CLI renvoie l'écho `isReplay` avec ce même `uuid` (et des
+        /// `command_lifecycle` de `command_uuid` égal) : l'app reconnaît ses
+        /// propres messages et distingue ceux tapés sur le mobile.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uuid: Option<String>,
     },
     ControlRequest {
         request_id: String,
@@ -47,13 +53,25 @@ impl Outbound {
     }
 }
 
-/// `{"type":"user","message":{"role":"user","content":"…"}}`
+/// `{"type":"user","message":{"role":"user","content":"…"}}` (forme des
+/// captures du pilote, sans `uuid`).
 pub fn user_message(text: &str) -> String {
+    user_line(text, None)
+}
+
+/// `{"type":"user","message":{…},"uuid":"…"}` : forme envoyée par l'app
+/// (J18, `Session::send_message`).
+pub fn user_message_with_uuid(text: &str, uuid: &str) -> String {
+    user_line(text, Some(uuid))
+}
+
+fn user_line(text: &str, uuid: Option<&str>) -> String {
     Outbound::User {
         message: OutUserMessage {
             role: "user",
             content: text.to_string(),
         },
+        uuid: uuid.map(str::to_string),
     }
     .to_line()
 }
@@ -206,6 +224,18 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&l).unwrap()["message"]["content"],
             "a\nb\r\n\u{2028}é"
+        );
+    }
+
+    #[test]
+    fn user_message_with_and_without_uuid() {
+        assert_eq!(
+            user_message("a"),
+            r#"{"type":"user","message":{"role":"user","content":"a"}}"#
+        );
+        assert_eq!(
+            user_message_with_uuid("a", "1111"),
+            r#"{"type":"user","message":{"role":"user","content":"a"},"uuid":"1111"}"#
         );
     }
 

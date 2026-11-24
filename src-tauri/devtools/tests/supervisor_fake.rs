@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orchestrator_lib::api::commands::{AppState, ImproveConversation, IMPROVE_TURN_END};
-use orchestrator_lib::api::events::{CoreEvent, EventBody, NoticeLevel, SessionState};
-use orchestrator_lib::api::types::{CoreError, SessionKey, SessionRole};
+use orchestrator_lib::api::events::{CoreEvent, EventBody, NoticeLevel, SessionState, UserOrigin};
+use orchestrator_lib::api::types::{
+    BridgeState, CoreError, RemoteControlRequest, SessionKey, SessionRole,
+};
 use orchestrator_lib::process::spawn::LaunchOptions;
 use orchestrator_lib::process::supervisor::{Session, SessionConfig, TurnWait};
 use orchestrator_lib::selfupdate::TurnEnd;
@@ -1484,4 +1486,337 @@ async fn improve_key_refuses_session_commands() {
     state.interrupt_improve_turn(&key).await.unwrap();
     assert_eq!(turn.await.unwrap(), Ok(TurnEnd::Interrupted));
     assert!(!alive(pid));
+}
+
+// ---------------------------------------------------------------------------
+// J18 : accès mobile (Remote Control) face au faux CLI
+
+/// `(state, session_url, bridge_session_id, error)` des événements `bridge`.
+type BridgeEv = (BridgeState, Option<String>, Option<String>, Option<String>);
+
+fn bridges(ev: &Events) -> Vec<BridgeEv> {
+    ev.bodies()
+        .into_iter()
+        .filter_map(|b| match b {
+            EventBody::Bridge {
+                state,
+                session_url,
+                bridge_session_id,
+                error,
+                ..
+            } => Some((state, session_url, bridge_session_id, error)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn bridge_states(ev: &Events) -> Vec<BridgeState> {
+    bridges(ev).into_iter().map(|b| b.0).collect()
+}
+
+fn rc_on(name: &str, reattach: Option<&str>) -> RemoteControlRequest {
+    RemoteControlRequest {
+        enabled: true,
+        name: Some(name.into()),
+        reattach_session_id: reattach.map(str::to_string),
+    }
+}
+
+fn rc_off() -> RemoteControlRequest {
+    RemoteControlRequest {
+        enabled: false,
+        name: None,
+        reattach_session_id: None,
+    }
+}
+
+fn ready_rc_available(ev: &Events) -> Option<bool> {
+    ev.bodies()
+        .into_iter()
+        .find_map(|b| match b {
+            EventBody::Ready {
+                remote_control_available,
+                ..
+            } => Some(remote_control_available),
+            _ => None,
+        })
+        .expect("ready")
+}
+
+fn is_bridge(state: BridgeState) -> impl Fn(&EventBody) -> bool {
+    move |b| matches!(b, EventBody::Bridge { state: s, .. } if *s == state)
+}
+
+/// Activation : `Connecting`, réponse (lien, `cse_…`), `Ready`, `Connected` ;
+/// coupure : `Off` ; aucun inconnu (`bridge_state`). Fin du processus pont
+/// actif : `Disconnected` avant `exited`.
+#[tokio::test]
+async fn remote_control_activation_then_cut() {
+    let (s, ev) = start_ok(&["--fake-rc", "ok"], fast()).await;
+    assert_eq!(ready_rc_available(&ev), Some(true));
+    let info = s
+        .remote_control(&rc_on("proj · titre", None))
+        .await
+        .unwrap();
+    let cse = info.bridge_session_id.clone().unwrap();
+    assert!(cse.starts_with("cse_fake"), "{info:?}");
+    assert!(info
+        .session_url
+        .as_deref()
+        .unwrap()
+        .starts_with("https://claude.ai/code/session_"));
+    assert_eq!(info.bridge_epoch, Some(1));
+    ev.wait_for(
+        "bridge connected",
+        Duration::from_secs(5),
+        is_bridge(BridgeState::Connected),
+    )
+    .await;
+    assert_eq!(
+        bridge_states(&ev),
+        vec![
+            BridgeState::Connecting,
+            BridgeState::Connecting,
+            BridgeState::Ready,
+            BridgeState::Connected
+        ]
+    );
+    let b = bridges(&ev);
+    assert_eq!(b[0].1, None, "pas encore de lien");
+    for e in &b[1..] {
+        assert_eq!(e.1, info.session_url, "lien gardé : {e:?}");
+        assert_eq!(e.2.as_deref(), Some(cse.as_str()));
+        assert_eq!(e.3, None);
+    }
+
+    let off = s.remote_control(&rc_off()).await.unwrap();
+    assert_eq!(off, Default::default(), "coupure : réponse vide");
+    ev.wait_for(
+        "bridge off",
+        Duration::from_secs(5),
+        is_bridge(BridgeState::Off),
+    )
+    .await;
+    assert_eq!(s.unknown_count(), 0, "bridge_state n'est pas un inconnu");
+
+    // Réactivation puis arrêt : le pont meurt avec le processus.
+    s.remote_control(&rc_on("proj · titre", Some(&cse)))
+        .await
+        .unwrap();
+    ev.wait_for("bridge connected (2)", Duration::from_secs(5), |b| {
+        matches!(b, EventBody::Bridge { state: BridgeState::Connected, bridge_session_id: Some(id), .. } if *id == cse)
+    })
+    .await;
+    s.stop().await;
+    ev.wait_for("exited", Duration::from_secs(5), is_exited)
+        .await;
+    let bodies = ev.bodies();
+    let disc = bodies
+        .iter()
+        .rposition(is_bridge(BridgeState::Disconnected))
+        .expect("Disconnected à la fin du processus");
+    let exited = bodies.iter().position(is_exited).unwrap();
+    assert!(disc < exited);
+    // Après la fin : refusé sans événement.
+    assert_eq!(
+        s.remote_control(&rc_on("x", None)).await,
+        Err(CoreError::NotRunning)
+    );
+}
+
+/// Reconnexion (plan J18, essai 3) : le `reattach_session_id` envoyé revient
+/// comme `bridge_session_id`, même lien.
+#[tokio::test]
+async fn remote_control_reattach_keeps_the_bridge_session() {
+    let (s, ev) = start_ok(&[], fast()).await;
+    let info = s
+        .remote_control(&rc_on("p · t", Some("cse_abc123")))
+        .await
+        .unwrap();
+    assert_eq!(info.bridge_session_id.as_deref(), Some("cse_abc123"));
+    assert_eq!(
+        info.session_url.as_deref(),
+        Some("https://claude.ai/code/session_abc123")
+    );
+    ev.wait_for(
+        "bridge connected",
+        Duration::from_secs(5),
+        is_bridge(BridgeState::Connected),
+    )
+    .await;
+    s.stop().await;
+}
+
+/// Refus du CLI : `Rejected` avec le texte du CLI, `bridge` `Failed` + `error`.
+#[tokio::test]
+async fn remote_control_refused_gives_failed_with_the_cli_text() {
+    let (s, ev) = start_ok(&["--fake-rc", "refuse"], fast()).await;
+    let err = s.remote_control(&rc_on("p · t", None)).await.unwrap_err();
+    let CoreError::Rejected(msg) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(msg.contains("inside a remote session"), "{msg}");
+    ev.wait_for(
+        "failed",
+        Duration::from_secs(5),
+        is_bridge(BridgeState::Failed),
+    )
+    .await;
+    let b = bridges(&ev);
+    assert_eq!(b.last().unwrap().3.as_deref(), Some(msg.as_str()));
+    assert_eq!(
+        bridge_states(&ev),
+        vec![BridgeState::Connecting, BridgeState::Failed]
+    );
+    s.stop().await;
+}
+
+/// `remote_control_available:false` lu dans `initialize` ; activation refusée.
+#[tokio::test]
+async fn remote_control_unavailable_flag_is_read() {
+    let (s, ev) = start_ok(&["--fake-rc-unavailable"], fast()).await;
+    assert_eq!(ready_rc_available(&ev), Some(false));
+    assert!(matches!(
+        s.remote_control(&rc_on("p · t", None)).await,
+        Err(CoreError::Rejected(_))
+    ));
+    s.stop().await;
+}
+
+/// Réponse en 6 s : plus que `CONTROL_TIMEOUT` (5 s), acceptée avec
+/// `REMOTE_CONTROL_TIMEOUT` (30 s).
+#[tokio::test]
+async fn slow_remote_control_succeeds_within_its_own_timeout() {
+    let (s, ev) = start_ok(&["--fake-rc", "slow"], fast()).await;
+    let t0 = Instant::now();
+    let info = s.remote_control(&rc_on("p · t", None)).await.unwrap();
+    let took = t0.elapsed();
+    assert!(took > Duration::from_secs(5), "{took:?}");
+    assert!(info.bridge_session_id.is_some());
+    assert!(!bridge_states(&ev).contains(&BridgeState::Failed));
+    s.stop().await;
+}
+
+/// Délai dépassé : `Timeout` et `bridge` `Failed`, puis la réponse tardive
+/// produit encore l'état du pont (lien, `Connected`).
+#[tokio::test]
+async fn late_remote_control_answer_still_updates_the_bridge() {
+    let config = SessionConfig {
+        remote_control_timeout: Duration::from_secs(1),
+        ..fast()
+    };
+    let (s, ev) = start_ok(&["--fake-rc", "slow"], config).await;
+    let err = s.remote_control(&rc_on("p · t", None)).await.unwrap_err();
+    assert!(matches!(err, CoreError::Timeout(_)), "{err:?}");
+    ev.wait_for(
+        "failed",
+        Duration::from_secs(2),
+        is_bridge(BridgeState::Failed),
+    )
+    .await;
+    assert!(bridges(&ev).last().unwrap().3.is_some(), "raison du délai");
+    ev.wait_for(
+        "connected après la réponse tardive",
+        Duration::from_secs(10),
+        is_bridge(BridgeState::Connected),
+    )
+    .await;
+    let b = bridges(&ev);
+    assert!(b.last().unwrap().1.is_some(), "lien connu : {b:?}");
+    s.stop().await;
+}
+
+/// Message tapé sur le mobile (faux CLI) : affiché une fois, `Remote`,
+/// session « en cours » puis au repos au `result` ; un message tapé dans
+/// l'app ne s'affiche qu'une fois (`Typed`, écho `Replay`) ;
+/// `command_lifecycle` et `post_turn_summary` ne sont pas des inconnus.
+#[tokio::test]
+async fn remote_message_is_shown_once_and_turn_ends_idle() {
+    let (s, ev) = start_ok(
+        &[
+            "--fake-rc",
+            "ok",
+            "--fake-remote-message",
+            "depuis le mobile",
+        ],
+        fast(),
+    )
+    .await;
+    s.remote_control(&rc_on("p · t", None)).await.unwrap();
+    ev.wait_for(
+        "turn_result du mobile",
+        Duration::from_secs(10),
+        is_turn_result,
+    )
+    .await;
+    s.send_message("depuis l'app").unwrap();
+    let start = Instant::now();
+    while ev.bodies().iter().filter(|b| is_turn_result(b)).count() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10), "tour de l'app");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Laisser passer les lignes qui suivent le `result`.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let users: Vec<(String, UserOrigin, Option<String>)> = ev
+        .bodies()
+        .into_iter()
+        .filter_map(|b| match b {
+            EventBody::UserMessage {
+                text, origin, uuid, ..
+            } => Some((text, origin, uuid)),
+            _ => None,
+        })
+        .collect();
+    println!("messages : {users:?}");
+    let shown = |t: &str| {
+        users
+            .iter()
+            .filter(|(x, o, _)| x == t && *o != UserOrigin::Replay)
+            .map(|(_, o, _)| *o)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown("depuis le mobile"), vec![UserOrigin::Remote]);
+    assert_eq!(shown("depuis l'app"), vec![UserOrigin::Typed]);
+    // L'écho de l'app porte le `uuid` du message `Typed`.
+    let typed_uuid = users
+        .iter()
+        .find(|u| u.1 == UserOrigin::Typed)
+        .and_then(|u| u.2.clone())
+        .expect("uuid du message envoyé");
+    assert!(users
+        .iter()
+        .any(|u| u.1 == UserOrigin::Replay && u.2.as_deref() == Some(typed_uuid.as_str())));
+
+    // Tour du mobile : Requesting avant l'écho, Idle au `result`.
+    let bodies = ev.bodies();
+    let remote = bodies
+        .iter()
+        .position(|b| {
+            matches!(
+                b,
+                EventBody::UserMessage {
+                    origin: UserOrigin::Remote,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let first_result = bodies.iter().position(is_turn_result).unwrap();
+    assert!(remote < first_result);
+    let state_of = |b: &EventBody| match b {
+        EventBody::Status { state } => Some(*state),
+        _ => None,
+    };
+    assert_eq!(
+        bodies[..remote].iter().filter_map(state_of).next_back(),
+        Some(SessionState::Requesting),
+        "command_lifecycle started : en cours avant l'écho"
+    );
+    assert_eq!(
+        bodies[first_result..].iter().find_map(state_of),
+        Some(SessionState::Idle)
+    );
+    assert_eq!(s.state(), Some(SessionState::Idle));
+    assert_eq!(s.unknown_count(), 0);
+    s.stop().await;
 }

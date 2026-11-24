@@ -22,8 +22,21 @@
 //!   (`Inbound::unknown_kinds` : type, sous-type `system/*`, événement de
 //!   flux, delta, bloc, requête de contrôle) est compté dans `unknown_count`
 //!   et par nom dans `unknown_kinds` ; aucune notice.
+//! - **Accès mobile** (J18) : les `request_id` de `remote_control` sont gardés
+//!   (comme ceux d'`initialize`) : la réponse produit `bridge` même arrivée
+//!   après le délai du superviseur. `system/bridge_state` produit `bridge`
+//!   (`Ready`, `Connected`, sinon `Disconnected`). Les messages envoyés par
+//!   l'app portent un `uuid` (128 derniers gardés) : un écho `isReplay` de
+//!   ce `uuid` est `Replay` (ignoré par l'interface) ; un écho `isReplay`
+//!   d'un `uuid` inconnu, marqué `origin.kind = "human"` ou annoncé par un
+//!   `command_lifecycle` d'un `command_uuid` inconnu, est `Remote` (tapé sur
+//!   claude.ai/code) et fait passer la session en `Requesting` hors tour ;
+//!   tout autre écho reste `Replay` (sortie d'une commande locale `t5`,
+//!   message envoyé sans `uuid` `t1`). `command_lifecycle` `started` d'un
+//!   `command_uuid` inconnu passe aussi en `Requesting` (le tour du mobile
+//!   commence avant l'écho).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -33,14 +46,16 @@ use crate::api::events::{
     ModelInfo, MsgKey, NoticeLevel, QuestionCloseReason, ResultPart, SessionState, ThreadId,
     UserOrigin,
 };
+use crate::api::types::BridgeState;
 use crate::process::locate::EXPECTED_CLAUDE_VERSION;
 use crate::protocol::control::{
     InControlRequest, InControlRequestBody, InControlResponse, InitializeResponse,
+    RemoteControlResponse,
 };
 use crate::protocol::inbound::{
-    AssistantMessage, ContentBlock, Delta, Inbound, RateLimitEvent, ResultMessage,
-    ResultPart as InPart, StreamEventKind, StreamEventMessage, SystemMessage, ToolResultContent,
-    UserContent, UserMessage,
+    AssistantMessage, BridgeStateMessage, CommandLifecycle, ContentBlock, Delta, Inbound,
+    RateLimitEvent, ResultMessage, ResultPart as InPart, StreamEventKind, StreamEventMessage,
+    SystemMessage, ToolResultContent, UserContent, UserMessage,
 };
 use crate::protocol::outbound;
 
@@ -50,6 +65,27 @@ use super::threads::{thread_of, BlockCounters};
 pub use super::pending::{parse_questions, CAP_UNANSWERED};
 
 pub const INTERRUPTED_TEXT: &str = "[Request interrupted by user]";
+
+/// `uuid` des messages envoyés (et `command_uuid` étrangers) gardés.
+pub const KEEP_UUIDS: usize = 128;
+/// Textes envoyés sans `uuid` (rejeu des captures du pilote) gardés.
+const KEEP_TEXTS: usize = 16;
+
+/// Dernier état connu du pont Remote Control (J18).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BridgeView {
+    pub state: Option<BridgeState>,
+    pub session_url: Option<String>,
+    pub bridge_session_id: Option<String>,
+    pub epoch: Option<u64>,
+}
+
+fn push_bounded(q: &mut VecDeque<String>, v: String, cap: usize) {
+    if q.len() == cap {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -89,6 +125,18 @@ pub struct Reducer {
     pub history: bool,
     /// Heure de la ligne en cours (ms depuis l'epoch).
     now: u64,
+    /// J18 : `uuid` des messages envoyés par l'app ([`KEEP_UUIDS`] derniers).
+    sent_uuids: VecDeque<String>,
+    /// J18 : textes envoyés sans `uuid` (rejeu des captures), reconnus à
+    /// l'écho par leur texte.
+    sent_texts: VecDeque<String>,
+    /// J18 : `command_uuid` de `command_lifecycle` qui ne sont pas à nous
+    /// (messages du mobile).
+    foreign_commands: VecDeque<String>,
+    /// J18 : `request_id` de nos `remote_control` -> `enabled`.
+    remote_control_ids: HashMap<String, bool>,
+    /// J18 : état du pont.
+    bridge: BridgeView,
 }
 
 /// Heure système en ms depuis l'epoch.
@@ -164,18 +212,213 @@ impl Reducer {
     /// Message tapé par l'utilisateur et écrit sur stdin : `user_message`
     /// `Typed` puis `status` `Requesting` (ce que fait `send_message`).
     pub fn user_sent(&mut self, text: &str) -> Vec<Action> {
+        self.user_sent_with_uuid(text, None)
+    }
+
+    /// Comme [`Reducer::user_sent`], pour un message envoyé avec un `uuid`
+    /// de premier niveau (J18) : son écho `isReplay` sera reconnu comme le
+    /// nôtre (`Replay`). Sans `uuid`, l'écho est reconnu par son texte.
+    pub fn user_sent_with_uuid(&mut self, text: &str, uuid: Option<&str>) -> Vec<Action> {
         // Rien après `Exited` (relecture J6, N6).
         if self.state == Some(SessionState::Exited) {
             return vec![];
         }
+        match uuid {
+            Some(u) => push_bounded(&mut self.sent_uuids, u.to_string(), KEEP_UUIDS),
+            None => push_bounded(&mut self.sent_texts, text.to_string(), KEEP_TEXTS),
+        }
         let mut out = vec![Action::Emit(EventBody::UserMessage {
             thread: ThreadId::main(),
-            uuid: None,
+            uuid: uuid.map(str::to_string),
             text: text.to_string(),
             origin: UserOrigin::Typed,
         })];
         self.set_state(SessionState::Requesting, &mut out);
         out
+    }
+
+    /// Dernier état connu du pont Remote Control (J18).
+    pub fn bridge(&self) -> &BridgeView {
+        &self.bridge
+    }
+
+    /// Déclare une requête `remote_control` envoyée par nous (J18) : sa
+    /// réponse produira `bridge`, même après le délai. L'activation émet
+    /// `bridge` `Connecting` tout de suite. Rien après `Exited`.
+    pub fn expect_remote_control(
+        &mut self,
+        request_id: &str,
+        enabled: bool,
+        out: &mut Vec<Action>,
+    ) {
+        if self.state == Some(SessionState::Exited) {
+            return;
+        }
+        self.remote_control_ids
+            .insert(request_id.to_string(), enabled);
+        if enabled {
+            self.bridge = BridgeView {
+                state: Some(BridgeState::Connecting),
+                ..BridgeView::default()
+            };
+            self.emit_bridge(None, out);
+        }
+    }
+
+    /// Pas de réponse à `remote_control` dans le délai : `bridge` `Failed`
+    /// avec `error`. La requête reste attendue : une réponse tardive
+    /// produira encore `bridge`. Rien si la réponse est déjà arrivée.
+    pub fn remote_control_timed_out(
+        &mut self,
+        request_id: &str,
+        error: &str,
+        out: &mut Vec<Action>,
+    ) {
+        if self.state == Some(SessionState::Exited)
+            || !self.remote_control_ids.contains_key(request_id)
+        {
+            return;
+        }
+        self.bridge.state = Some(BridgeState::Failed);
+        self.emit_bridge(Some(error.to_string()), out);
+    }
+
+    /// Requête `remote_control` qui n'a pas pu partir (stdin fermé) : elle
+    /// n'est plus attendue ; l'activation passe en `Failed`.
+    pub fn remote_control_not_sent(
+        &mut self,
+        request_id: &str,
+        error: &str,
+        out: &mut Vec<Action>,
+    ) {
+        if self.remote_control_ids.remove(request_id) == Some(true)
+            && self.state != Some(SessionState::Exited)
+        {
+            self.bridge.state = Some(BridgeState::Failed);
+            self.emit_bridge(Some(error.to_string()), out);
+        }
+    }
+
+    fn emit_bridge(&self, error: Option<String>, out: &mut Vec<Action>) {
+        let Some(state) = self.bridge.state else {
+            return;
+        };
+        out.push(Action::Emit(EventBody::Bridge {
+            state,
+            session_url: self.bridge.session_url.clone(),
+            bridge_session_id: self.bridge.bridge_session_id.clone(),
+            epoch: self.bridge.epoch,
+            error,
+        }));
+    }
+
+    /// Réponse à l'une de nos requêtes `remote_control`.
+    fn on_remote_control_response(
+        &mut self,
+        enabled: bool,
+        result: &Result<Value, String>,
+        out: &mut Vec<Action>,
+    ) {
+        match (enabled, result) {
+            (true, Ok(v)) => {
+                let r = RemoteControlResponse::from_value(v);
+                self.bridge.session_url = r.session_url.or(self.bridge.session_url.take());
+                self.bridge.bridge_session_id =
+                    r.bridge_session_id.or(self.bridge.bridge_session_id.take());
+                self.bridge.epoch = r.bridge_epoch.or(self.bridge.epoch);
+                // `bridge_state` peut être déjà arrivé (`Ready`, `Connected`).
+                if !matches!(
+                    self.bridge.state,
+                    Some(BridgeState::Ready | BridgeState::Connected)
+                ) {
+                    self.bridge.state = Some(BridgeState::Connecting);
+                }
+                self.emit_bridge(None, out);
+            }
+            (true, Err(e)) => {
+                self.bridge.state = Some(BridgeState::Failed);
+                self.emit_bridge(Some(e.clone()), out);
+            }
+            // Coupure acceptée : la session reste listée sur claude.ai,
+            // « déconnectée » (plan J18, essai 2).
+            (false, Ok(_)) => {
+                self.bridge = BridgeView {
+                    state: Some(BridgeState::Off),
+                    ..BridgeView::default()
+                };
+                self.emit_bridge(None, out);
+            }
+            // Coupure refusée : l'état ne change pas, l'erreur est jointe.
+            (false, Err(e)) => {
+                if self.bridge.state.is_none() {
+                    self.bridge.state = Some(BridgeState::Off);
+                }
+                self.emit_bridge(Some(e.clone()), out);
+            }
+        }
+    }
+
+    fn on_bridge_state(&mut self, b: &BridgeStateMessage, out: &mut Vec<Action>) {
+        let state = match b.state.as_deref() {
+            Some("ready") => BridgeState::Ready,
+            Some("connected") => BridgeState::Connected,
+            _ => BridgeState::Disconnected,
+        };
+        self.bridge.state = Some(state);
+        if b.bridge_epoch.is_some() {
+            self.bridge.epoch = b.bridge_epoch;
+        }
+        let error = match state {
+            BridgeState::Disconnected => b
+                .error
+                .clone()
+                .or_else(|| b.reason.clone())
+                .or_else(|| b.state.as_ref().map(|s| format!("bridge_state {s}"))),
+            _ => None,
+        };
+        self.emit_bridge(error, out);
+    }
+
+    fn on_command_lifecycle(&mut self, c: &CommandLifecycle, out: &mut Vec<Action>) {
+        let Some(id) = &c.command_uuid else { return };
+        if self.sent_uuids.contains(id) {
+            return;
+        }
+        let state = c.state.as_deref();
+        if matches!(state, Some("queued" | "started")) && !self.foreign_commands.contains(id) {
+            push_bounded(&mut self.foreign_commands, id.clone(), KEEP_UUIDS);
+        }
+        // Tour lancé depuis le mobile : il commence avant l'écho du message.
+        if state == Some("started") && !self.in_turn() {
+            self.set_state(SessionState::Requesting, out);
+        }
+    }
+
+    /// Origine d'un écho `isReplay` du fil principal (voir l'en-tête).
+    fn replay_origin(&mut self, m: &UserMessage, text: &str) -> UserOrigin {
+        if let Some(u) = &m.uuid {
+            if self.sent_uuids.contains(u) {
+                return UserOrigin::Replay;
+            }
+        }
+        if let Some(pos) = self.sent_texts.iter().position(|t| t == text) {
+            self.sent_texts.remove(pos);
+            return UserOrigin::Replay;
+        }
+        let human = m
+            .origin
+            .as_ref()
+            .and_then(|o| o.kind.as_deref())
+            .is_some_and(|k| k == "human");
+        let announced = m
+            .uuid
+            .as_ref()
+            .is_some_and(|u| self.foreign_commands.contains(u));
+        if human || announced {
+            UserOrigin::Remote
+        } else {
+            UserOrigin::Replay
+        }
     }
 
     /// Ferme une question en attente (réponse envoyée, `Answered` ou
@@ -224,6 +467,16 @@ impl Reducer {
         self.question_tools.clear();
         for a in self.agents.stop_unfinished(t) {
             out.push(Action::Emit(EventBody::Agent(a)));
+        }
+        // J18 : le pont meurt avec le processus (la session claude.ai reste,
+        // « déconnectée » : `keep_session_on_exit`).
+        self.remote_control_ids.clear();
+        if matches!(
+            self.bridge.state,
+            Some(BridgeState::Connecting | BridgeState::Ready | BridgeState::Connected)
+        ) {
+            self.bridge.state = Some(BridgeState::Disconnected);
+            self.emit_bridge(None, &mut out);
         }
         out.push(Action::Emit(EventBody::Exited {
             code,
@@ -290,6 +543,7 @@ impl Reducer {
             Inbound::ToolProgress(p) => {
                 emit_agent(&mut out, self.agents.on_tool_progress(p));
             }
+            Inbound::CommandLifecycle(c) => self.on_command_lifecycle(c, &mut out),
             // Types de `sdk.d.ts` connus et sans effet ; inconnus déjà comptés.
             Inbound::Ignored(_) | Inbound::Unknown(_) => {}
         }
@@ -347,6 +601,7 @@ impl Reducer {
                     out.push(Action::Emit(EventBody::Agent(a)));
                 }
             }
+            SystemMessage::BridgeState(b) => self.on_bridge_state(b, out),
             // Connus et sans effet : hook_*, thinking_tokens, sous-types ignorés.
             SystemMessage::Hook(_)
             | SystemMessage::ThinkingTokens(_)
@@ -506,6 +761,8 @@ impl Reducer {
             UserOrigin::Interrupted
         } else if self.history {
             UserOrigin::History
+        } else if m.is_replay == Some(true) && thread == ThreadId::main() {
+            self.replay_origin(m, &text)
         } else {
             UserOrigin::Replay
         };
@@ -515,6 +772,10 @@ impl Reducer {
             text,
             origin,
         }));
+        // Message du mobile hors tour : la session passe « en cours ».
+        if origin == UserOrigin::Remote && !self.in_turn() {
+            self.set_state(SessionState::Requesting, out);
+        }
     }
 
     fn on_result(&mut self, r: &ResultMessage, out: &mut Vec<Action>) {
@@ -635,6 +896,9 @@ impl Reducer {
                 self.set_state(SessionState::Idle, out);
             }
         }
+        if let Some(enabled) = self.remote_control_ids.remove(&request_id) {
+            self.on_remote_control_response(enabled, &result, out);
+        }
         out.push(Action::Resolve { request_id, result });
     }
 }
@@ -698,7 +962,6 @@ pub fn ready_from_initialize(resp: &Value) -> EventBody {
             })
             .collect(),
         permission_mode: r.current_permission_mode,
-        // J18 : lu dans la réponse à `initialize` à l'étape A.
-        remote_control_available: None,
+        remote_control_available: r.remote_control_available,
     }
 }

@@ -17,10 +17,10 @@ use orchestrator_lib::protocol::outbound;
 use orchestrator_lib::state::reducer::{Action, Reducer};
 use serde_json::{Map, Value};
 
-/// Captures attendues : t1, t3 à t18 (il n'y a pas de t2).
+/// Captures attendues : t1, t3 à t19 (il n'y a pas de t2).
 const FIXTURES: &[&str] = &[
     "t1", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15",
-    "t16", "t17", "t18",
+    "t16", "t17", "t18", "t19",
 ];
 
 /// Types inconnus tolérés au rejeu : aucun. Tout ce que les captures
@@ -386,13 +386,156 @@ fn user_messages_match_driver_bytes() {
             let v: Value = serde_json::from_str(&l).unwrap();
             if v["type"] == "user" {
                 let text = v["message"]["content"].as_str().unwrap();
-                assert_eq!(outbound::user_message(text), l, "{name}");
+                // J18 (`t19`) : forme de l'app, `uuid` de premier niveau.
+                let ours = match v["uuid"].as_str() {
+                    Some(u) => outbound::user_message_with_uuid(text, u),
+                    None => outbound::user_message(text),
+                };
+                assert_eq!(ours, l, "{name}");
                 n += 1;
             }
         }
     }
     println!("{n} messages utilisateur identiques à l'octet près");
-    assert!(n >= 1000 + 11);
+    assert!(n >= 1000 + 12);
+}
+
+/// Rejoue `t19` comme le superviseur : lignes du CLI, et `>>>` du message
+/// traduites en `user_sent_with_uuid` (`uuid` connu) si `known`.
+fn replay_t19(known: bool) -> (Reducer, Vec<Action>) {
+    let mut r = Reducer::new();
+    r.expect_initialize("init-1");
+    let mut all = Vec::new();
+    for line in raw_lines("t19.jsonl") {
+        match classify(&line) {
+            FixtureLine::Cli(l) => all.extend(r.handle(&serde_json::from_str(l).unwrap())),
+            FixtureLine::Sent(l) if known => {
+                let v: Value = serde_json::from_str(l).unwrap();
+                if v["type"] == "user" {
+                    all.extend(r.user_sent_with_uuid(
+                        v["message"]["content"].as_str().unwrap(),
+                        v["uuid"].as_str(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    (r, all)
+}
+
+fn user_origins(actions: &[Action]) -> Vec<orchestrator_lib::api::events::UserOrigin> {
+    emitted(actions)
+        .iter()
+        .filter_map(|b| match b {
+            EventBody::UserMessage { origin, .. } => Some(*origin),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `t19` (J18, capturée avec les arguments de l'app et un message à `uuid`) :
+/// `command_lifecycle` `queued`/`started`/`completed` du même `uuid` et écho
+/// `isReplay` du même `uuid`, sans `origin`. Uuid connu : `Typed` puis
+/// `Replay`, rien d'inconnu ; drapeau `remote_control_available` lu.
+#[test]
+fn t19_echo_of_our_uuid_is_replay_and_lifecycle_is_known() {
+    use orchestrator_lib::api::events::{SessionState, UserOrigin};
+    let (cli, sent) = load("t19.jsonl");
+    let sent_uuid = sent
+        .iter()
+        .find(|v| v["type"] == "user")
+        .and_then(|v| v["uuid"].as_str())
+        .expect("message envoyé avec uuid")
+        .to_string();
+    let lifecycle: Vec<(&str, &str)> = cli
+        .iter()
+        .filter(|v| v["type"] == "command_lifecycle")
+        .map(|v| {
+            (
+                v["command_uuid"].as_str().unwrap(),
+                v["state"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lifecycle,
+        vec![
+            (sent_uuid.as_str(), "queued"),
+            (sent_uuid.as_str(), "started"),
+            (sent_uuid.as_str(), "completed")
+        ]
+    );
+    let echo = cli
+        .iter()
+        .find(|v| v["type"] == "user" && v["isReplay"] == true)
+        .expect("écho");
+    assert_eq!(echo["uuid"], sent_uuid.as_str());
+    assert!(echo.get("origin").is_none());
+
+    let (r, actions) = replay_t19(true);
+    assert_eq!(r.unknown_count, 0, "{:?}", r.unknown_kinds);
+    assert_eq!(
+        user_origins(&actions),
+        vec![UserOrigin::Typed, UserOrigin::Replay]
+    );
+    assert!(emitted(&actions).iter().any(|b| matches!(
+        b,
+        EventBody::Ready {
+            remote_control_available: Some(true),
+            ..
+        }
+    )));
+    assert_eq!(
+        r.state,
+        Some(SessionState::Idle),
+        "au repos après le result"
+    );
+}
+
+/// Même flux sans que l'app connaisse le `uuid` (message parti d'ailleurs,
+/// comme un message du mobile) : `command_lifecycle` `started` passe la
+/// session en `Requesting`, l'écho est `Remote`, et le `result` ramène au
+/// repos.
+#[test]
+fn t19_unknown_uuid_is_remote_and_turn_returns_idle() {
+    use orchestrator_lib::api::events::{SessionState, UserOrigin};
+    let (r, actions) = replay_t19(false);
+    assert_eq!(r.unknown_count, 0);
+    assert_eq!(user_origins(&actions), vec![UserOrigin::Remote]);
+    let ev = emitted(&actions);
+    let states: Vec<SessionState> = ev
+        .iter()
+        .filter_map(|b| match b {
+            EventBody::Status { state } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    let remote = ev
+        .iter()
+        .position(|b| {
+            matches!(
+                b,
+                EventBody::UserMessage {
+                    origin: UserOrigin::Remote,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let requesting = ev
+        .iter()
+        .position(|b| {
+            matches!(
+                b,
+                EventBody::Status {
+                    state: SessionState::Requesting
+                }
+            )
+        })
+        .unwrap();
+    assert!(requesting < remote, "en cours avant l'écho : {states:?}");
+    assert_eq!(states.last(), Some(&SessionState::Idle));
 }
 
 #[test]

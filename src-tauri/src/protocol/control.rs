@@ -176,6 +176,10 @@ pub struct InitializeResponse {
     pub session_state: Option<String>,
     #[serde(deserialize_with = "opt")]
     pub pid: Option<u64>,
+    /// J18 : le pont Remote Control est utilisable (compte claude.ai, CLI
+    /// assez récent). Absent : inconnu (`t11` : `true`).
+    #[serde(deserialize_with = "opt")]
+    pub remote_control_available: Option<bool>,
 }
 
 impl InitializeResponse {
@@ -243,6 +247,30 @@ fn queued<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Erro
     })
 }
 
+/// Réponse à `remote_control` (J18, plan essai 1) : `{session_url,
+/// connect_url, environment_id, bridge_epoch, bridge_session_id}` à
+/// l'activation, objet vide à la coupure.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct RemoteControlResponse {
+    #[serde(deserialize_with = "opt")]
+    pub session_url: Option<String>,
+    #[serde(deserialize_with = "opt")]
+    pub connect_url: Option<String>,
+    #[serde(deserialize_with = "opt")]
+    pub environment_id: Option<String>,
+    #[serde(deserialize_with = "opt")]
+    pub bridge_session_id: Option<String>,
+    #[serde(deserialize_with = "opt")]
+    pub bridge_epoch: Option<u64>,
+}
+
+impl RemoteControlResponse {
+    pub fn from_value(v: &Value) -> RemoteControlResponse {
+        from_value(v)
+    }
+}
+
 /// Réponse à `set_model` (`t5`) : modèle résolu.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -272,6 +300,18 @@ pub enum OutControlRequest {
     StopTask {
         task_id: String,
     },
+    /// J18, non documentée (plan J18, essais 1 à 3). Activation :
+    /// `keep_session_on_exit: true` toujours, `name` et `reattach_session_id`
+    /// seulement s'ils sont donnés ; coupure : `{enabled: false}` seul.
+    RemoteControl {
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        keep_session_on_exit: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reattach_session_id: Option<String>,
+    },
     /// Sous-type quelconque avec ses champs (ordre conservé).
     #[serde(untagged)]
     Raw(Map<String, Value>),
@@ -284,6 +324,29 @@ impl OutControlRequest {
         m.insert("subtype".into(), Value::String(subtype.into()));
         m.extend(extra);
         OutControlRequest::Raw(m)
+    }
+
+    /// `remote_control` (J18) depuis la requête de l'interface.
+    pub fn remote_control(
+        enabled: bool,
+        name: Option<&str>,
+        reattach_session_id: Option<&str>,
+    ) -> OutControlRequest {
+        if enabled {
+            OutControlRequest::RemoteControl {
+                enabled: true,
+                name: name.map(str::to_string),
+                keep_session_on_exit: Some(true),
+                reattach_session_id: reattach_session_id.map(str::to_string),
+            }
+        } else {
+            OutControlRequest::RemoteControl {
+                enabled: false,
+                name: None,
+                keep_session_on_exit: None,
+                reattach_session_id: None,
+            }
+        }
     }
 }
 
@@ -355,6 +418,48 @@ mod tests {
         assert_eq!(
             s(&OutControlRequest::raw("interrupt", extra)),
             r#"{"subtype":"interrupt","cancel_queued":true}"#
+        );
+    }
+
+    #[test]
+    fn remote_control_request_and_response() {
+        let s = |r: &OutControlRequest| serde_json::to_string(r).unwrap();
+        assert_eq!(
+            s(&OutControlRequest::remote_control(
+                true,
+                Some("proj · titre"),
+                Some("cse_1")
+            )),
+            r#"{"subtype":"remote_control","enabled":true,"name":"proj · titre","keep_session_on_exit":true,"reattach_session_id":"cse_1"}"#
+        );
+        assert_eq!(
+            s(&OutControlRequest::remote_control(true, None, None)),
+            r#"{"subtype":"remote_control","enabled":true,"keep_session_on_exit":true}"#
+        );
+        assert_eq!(
+            s(&OutControlRequest::remote_control(
+                false,
+                Some("n"),
+                Some("cse_1")
+            )),
+            r#"{"subtype":"remote_control","enabled":false}"#
+        );
+        let r = RemoteControlResponse::from_value(&json!({
+            "session_url": "https://claude.ai/code/session_x",
+            "connect_url": "https://claude.ai/code?environment=",
+            "environment_id": "", "bridge_epoch": 1, "bridge_session_id": "cse_x"}));
+        assert_eq!(r.bridge_session_id.as_deref(), Some("cse_x"));
+        assert_eq!(r.bridge_epoch, Some(1));
+        assert_eq!(r.environment_id.as_deref(), Some(""));
+        assert_eq!(
+            RemoteControlResponse::from_value(&Value::Null),
+            RemoteControlResponse::default()
+        );
+        let i = InitializeResponse::from_value(&json!({"remote_control_available": true}));
+        assert_eq!(i.remote_control_available, Some(true));
+        assert_eq!(
+            InitializeResponse::from_value(&json!({})).remote_control_available,
+            None
         );
     }
 
