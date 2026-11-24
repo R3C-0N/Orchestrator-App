@@ -1013,6 +1013,115 @@ fn foreign_command_lifecycle_starts_a_turn() {
     assert_eq!(r.unknown_count, 0, "{:?}", r.unknown_kinds);
 }
 
+fn lifecycle(id: &str, state: &str) -> Value {
+    json!({"type":"command_lifecycle","command_uuid":id,"state":state})
+}
+
+/// Commande du mobile sans tour (commande locale, aucun `result`) : `started`
+/// passe en `Requesting`, `completed` ramène au repos (redémarrage J17,
+/// bascule J14).
+#[test]
+fn foreign_command_without_result_returns_idle_on_completed() {
+    let mut r = Reducer::new();
+    let mut out = Vec::new();
+    r.set_state(SessionState::Idle, &mut out);
+    r.handle_at(&lifecycle("c1", "queued"), 1);
+    assert!(r.has_foreign_pending());
+    r.handle_at(&lifecycle("c1", "started"), 2);
+    assert_eq!(r.state, Some(SessionState::Requesting));
+    let a = r.handle_at(&lifecycle("c1", "completed"), 3);
+    assert_eq!(
+        emitted(&a),
+        vec![EventBody::Status {
+            state: SessionState::Idle
+        }]
+    );
+    assert!(!r.has_foreign_pending());
+
+    // Un message de l'app envoyé entre-temps : le `completed` étranger ne
+    // termine pas son tour.
+    r.handle_at(&lifecycle("c2", "started"), 4);
+    r.user_sent_with_uuid("de l'app", Some("u-app"));
+    r.handle_at(&lifecycle("c2", "completed"), 5);
+    assert_eq!(r.state, Some(SessionState::Requesting));
+    // Un tour du mobile qui streame : seul le `result` le termine.
+    r.handle_at(&json!({"type":"result","subtype":"success"}), 6);
+    r.handle_at(&lifecycle("c3", "started"), 7);
+    r.handle_at(
+        &json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m"}}}),
+        8,
+    );
+    r.handle_at(&lifecycle("c3", "completed"), 9);
+    assert_eq!(r.state, Some(SessionState::Streaming));
+    r.handle_at(&json!({"type":"result","subtype":"success"}), 10);
+    assert_eq!(r.state, Some(SessionState::Idle));
+}
+
+/// Commande du mobile en file après un `result` : la session n'est pas au
+/// repos (`has_foreign_pending`, lu par `Session::is_idle`) jusqu'à son
+/// `completed` ; la fin du processus vide la file.
+#[test]
+fn queued_foreign_command_keeps_the_session_busy() {
+    let mut r = Reducer::new();
+    let mut out = Vec::new();
+    r.set_state(SessionState::Idle, &mut out);
+    r.handle_at(&lifecycle("c1", "started"), 1);
+    r.handle_at(&lifecycle("c2", "queued"), 2);
+    r.handle_at(&json!({"type":"result","subtype":"success"}), 3);
+    assert!(!r.in_turn());
+    r.handle_at(&lifecycle("c1", "completed"), 4);
+    assert!(r.has_foreign_pending(), "c2 attend en file");
+    r.handle_at(&lifecycle("c2", "started"), 5);
+    assert_eq!(r.state, Some(SessionState::Requesting));
+    r.handle_at(&json!({"type":"result","subtype":"success"}), 6);
+    r.handle_at(&lifecycle("c2", "completed"), 7);
+    assert!(!r.has_foreign_pending());
+    // Nos propres commandes ne comptent pas.
+    r.user_sent_with_uuid("x", Some("u1"));
+    r.handle_at(&lifecycle("u1", "queued"), 8);
+    assert!(!r.has_foreign_pending());
+    // Fin du processus : plus rien en file.
+    r.handle_at(&lifecycle("c9", "queued"), 9);
+    r.exited_at(Some(0), vec![], 10);
+    assert!(!r.has_foreign_pending());
+}
+
+/// Réponse d'activation arrivée après une coupure demandée : l'état reste
+/// `Off`. `bridge_state` inconnu : rien d'émis, état gardé.
+#[test]
+fn late_activation_after_cut_and_unknown_bridge_state_keep_the_state() {
+    let mut r = Reducer::new();
+    let mut out = Vec::new();
+    r.expect_remote_control("rc-1", true, &mut out);
+    r.expect_remote_control("rc-2", false, &mut out);
+    let a = r.handle_at(
+        &json!({"type":"control_response","response":{"subtype":"success","request_id":"rc-2","response":{}}}),
+        1,
+    );
+    assert_eq!(bridge_events(&a), vec![(BridgeState::Off, None, None)]);
+    let a = r.handle_at(&rc_success("rc-1"), 2);
+    assert!(bridge_events(&a).is_empty(), "{a:?}");
+    assert!(
+        a.iter()
+            .any(|x| matches!(x, Action::Resolve { request_id, .. } if request_id == "rc-1")),
+        "l'appelant reçoit quand même sa réponse"
+    );
+    assert_eq!(r.bridge().state, Some(BridgeState::Off));
+    let mut out = Vec::new();
+    r.remote_control_timed_out("rc-1", "délai", &mut out);
+    assert!(out.is_empty());
+
+    // Nouvelle activation : l'état suit de nouveau.
+    let mut out = Vec::new();
+    r.expect_remote_control("rc-3", true, &mut out);
+    r.handle_at(&rc_success("rc-3"), 3);
+    r.handle_at(&bridge_state_line("connected"), 4);
+    let a = r.handle_at(&bridge_state_line("hibernating"), 5);
+    assert!(bridge_events(&a).is_empty());
+    assert_eq!(r.bridge().state, Some(BridgeState::Connected));
+    assert_eq!(r.unknown_count, 0);
+}
+
 /// Mémoire bornée : seuls les `KEEP_UUIDS` derniers `uuid` envoyés sont
 /// reconnus.
 #[test]

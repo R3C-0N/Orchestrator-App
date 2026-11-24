@@ -133,8 +133,21 @@ pub struct Reducer {
     /// J18 : `command_uuid` de `command_lifecycle` qui ne sont pas à nous
     /// (messages du mobile).
     foreign_commands: VecDeque<String>,
-    /// J18 : `request_id` de nos `remote_control` -> `enabled`.
-    remote_control_ids: HashMap<String, bool>,
+    /// J18 : commandes étrangères en file ou en cours (`queued`/`started`,
+    /// pas encore `completed`) : la session n'est pas au repos.
+    foreign_open: VecDeque<String>,
+    /// J18 : commande étrangère qui a fait passer la session en
+    /// `Requesting` ; son `completed` la ramène au repos si aucun tour ne
+    /// s'est ouvert (commande locale du mobile, sans `result`).
+    foreign_turn: Option<String>,
+    /// J18 : `request_id` de nos `remote_control` -> (`enabled`, numéro
+    /// d'ordre de la requête).
+    remote_control_ids: HashMap<String, (bool, u64)>,
+    /// J18 : numéro de la dernière requête `remote_control`.
+    rc_gen: u64,
+    /// J18 : numéro de la dernière coupure demandée : une réponse
+    /// d'activation plus ancienne ne change plus l'état.
+    rc_cut_gen: u64,
     /// J18 : état du pont.
     bridge: BridgeView,
 }
@@ -227,6 +240,7 @@ impl Reducer {
             Some(u) => push_bounded(&mut self.sent_uuids, u.to_string(), KEEP_UUIDS),
             None => push_bounded(&mut self.sent_texts, text.to_string(), KEEP_TEXTS),
         }
+        self.foreign_turn = None;
         let mut out = vec![Action::Emit(EventBody::UserMessage {
             thread: ThreadId::main(),
             uuid: uuid.map(str::to_string),
@@ -235,6 +249,12 @@ impl Reducer {
         })];
         self.set_state(SessionState::Requesting, &mut out);
         out
+    }
+
+    /// J18 : une commande du mobile est en file ou en cours (`queued` ou
+    /// `started` sans `completed`) : la session n'est pas au repos.
+    pub fn has_foreign_pending(&self) -> bool {
+        !self.foreign_open.is_empty()
     }
 
     /// Dernier état connu du pont Remote Control (J18).
@@ -254,8 +274,12 @@ impl Reducer {
         if self.state == Some(SessionState::Exited) {
             return;
         }
+        self.rc_gen += 1;
         self.remote_control_ids
-            .insert(request_id.to_string(), enabled);
+            .insert(request_id.to_string(), (enabled, self.rc_gen));
+        if !enabled {
+            self.rc_cut_gen = self.rc_gen;
+        }
         if enabled {
             self.bridge = BridgeView {
                 state: Some(BridgeState::Connecting),
@@ -274,10 +298,12 @@ impl Reducer {
         error: &str,
         out: &mut Vec<Action>,
     ) {
-        if self.state == Some(SessionState::Exited)
-            || !self.remote_control_ids.contains_key(request_id)
-        {
+        if self.state == Some(SessionState::Exited) {
             return;
+        }
+        match self.remote_control_ids.get(request_id) {
+            Some(&(true, gen)) if gen > self.rc_cut_gen => {}
+            _ => return,
         }
         self.bridge.state = Some(BridgeState::Failed);
         self.emit_bridge(Some(error.to_string()), out);
@@ -291,7 +317,7 @@ impl Reducer {
         error: &str,
         out: &mut Vec<Action>,
     ) {
-        if self.remote_control_ids.remove(request_id) == Some(true)
+        if matches!(self.remote_control_ids.remove(request_id), Some((true, gen)) if gen > self.rc_cut_gen)
             && self.state != Some(SessionState::Exited)
         {
             self.bridge.state = Some(BridgeState::Failed);
@@ -316,9 +342,15 @@ impl Reducer {
     fn on_remote_control_response(
         &mut self,
         enabled: bool,
+        gen: u64,
         result: &Result<Value, String>,
         out: &mut Vec<Action>,
     ) {
+        // Activation dépassée par une coupure demandée depuis : sa réponse
+        // (tardive) ne remet pas le pont en route dans l'interface.
+        if enabled && gen < self.rc_cut_gen {
+            return;
+        }
         match (enabled, result) {
             (true, Ok(v)) => {
                 let r = RemoteControlResponse::from_value(v);
@@ -359,10 +391,10 @@ impl Reducer {
     }
 
     fn on_bridge_state(&mut self, b: &BridgeStateMessage, out: &mut Vec<Action>) {
-        let state = match b.state.as_deref() {
-            Some("ready") => BridgeState::Ready,
-            Some("connected") => BridgeState::Connected,
-            _ => BridgeState::Disconnected,
+        // État inconnu : l'état gardé ne change pas (journalisé par le
+        // superviseur).
+        let Some(state) = b.state.as_deref().and_then(bridge_state_of) else {
+            return;
         };
         self.bridge.state = Some(state);
         if b.bridge_epoch.is_some() {
@@ -385,12 +417,31 @@ impl Reducer {
             return;
         }
         let state = c.state.as_deref();
-        if matches!(state, Some("queued" | "started")) && !self.foreign_commands.contains(id) {
-            push_bounded(&mut self.foreign_commands, id.clone(), KEEP_UUIDS);
+        if matches!(state, Some("queued" | "started")) {
+            if !self.foreign_commands.contains(id) {
+                push_bounded(&mut self.foreign_commands, id.clone(), KEEP_UUIDS);
+            }
+            if !self.foreign_open.contains(id) {
+                push_bounded(&mut self.foreign_open, id.clone(), KEEP_UUIDS);
+            }
         }
         // Tour lancé depuis le mobile : il commence avant l'écho du message.
         if state == Some("started") && !self.in_turn() {
+            self.foreign_turn = Some(id.clone());
             self.set_state(SessionState::Requesting, out);
+        }
+        if state == Some("completed") {
+            self.foreign_open.retain(|x| x != id);
+            // Commande sans tour (commande locale du mobile) : pas de
+            // `result`, le `completed` ramène au repos.
+            if self.foreign_turn.as_deref() == Some(id.as_str())
+                && self.state == Some(SessionState::Requesting)
+            {
+                self.set_state(SessionState::Idle, out);
+            }
+            if self.foreign_turn.as_deref() == Some(id.as_str()) {
+                self.foreign_turn = None;
+            }
         }
     }
 
@@ -471,6 +522,8 @@ impl Reducer {
         // J18 : le pont meurt avec le processus (la session claude.ai reste,
         // « déconnectée » : `keep_session_on_exit`).
         self.remote_control_ids.clear();
+        self.foreign_open.clear();
+        self.foreign_turn = None;
         if matches!(
             self.bridge.state,
             Some(BridgeState::Connecting | BridgeState::Ready | BridgeState::Connected)
@@ -774,6 +827,7 @@ impl Reducer {
         }));
         // Message du mobile hors tour : la session passe « en cours ».
         if origin == UserOrigin::Remote && !self.in_turn() {
+            self.foreign_turn = m.uuid.clone();
             self.set_state(SessionState::Requesting, out);
         }
     }
@@ -803,6 +857,7 @@ impl Reducer {
         }));
         // Un message du fil principal ne chevauche pas deux tours.
         self.blocks.clear_thread("main");
+        self.foreign_turn = None;
         self.set_state(SessionState::Idle, out);
     }
 
@@ -896,10 +951,24 @@ impl Reducer {
                 self.set_state(SessionState::Idle, out);
             }
         }
-        if let Some(enabled) = self.remote_control_ids.remove(&request_id) {
-            self.on_remote_control_response(enabled, &result, out);
+        if let Some((enabled, gen)) = self.remote_control_ids.remove(&request_id) {
+            self.on_remote_control_response(enabled, gen, &result, out);
         }
         out.push(Action::Resolve { request_id, result });
+    }
+}
+
+/// État du pont d'un `system/bridge_state` : `ready`, `connected`, ou un
+/// état qui dit la perte du pont (`Disconnected`) ; `None` pour un état
+/// inconnu (l'état gardé ne change pas).
+pub fn bridge_state_of(state: &str) -> Option<BridgeState> {
+    match state {
+        "ready" => Some(BridgeState::Ready),
+        "connected" => Some(BridgeState::Connected),
+        "disconnected" | "reconnecting" | "failed" | "error" | "closed" | "lost" | "expired" => {
+            Some(BridgeState::Disconnected)
+        }
+        _ => None,
     }
 }
 

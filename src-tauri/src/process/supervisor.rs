@@ -44,10 +44,10 @@ use crate::process::writer;
 use crate::protocol::control::{
     InControlRequest, InControlRequestBody, OutControlRequest, RemoteControlResponse,
 };
-use crate::protocol::inbound::Inbound;
+use crate::protocol::inbound::{Inbound, SystemMessage};
 use crate::protocol::outbound;
 use crate::state::batcher::{run_batcher, Sink};
-use crate::state::reducer::{Action, Reducer, CAP_UNANSWERED};
+use crate::state::reducer::{bridge_state_of, Action, Reducer, CAP_UNANSWERED};
 
 pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -540,6 +540,14 @@ impl Supervision {
                         for k in msg.unknown_kinds() {
                             tracing::info!(session = %self.key.0, kind = %k, "type inconnu ignoré");
                         }
+                        // J18 : `bridge_state` d'un état inconnu : gardé tel
+                        // quel par le réducteur, noté ici.
+                        if let Inbound::System(SystemMessage::BridgeState(b)) = &msg {
+                            let st = b.state.as_deref().unwrap_or("?");
+                            if bridge_state_of(st).is_none() {
+                                tracing::debug!(session = %self.key.0, state = st, "bridge_state inconnu : état gardé");
+                            }
+                        }
                         // J18 : requête du CLI (du pont Remote Control, par
                         // exemple) que l'app refuse : sous-type au journal,
                         // à relever en recette.
@@ -1005,7 +1013,8 @@ impl Session {
     /// ouverte. Une session arrêtée est au repos.
     pub fn is_idle(&self) -> bool {
         let r = self.reducer.lock().unwrap();
-        !r.in_turn() && r.questions.is_empty()
+        // J18 : une commande du mobile en file compte comme un tour à venir.
+        !r.in_turn() && r.questions.is_empty() && !r.has_foreign_pending()
     }
 
     /// Attend le repos (ou la fin du processus) ; faux au-delà du délai.
