@@ -1891,6 +1891,8 @@ mod tests {
             (Some("orchestrator · Refonte de l'onglet"), None),
             (Some(at_max.as_str()), None),
             (Some("p · t"), Some("cse_01AbCdEf_9-x")),
+            // Lettres d'autres écritures et emoji simples : visibles, gardés.
+            (Some("projet · مرحبا · 🚀 תשובה"), None),
             (None, Some(id_max.as_str())),
         ] {
             assert_eq!(
@@ -1909,6 +1911,14 @@ mod tests {
             (Some("a\u{1b}[31m"), None),
             (Some("a\u{7f}"), None),
             (Some("a\u{85}"), None),
+            // Caractères de format (`Cf`) : invisibles, trompent l'affichage.
+            (Some("projet \u{202E}txt.exe"), None),
+            (Some("a\u{200B}b"), None),
+            (Some("a\u{200D}b"), None),
+            (Some("a\u{2066}b\u{2069}"), None),
+            (Some("\u{FEFF}projet"), None),
+            (Some("a\u{AD}b"), None),
+            (Some("a\u{E0041}"), None),
             (None, Some("")),
             (None, Some("cse_")),
             (None, Some("cse")),
@@ -1939,9 +1949,25 @@ mod tests {
             "https://claude.ai/code/session_01AbC",
             "https://claude.ai/code?environment=",
             "https://claude.ai/code/session_x#frag",
+            // `%2F` et `@` dans le chemin : l'hôte reste claude.ai.
+            "https://claude.ai/code/a%2Fb",
+            "https://claude.ai/code/@evil.com",
+            "https://claude.ai/code/a@b/c",
         ] {
             assert_eq!(validate_open_url(ok), Ok(()), "{ok}");
         }
+        // Exactement OPEN_URL_MAX octets : accepté ; un de plus : refusé.
+        let at_max = format!(
+            "https://claude.ai/{}",
+            "a".repeat(OPEN_URL_MAX - "https://claude.ai/".len())
+        );
+        assert_eq!(at_max.len(), OPEN_URL_MAX);
+        assert_eq!(validate_open_url(&at_max), Ok(()));
+        let over = format!("{at_max}a");
+        assert!(matches!(
+            validate_open_url(&over),
+            Err(CoreError::InvalidArgument(_))
+        ));
         let long = format!("https://claude.ai/{}", "a".repeat(OPEN_URL_MAX));
         for bad in [
             "",
@@ -1962,6 +1988,12 @@ mod tests {
             "https://claude.ai/a\nb",
             "https://claude.ai/é",
             "https://claude.ai/a|b",
+            // Point final du nom d'hôte (FQDN) : refusé par le préfixe exact.
+            "https://claude.ai./",
+            "https://claude.ai.",
+            "https://claude.ai/a\tb",
+            "https://claude.ai/a\u{7f}b",
+            "https://claude.ai/\u{202E}",
             "file:///C:/Windows/System32/calc.exe",
             "javascript:alert(1)",
             "ms-settings:",

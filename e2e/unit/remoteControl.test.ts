@@ -74,6 +74,15 @@ describe("remoteName", () => {
     expect(/[\u0000-\u001f]/.test(remoteName("p", "x\ty", null))).toBe(false);
     expect([...remoteName("p".repeat(80), "t".repeat(80), null)].length).toBe(REMOTE_NAME_MAX);
   });
+
+  it("sans caractère de format Unicode (Cf), que l'hôte refuse", () => {
+    expect(remoteName("pro​jet", "facture ‮txt.exe", null)).toBe("projet · facture txt.exe");
+    expect(remoteName("﻿p", null, "a⁦b⁩­c")).toBe("p · abc");
+    expect(remoteName("p", "​‍", null)).toBe(`p · ${NEW_CONVERSATION}`);
+    const n = remoteName("p\u{E0041}", "t‎y؜", "x");
+    expect(/\p{Cf}/u.test(n)).toBe(false);
+    expect(n).toBe("p · ty");
+  });
 });
 
 describe("table de reconnexion", () => {

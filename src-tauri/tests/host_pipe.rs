@@ -704,7 +704,7 @@ fn bridge_events(log: &[Frame]) -> usize {
 }
 
 /// J18 : `RemoteControl` est validé par l'hôte (décision 25 : nom trop long,
-/// caractère de contrôle, `reattach_session_id` mal formé → `InvalidArgument`
+/// caractère de contrôle ou de format, `reattach_session_id` mal formé → `InvalidArgument`
 /// sans rien envoyer au CLI ; session inconnue ou arrêtée → `NotRunning`),
 /// puis relayé à la session (faux CLI : `Bridge` avec le `reattach` rendu,
 /// état `Connected`). Un client qui se rattache ensuite (app redémarrée,
@@ -724,6 +724,8 @@ async fn remote_control_is_validated_then_relayed() {
         ("saut de ligne", rc(Some("projet\ntitre"), None)),
         ("échappement", rc(Some("a\u{1b}[2J"), None)),
         ("nom vide", rc(Some(""), None)),
+        ("inversion de sens", rc(Some("p · \u{202E}txt.exe"), None)),
+        ("espace sans chasse", rc(Some("p\u{200B}"), None)),
         (
             "reattach sans préfixe",
             rc(Some("p · t"), Some("session_abc")),

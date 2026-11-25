@@ -129,10 +129,20 @@ export const REMOTE_NAME_MAX = 100;
 export const REMOTE_TITLE_MAX = 40;
 export const NEW_CONVERSATION = "nouvelle conversation";
 
-/** Une ligne, sans caractère de contrôle, espaces resserrés. */
+/**
+ * Une ligne, sans caractère de contrôle, espaces resserrés, sans caractère de
+ * format Unicode (`Cf` : inversion de sens U+202E, espace sans chasse U+200B,
+ * U+FEFF…), invisibles que l'hôte refuse aussi (`is_format_char`).
+ */
 function oneLine(s: string): string {
-  // eslint-disable-next-line no-control-regex
-  return s.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").replace(/\s+/g, " ").trim();
+  return (
+    s
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+      .replace(/\p{Cf}+/gu, "")
+      .replace(/\s+/g, " ")
+      .trim()
+  );
 }
 
 function cut(s: string, max: number): string {
@@ -143,7 +153,8 @@ function cut(s: string, max: number): string {
 /**
  * « <projet> · <titre> » : titre = `SessionSummary.title`, sinon dernier
  * prompt (40 caractères au plus), sinon « nouvelle conversation ». Une ligne,
- * 100 caractères au plus (l'hôte refuse au-delà, et les caractères de contrôle).
+ * 100 caractères au plus (l'hôte refuse au-delà, et les caractères de contrôle
+ * ou de format).
  */
 export function remoteName(project: string, title: string | null, lastPrompt: string | null): string {
   const p = oneLine(project) || "orchestrator";

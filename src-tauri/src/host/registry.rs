@@ -40,7 +40,8 @@ pub const REATTACH_ID_MAX: usize = 100;
 /// J18 : règles de [`RemoteControlRequest`], dans l'app (mode local) comme
 /// dans l'hôte (décision 25 : l'hôte valide ses entrées). `name` : non vide,
 /// au plus [`REMOTE_CONTROL_NAME_MAX`] caractères, sans caractère de
-/// contrôle. `reattach_session_id` : `cse_` suivi de 1 à
+/// contrôle ni de format ([`is_format_char`] : inversion de sens U+202E,
+/// espace sans chasse U+200B…). `reattach_session_id` : `cse_` suivi de 1 à
 /// [`REATTACH_ID_MAX`] caractères `[A-Za-z0-9_-]`. Sinon `InvalidArgument`,
 /// sans rien envoyer au CLI.
 pub fn validate_remote_control(req: &RemoteControlRequest) -> Result<(), CoreError> {
@@ -59,6 +60,11 @@ pub fn validate_remote_control(req: &RemoteControlRequest) -> Result<(), CoreErr
                 "accès mobile : caractère de contrôle dans le nom".into(),
             ));
         }
+        if name.chars().any(is_format_char) {
+            return Err(CoreError::InvalidArgument(
+                "accès mobile : caractère de format invisible dans le nom".into(),
+            ));
+        }
     }
     if let Some(id) = &req.reattach_session_id {
         let ok = id.strip_prefix("cse_").is_some_and(|rest| {
@@ -74,6 +80,40 @@ pub fn validate_remote_control(req: &RemoteControlRequest) -> Result<(), CoreErr
         }
     }
     Ok(())
+}
+
+/// Caractère de format Unicode (catégorie générale `Cf`, Unicode 15.1) :
+/// invisibles qui changent l'affichage d'un texte (marques de direction et
+/// d'isolation U+200E à U+202E et U+2066 à U+2069, espaces sans chasse
+/// U+200B à U+200D, U+2060, U+FEFF, trait d'union conditionnel U+00AD,
+/// étiquettes U+E0001 à U+E007F…). La bibliothèque standard ne donne que
+/// `Cc` (`char::is_control`) : table écrite à la main, à suivre si Unicode
+/// ajoute des `Cf`.
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 /// Élément de la file d'écriture d'une connexion.
