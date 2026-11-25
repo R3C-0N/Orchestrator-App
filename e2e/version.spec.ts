@@ -31,6 +31,16 @@ async function ready(page: Page) {
   await expect(page.locator("footer")).toContainText("Idle");
 }
 
+/**
+ * Relancement de l'app : `sessionStorage` vidé (nouveau processus), puis
+ * rechargement. Un simple rechargement est une bascule de l'interface, qui
+ * ne relance aucune session (décision 25).
+ */
+async function relaunch(page: Page) {
+  await page.evaluate(() => sessionStorage.clear());
+  await page.reload();
+}
+
 const stored = (p: Page) => p.evaluate(() => localStorage.getItem("orchestrator.versionNotice.dismissed"));
 
 test("version testée : pas de bandeau", async ({ page }) => {
@@ -49,12 +59,13 @@ test("croix au clic : masqué, mémorisé après rechargement, revient si la ver
   expect(await stored(page)).toBe("2.1.326");
 
   // Lancement suivant, même version : toujours masqué.
-  await page.reload();
+  await relaunch(page);
   await ready(page);
   await expect(page.getByTestId(CLOSE)).toHaveCount(0);
   await expect(notice).toHaveCount(0);
 
-  // Nouvelle version : l'avertissement revient.
+  // Nouvelle version (nouveau lancement) : l'avertissement revient.
+  await page.evaluate(() => sessionStorage.clear());
   await open(page, "2.1.327");
   await expect(notice).toContainText("2.1.327 n'est pas la version testée");
 });
@@ -122,7 +133,7 @@ test("bandeau déjà fermé : jamais affiché au relancement, pas même une imag
   await open(page, "2.1.326");
   expect(await seen()).toBeGreaterThan(0);
   await page.getByTestId(CLOSE).click();
-  await page.reload();
+  await relaunch(page);
   await ready(page);
   expect(await seen()).toBe(0);
   await expect(page.locator(".banner")).toHaveCount(0);

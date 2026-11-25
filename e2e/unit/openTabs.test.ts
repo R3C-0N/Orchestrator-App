@@ -7,7 +7,9 @@ import {
   OPEN_TABS_KEY,
   chooseLaunchRestore,
   loadOpenTabs,
+  mayOverwriteKept,
   parseOpenTabs,
+  resumesDead,
   saveOpenTabs,
   serializeOpenTabs,
   worthReopening,
@@ -124,8 +126,25 @@ describe("choix au lancement", () => {
     expect(chooseLaunchRestore(false, { tabs: [], active: 0, ui: "{}" }, reopen).source).toBe("reopen");
   });
 
-  it("déjà restauré dans ce processus (rechargement de l'interface) : rien", () => {
-    expect(chooseLaunchRestore(true, restart, reopen)).toEqual({ source: null, state: null });
+  it("page rechargée dans le même processus : barre reconstituée depuis l'état gardé, sans reprise ; jamais le redémarrage une seconde fois", () => {
+    expect(chooseLaunchRestore(true, restart, reopen)).toEqual({ source: "reload", state: reopen });
+    expect(chooseLaunchRestore(true, restart, null)).toEqual({ source: null, state: null });
+    expect(resumesDead("reload")).toBe(false);
+    expect(resumesDead("reopen")).toBe(true);
+    expect(resumesDead("restart")).toBe(true);
+    expect(resumesDead(null)).toBe(false);
+  });
+
+  it("l'état gardé n'est réécrit qu'après une restauration complète ou un démarrage vierge", () => {
+    // Restauration faite.
+    expect(mayOverwriteKept(true, reopen, false)).toBe(true);
+    // Rien de gardé qui vaille d'être rouvert : démarrage vierge.
+    expect(mayOverwriteKept(false, null, false)).toBe(true);
+    expect(mayOverwriteKept(false, empty, false)).toBe(true);
+    // Des onglets gardés, mais pas rouverts (échec, mode simulé sans `?reopen`…) : jamais écrasés.
+    expect(mayOverwriteKept(false, reopen, false)).toBe(false);
+    expect(mayOverwriteKept(true, reopen, true)).toBe(false);
+    expect(mayOverwriteKept(false, null, true)).toBe(false);
   });
 
   it("rien à rouvrir : sélecteurs vides seulement, ou rien de gardé", () => {

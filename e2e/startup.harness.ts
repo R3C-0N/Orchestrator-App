@@ -8,6 +8,11 @@
 // - `version` : version de claude.exe annoncée par `init` (2.1.325 par défaut) ;
 //   autre que 2.1.325, la notice `unexpected_version` est émise AVANT `ready`
 //   et `init`, dans l'ordre du réducteur Rust (`check_version`).
+// - `failResumes` : `session_id` dont la reprise (`start_session` avec
+//   `resume`) échoue, quel que soit l'ordre des démarrages ;
+// - `live` : sessions principales vivantes rendues par `attach_sessions`
+//   (hôte resté en vie : plantage de l'app, ou page rechargée), chacune
+//   `{ session, cwd, sessionId, running? }` ; absent : aucune.
 // Les commandes reçues sont gardées dans `window.__calls`.
 import { mockIPC } from "@tauri-apps/api/mocks";
 
@@ -18,6 +23,8 @@ type Cfg = {
   historyError?: boolean;
   omitted?: number;
   version?: string;
+  failResumes?: string[];
+  live?: { session: string; cwd: string; sessionId: string; running?: boolean }[];
 };
 type Call = { cmd: string; args: unknown };
 type Events = { onmessage: (batch: unknown[]) => void };
@@ -51,6 +58,8 @@ mockIPC((cmd, payload) => {
       ];
     case "start_session": {
       if (starts++ < (cfg.failStarts ?? 0)) throw { kind: "spawn_failed", message: "claude.exe absent (simulé)" };
+      if (typeof args.resume === "string" && (cfg.failResumes ?? []).includes(args.resume))
+        throw { kind: "spawn_failed", message: `No conversation found with session ID: ${args.resume} (simulé)` };
       const events = args.events as Events;
       const key = `k${starts}`;
       const version = cfg.version ?? "2.1.325";
@@ -83,6 +92,28 @@ mockIPC((cmd, payload) => {
       );
       return { session: key, pid: 1, claude_path: "x" };
     }
+    case "attach_sessions":
+      return (cfg.live ?? []).map((x) => ({
+        session: x.session,
+        role: "main",
+        cwd: x.cwd,
+        pid: 1,
+        resumed_from: null,
+        history: null,
+        running: x.running ?? true,
+        events: [
+          { seq: 0, t: Date.now(), session: x.session, kind: "status", state: "Idle" },
+          {
+            seq: 1, t: Date.now(), session: x.session, kind: "ready", version: "2.1.325", capabilities: [], commands: [],
+            agents: [], models: [], permission_mode: "bypassPermissions",
+          },
+          {
+            seq: 2, t: Date.now(), session: x.session, kind: "init", session_id: x.sessionId, version: "2.1.325",
+            model: "claude-haiku-5-5", permission_mode: "bypassPermissions", capabilities: [], tools: [], mcp_servers: [],
+            skills: [], slash_commands: [],
+          },
+        ],
+      }));
     case "stop_session":
       return { code: 0, killed: false };
     case "send_message":

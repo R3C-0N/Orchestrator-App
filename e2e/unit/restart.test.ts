@@ -261,6 +261,13 @@ describe("restauration (`LaunchInfo.restored`)", () => {
     expect(plan.extra).toEqual(["k5"]);
   });
 
+  it("session sortie rendue par l'hôte (`running: false`) : jamais rattachée, reprise par `--resume`", () => {
+    const plan = planRestore(restored, [live("k2", { running: false }), live("k1")]);
+    expect(plan.tabs[0]).toMatchObject({ live: null, resume: { cwd: "C:\\b", sessionId: "s2" } });
+    expect(plan.tabs[1].live).toBe("k1");
+    expect(plan.extra).toEqual([]);
+  });
+
   it("session absente de l'hôte : reprise `--resume` par l'interface", () => {
     const plan = planRestore(restored, []);
     expect(plan.tabs[0].resume).toEqual({ cwd: "C:\\b", sessionId: "s2" });

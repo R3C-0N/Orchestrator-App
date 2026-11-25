@@ -248,6 +248,9 @@ const SID2 = "00000000-0000-4000-8000-000000000002";
 async function seedClosedApp(page: Page) {
   await page.addInitScript(
     ([key, a, b]) => {
+      // Une fois par onglet du navigateur : un rechargement trouve l'état écrit par la page.
+      if (sessionStorage.getItem("e2e.seeded")) return;
+      sessionStorage.setItem("e2e.seeded", "1");
       localStorage.setItem(
         key,
         JSON.stringify({
@@ -303,10 +306,16 @@ test("décision 25 : les onglets de la fermeture précédente sont rouverts, cha
   await expect(page.getByTestId("project-picker")).toBeVisible();
   await expect(tabs.nth(1)).toContainText("Nouvel onglet");
 
-  // Un rechargement de l'interface ne rouvre pas une seconde fois.
+  // Un rechargement de l'interface (bascule) ne relance aucune reprise : la
+  // barre est reconstituée depuis l'état gardé ; les conversations que
+  // l'hôte simulé ne rend pas vivantes gardent « Réessayer ».
   await page.reload();
+  await expect(tabs).toHaveCount(3);
+  await expect(tabs.nth(1).getByRole("tab")).toHaveAttribute("aria-selected", "true");
   await expect(page.getByTestId("project-picker")).toBeVisible();
-  await expect(tabs).toHaveCount(1);
+  await tabs.nth(0).getByRole("tab").click();
+  await expect(page.locator(PROMPT)).toHaveValue("brouillon A");
+  await expect(page.getByTestId("start-retry")).toBeVisible();
   expect(await of(page, "start_session")).toEqual([]);
   expect(dialogs).toEqual([]);
 });
@@ -318,13 +327,13 @@ test("décision 25 : reprise impossible (session effacée, dossier supprimé) : 
     void d.dismiss();
   });
   await seedClosedApp(page);
-  // Le premier démarrage (la reprise de A) échoue.
-  await open(page, { fromArgs: false, launchError: null, failStarts: 1 });
+  // La reprise de A échoue (conversation introuvable), quel que soit l'ordre des démarrages.
+  await open(page, { fromArgs: false, launchError: null, failResumes: [SID1] });
   const tabs = page.getByTestId("tab");
   await expect(tabs).toHaveCount(3);
   await expect(page.locator(PROMPT)).toBeEnabled();
   await tabs.nth(0).getByRole("tab").click();
-  await expect(page.locator(".banner.error")).toContainText("claude.exe absent (simulé)");
+  await expect(page.locator(".banner.error")).toContainText(`No conversation found with session ID: ${SID1}`);
   await expect(page.getByTestId("start-retry")).toBeVisible();
   // L'onglet en échec reste gardé avec sa conversation pour le lancement suivant.
   await expect
@@ -364,4 +373,108 @@ test("décision 25 : un dossier passé en argument s'ouvre dans un onglet de plu
       ["C:\\cwd", null],
     ]);
   await expect(page.getByTestId("launch-error")).toContainText("avertissement de lancement");
+});
+
+/** État gardé : A (vivante dans l'hôte, clé `k-live`), B (reprise en échec), un sélecteur vide. */
+async function seedCrashedApp(page: Page) {
+  await page.addInitScript(
+    ([key, a, b]) => {
+      if (sessionStorage.getItem("e2e.seeded")) return;
+      sessionStorage.setItem("e2e.seeded", "1");
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          v: 1,
+          state: {
+            tabs: [
+              { session: "k-live", cli_session_id: a, cwd: "C:\\proj", draft: "brouillon A", sent: [] },
+              { session: null, cli_session_id: b, cwd: "C:\\proj", draft: "brouillon B", sent: [] },
+              { session: null, cli_session_id: null, cwd: null, draft: "", sent: [] },
+            ],
+            active: 0,
+            ui: "{}",
+          },
+        }),
+      );
+    },
+    [OPEN_TABS, SID1, SID2],
+  );
+}
+
+const keptState = (p: Page) => p.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? "null")?.state, OPEN_TABS);
+
+test("décision 25 : plantage avec hôte vivant : la session vivante est rattachée, aucun start_session pour elle", async ({ page }) => {
+  await seedCrashedApp(page);
+  await open(page, {
+    fromArgs: false,
+    launchError: null,
+    failResumes: [SID2],
+    live: [{ session: "k-live", cwd: "C:\\proj", sessionId: SID1 }],
+  });
+  const tabs = page.getByTestId("tab");
+  await expect(tabs).toHaveCount(3);
+  await expect(page.locator(PROMPT)).toHaveValue("brouillon A");
+  // Seule B (absente de l'hôte) est reprise ; A n'est ni relancée ni reprise.
+  await expect.poll(async () => (await of(page, "start_session")).map((a) => [a.cwd, a.resume])).toEqual([["C:\\proj", SID2]]);
+  await tabs.nth(1).getByRole("tab").click();
+  await expect(page.getByTestId("start-retry")).toBeVisible();
+  await expect(page.locator(PROMPT)).toHaveValue("brouillon B");
+  expect(await of(page, "stop_session")).toEqual([]);
+});
+
+test("décision 25 : rechargement avec sessions vivantes : état gardé intact (ordre, onglet en échec, brouillons)", async ({ page }) => {
+  await seedCrashedApp(page);
+  const cfg = {
+    fromArgs: false,
+    launchError: null,
+    failResumes: [SID2],
+    live: [{ session: "k-live", cwd: "C:\\proj", sessionId: SID1 }],
+  };
+  await open(page, cfg);
+  const tabs = page.getByTestId("tab");
+  await expect(tabs).toHaveCount(3);
+  await tabs.nth(1).getByRole("tab").click();
+  await expect(page.getByTestId("start-retry")).toBeVisible();
+  // État écrit par la page, stable.
+  await expect.poll(async () => (await keptState(page))?.active).toBe(1);
+  const before = await keptState(page);
+  expect(before.tabs.map((t: { session: string | null; cli_session_id: string | null; draft: string }) => [t.session, t.cli_session_id, t.draft])).toEqual([
+    ["k-live", SID1, "brouillon A"],
+    [null, SID2, "brouillon B"],
+    [null, null, ""],
+  ]);
+
+  // Bascule de l'interface : page rechargée, même processus, hôte inchangé.
+  await page.reload();
+  await expect(tabs).toHaveCount(3);
+  await expect(tabs.nth(1).getByRole("tab")).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("start-retry")).toBeVisible();
+  await expect(page.locator(PROMPT)).toHaveValue("brouillon B");
+  await tabs.nth(0).getByRole("tab").click();
+  await expect(page.locator(PROMPT)).toHaveValue("brouillon A");
+  await tabs.nth(1).getByRole("tab").click();
+  // Aucune reprise relancée par le rechargement, et l'état gardé n'est pas dégradé.
+  await page.waitForTimeout(800);
+  expect(await of(page, "start_session")).toEqual([]);
+  expect(await keptState(page)).toEqual(before);
+});
+
+test("décision 25 : `pagehide` écrit tout de suite ce qui n'est pas encore écrit", async ({ page }) => {
+  await open(page, { fromArgs: true, launchError: null });
+  await expect(page.locator(PROMPT)).toBeEnabled();
+  await expect.poll(async () => (await keptState(page))?.tabs?.length).toBe(1);
+  const draft = await page.evaluate(
+    ([sel, k]) => {
+      const ta = document.querySelector(sel) as HTMLTextAreaElement;
+      ta.value = "tapé juste avant la fermeture";
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      // Avant la temporisation de 300 ms : rien n'est encore écrit…
+      const early = JSON.parse(localStorage.getItem(k) ?? "null")?.state?.tabs?.[0]?.draft;
+      window.dispatchEvent(new Event("pagehide"));
+      // …`pagehide` l'écrit sur-le-champ.
+      return [early, JSON.parse(localStorage.getItem(k) ?? "null")?.state?.tabs?.[0]?.draft];
+    },
+    [PROMPT, OPEN_TABS],
+  );
+  expect(draft).toEqual(["", "tapé juste avant la fermeture"]);
 });

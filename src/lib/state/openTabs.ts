@@ -12,10 +12,13 @@
 // le dernier état écrit, pas seulement une fermeture propre. Aucune
 // commande ni fichier du cœur : le protocole de l'hôte n'est pas touché.
 //
-// Une seule restauration par processus (`RESTORED_APPLIED_KEY` du
+// Une seule reprise par processus (`RESTORED_APPLIED_KEY` du
 // `sessionStorage`, marqué au premier montage même s'il n'y avait rien) :
-// l'état d'un redémarrage J17 (`LaunchInfo.restored`) passe avant celui-ci,
-// et un rechargement de l'interface (bascule) ne rejoue ni l'un ni l'autre.
+// l'état d'un redémarrage J17 (`LaunchInfo.restored`) passe avant celui-ci ;
+// une page rechargée (bascule) reconstitue la barre depuis l'état gardé sans
+// relancer de `--resume` (`reload`). L'état gardé n'est réécrit que par une
+// barre issue d'une restauration complète ou d'un démarrage vierge
+// (`mayOverwriteKept`). Données en clair dans le profil WebView2.
 // Fonctions pures testées dans `e2e/unit/openTabs.test.ts`. Stockage absent
 // ou en erreur : rien n'est rouvert, jamais d'exception.
 
@@ -121,26 +124,49 @@ export function saveOpenTabs(json: string, storage: Store | null = defaultStorag
   }
 }
 
-/** Origine des onglets à rouvrir au montage. */
+/**
+ * Origine des onglets à rouvrir au montage :
+ * - `restart` : état d'un redémarrage J17 ; conversations absentes de l'hôte
+ *   reprises par `--resume` ;
+ * - `reopen` : onglets de la fermeture précédente, même traitement ;
+ * - `reload` : page rechargée dans le même processus (bascule de l'interface) :
+ *   la barre est reconstituée depuis l'état gardé (ordre, brouillons, onglets
+ *   en échec, sélecteurs), les sessions vivantes rattachées, et **aucune
+ *   reprise automatique** : une conversation morte garde « Réessayer ».
+ */
 export type LaunchRestore =
-  | { source: "restart"; state: RestartState }
-  | { source: "reopen"; state: RestartState }
+  | { source: "restart" | "reopen" | "reload"; state: RestartState }
   | { source: null; state: null };
 
 /**
- * Choix de la restauration au montage : rien si elle a déjà eu lieu dans ce
- * processus (`applied`, rechargement de l'interface) ; sinon l'état d'un
- * redémarrage J17 s'il y en a un (plus récent, confié au cœur juste avant la
- * relance) ; sinon les onglets gardés à la fermeture (`reopen`, s'il y a
- * quelque chose à rouvrir).
+ * Choix de la restauration au montage. Premier montage du processus
+ * (`applied` faux) : l'état d'un redémarrage J17 s'il y en a un (plus récent,
+ * confié au cœur juste avant la relance), sinon les onglets gardés (`reopen`).
+ * Page rechargée (`applied` vrai) : les onglets gardés, sans reprise
+ * (`reload`). Rien à rouvrir (sélecteurs vides seulement, ou rien) : `null`.
  */
 export function chooseLaunchRestore(
   applied: boolean,
   restarted: RestartState | null,
-  reopened: RestartState | null,
+  kept: RestartState | null,
 ): LaunchRestore {
-  if (applied) return { source: null, state: null };
-  if (restarted && restarted.tabs.length > 0) return { source: "restart", state: restarted };
-  if (worthReopening(reopened)) return { source: "reopen", state: reopened };
+  if (!applied && restarted && restarted.tabs.length > 0) return { source: "restart", state: restarted };
+  if (worthReopening(kept)) return { source: applied ? "reload" : "reopen", state: kept };
   return { source: null, state: null };
+}
+
+/** Une restauration de cette origine relance-t-elle les conversations mortes par `--resume` ? */
+export function resumesDead(source: LaunchRestore["source"]): boolean {
+  return source === "restart" || source === "reopen";
+}
+
+/**
+ * L'état gardé peut-il être réécrit par la barre de cette page ? Oui si elle
+ * vient d'une restauration complète (`restored`), ou si rien n'était gardé
+ * qui vaille d'être rouvert (démarrage vierge). Non si la lecture ou la
+ * restauration a échoué : une barre dégradée n'écrase jamais l'état gardé.
+ */
+export function mayOverwriteKept(restored: boolean, kept: RestartState | null, failed: boolean): boolean {
+  if (failed) return false;
+  return restored || !worthReopening(kept);
 }

@@ -155,6 +155,8 @@
     OPEN_TABS_SAVE_DELAY_MS,
     chooseLaunchRestore,
     loadOpenTabs,
+    mayOverwriteKept,
+    resumesDead,
     saveOpenTabs,
     serializeOpenTabs,
   } from "./lib/state/openTabs";
@@ -1260,7 +1262,7 @@
    * un onglet sans session rouvre le sélecteur. Les sessions vivantes absentes
    * de l'état suivent, à la fin. Rend vrai si des onglets ont été posés.
    */
-  function applyRestored(restored: RestartState, live: SessionResync[], r: SessionRouter): boolean {
+  function applyRestored(restored: RestartState, live: SessionResync[], r: SessionRouter, resumeDead = true): boolean {
     const plan = planRestore(restored, live);
     if (plan.tabs.length === 0) return false;
     const current = captureTab();
@@ -1288,7 +1290,9 @@
       }
       if (p.resume) {
         const t = blankTab(nextTabId++, { phase: "start", cwd: p.resume.cwd, draft: p.draft, sent: [...p.sent] });
-        if (mockMode)
+        // Mode simulé, ou page rechargée (décision 25) : pas de reprise
+        // automatique, « Réessayer » la lance.
+        if (mockMode || !resumeDead)
           t.startFailed = { path: p.resume.cwd, resumeId: p.resume.sessionId };
         else toResume.push({ id: t.id, cwd: p.resume.cwd, sessionId: p.resume.sessionId });
         return t;
@@ -1301,7 +1305,15 @@
       });
     });
     // Sessions vivantes hors de l'état rendu (et l'onglet de démarrage s'il porte une session) : à la fin.
-    const rest = pool.filter((t) => !used.has(t.id) && (t.kind === "improve" || keyOf(t) !== null));
+    // Une session sortie (onglet de démarrage qui l'a adoptée) ne fait pas un onglet de plus.
+    const running = new Set(live.filter((x) => x.running).map((x) => x.session));
+    if (mockMode && !live.some((x) => x.session === "mock-1")) running.add("mock-1");
+    const rest = pool.filter((t) => {
+      if (used.has(t.id)) return false;
+      if (t.kind === "improve") return true;
+      const k = keyOf(t);
+      return k !== null && running.has(k);
+    });
     const all = [...ordered, ...rest];
     const target = ordered[plan.active] ?? ordered[0];
     tabs = all;
@@ -1647,31 +1659,59 @@
   // `pagehide` écrit ce qui reste. Rien avant la fin du montage.
   let openTabsJson: string | null = null;
   let openTabsTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * Faux tant que la barre de cette page ne vient ni d'une restauration
+   * complète ni d'un démarrage vierge (`mayOverwriteKept`, fixé au montage) :
+   * une barre dégradée n'écrase jamais l'état gardé.
+   */
+  let openTabsWritable = false;
   function flushOpenTabs(): void {
     if (openTabsTimer !== null) clearTimeout(openTabsTimer);
     openTabsTimer = null;
-    if (!booted) return;
+    if (!booted || !openTabsWritable) return;
     try {
-      saveOpenTabs(serializeOpenTabs(restartState()));
+      const json = serializeOpenTabs(restartState());
+      if (json !== openTabsJson && saveOpenTabs(json)) openTabsJson = json;
     } catch {
       // Jamais bloquant.
     }
   }
+  /**
+   * Ce dont dépend l'état gardé, lu sans le construire : une frappe ne fait
+   * que réarmer la temporisation, la sérialisation (bornage compris) n'a
+   * lieu qu'une fois, 300 ms après le dernier changement.
+   */
+  function openTabsDeps(): unknown[] {
+    return [
+      tabs,
+      activeTab,
+      lastConversationTab,
+      tabKind,
+      draft,
+      sent.length,
+      phase,
+      projectPath,
+      cwd,
+      session,
+      mockReady,
+      startFailed,
+      store,
+      store.meta.sessionId,
+      store.meta.cwd,
+      verbose,
+      agentsOpen,
+      agentsDoneOpen,
+      agentsWaitingOpen,
+      agentsRunningOpen,
+      improveDismissed,
+      ...tabs.map((t) => [t.store.meta.sessionId, t.store.meta.cwd]),
+    ];
+  }
   $effect(() => {
+    void openTabsDeps();
     if (!booted) return;
-    let json: string;
-    try {
-      json = serializeOpenTabs(restartState());
-    } catch {
-      return;
-    }
-    if (json === openTabsJson) return;
-    openTabsJson = json;
     if (openTabsTimer !== null) clearTimeout(openTabsTimer);
-    openTabsTimer = setTimeout(() => {
-      openTabsTimer = null;
-      saveOpenTabs(json);
-    }, OPEN_TABS_SAVE_DELAY_MS);
+    openTabsTimer = setTimeout(flushOpenTabs, OPEN_TABS_SAVE_DELAY_MS);
   });
 
   /**
@@ -1823,22 +1863,36 @@
     //    fois par processus (un rechargement de l'interface ne le rejoue pas).
     //    Sinon, décision 25 : onglets ouverts à la fermeture précédente
     //    (`state/openTabs.ts`), rouverts de la même façon (chaque conversation
-    //    reprise par `--resume`). La restauration est marquée faite au premier
-    //    montage même sans rien à rouvrir : un rechargement ne la joue jamais.
+    //    reprise par `--resume`). La reprise est marquée faite au premier
+    //    montage même sans rien à rouvrir : une page rechargée reconstitue
+    //    la barre depuis l'état gardé (`reload`), sans reprise automatique.
+    //    L'état gardé n'est réécrit que si cette barre vient d'une
+    //    restauration complète ou d'un démarrage vierge (`mayOverwriteKept`).
     let restoredTabs = false;
     let reopened = false;
+    let restoreFailed = false;
+    const applied = restoredApplied();
+    let restarted: RestartState | null = null;
+    if (!applied) {
+      try {
+        restarted = await launchRestored();
+      } catch (err) {
+        console.warn("état du redémarrage illisible", describeError(err));
+      }
+    }
+    const kept = reopenEnabled ? loadOpenTabs() : null;
     try {
-      const applied = restoredApplied();
-      const restarted = applied ? null : await launchRestored();
-      const pick = chooseLaunchRestore(applied, restarted, applied || !reopenEnabled ? null : loadOpenTabs());
+      const pick = chooseLaunchRestore(applied, restarted, kept);
       if (pick.state) {
-        restoredTabs = applyRestored(pick.state, live, r);
+        restoredTabs = applyRestored(pick.state, live, r, resumesDead(pick.source));
         reopened = restoredTabs && pick.source === "reopen";
       }
-      if (!applied) markRestoredApplied();
     } catch (err) {
+      restoreFailed = true;
       console.warn("onglets du lancement précédent non rouverts", describeError(err));
     }
+    if (!applied) markRestoredApplied();
+    openTabsWritable = mayOverwriteKept(restoredTabs, kept, restoreFailed);
     // 2. État de l'interface, puis signal « prêt » au watchdog du cœur, une
     //    fois le rattachement répondu, le rejeu fait et une image peinte.
     //    Un échec de `get_ui_info` seul n'empêche pas `ui_ready` : l'interface

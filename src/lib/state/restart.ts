@@ -412,13 +412,16 @@ export type RestorePlan = {
  * vivante (même clé de l'hôte : rattachement ; sinon même `session_id` du CLI
  * dans `resumed_from` : reprise faite par le nouvel hôte), chacune au plus
  * une fois ; à défaut, reprise par `--resume` s'il a un `session_id` et un
- * dossier, sinon sélecteur. Seules les sessions `main` comptent.
+ * dossier, sinon sélecteur. Seules les sessions `main` vivantes (`running`)
+ * comptent.
  */
 export function planRestore(
   restored: RestartState,
   live: readonly Pick<SessionResync, "session" | "role" | "resumed_from" | "running">[],
 ): RestorePlan {
-  const mains = live.filter((r) => r.role === "main");
+  // Une session sortie (rendue une fois par l'hôte avec son `exited`) n'est
+  // jamais rattachée : son onglet est repris comme si elle était absente.
+  const mains = live.filter((r) => r.role === "main" && r.running);
   const used = new Set<SessionKey>();
   const tabs = restored.tabs.map((t): RestoredTab => {
     const byKey = t.session !== null ? mains.find((r) => r.session === t.session && !used.has(r.session)) : undefined;
@@ -435,7 +438,7 @@ export function planRestore(
     if (t.cli_session_id !== null && t.cwd) return { ...base, live: null, resume: { cwd: t.cwd, sessionId: t.cli_session_id } };
     return { ...base, live: null, resume: null };
   });
-  const extra = mains.filter((r) => r.running && !used.has(r.session)).map((r) => r.session);
+  const extra = mains.filter((r) => !used.has(r.session)).map((r) => r.session);
   const active = tabs.length === 0 ? 0 : Math.min(Math.max(0, Math.trunc(restored.active) || 0), tabs.length - 1);
   return { tabs, active, extra };
 }
