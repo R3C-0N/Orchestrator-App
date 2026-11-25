@@ -237,3 +237,131 @@ test("J18 : fermer un onglet dont le pont est déconnecté efface l'entrée de r
   await expect.poll(stored).toEqual([]);
   await expect.poll(async () => (await of(page, "stop_session")).map((a) => a.session)).toEqual(["k2"]);
 });
+
+// --- Décision 25 : onglets rouverts au lancement suivant -------------------------
+
+const OPEN_TABS = "orchestrator.openTabs.v1";
+const SID1 = "00000000-0000-4000-8000-000000000001";
+const SID2 = "00000000-0000-4000-8000-000000000002";
+
+/** État laissé par la fermeture précédente : A, un sélecteur vide, B (active, exposée). */
+async function seedClosedApp(page: Page) {
+  await page.addInitScript(
+    ([key, a, b]) => {
+      localStorage.setItem(
+        key,
+        JSON.stringify({
+          v: 1,
+          state: {
+            tabs: [
+              { session: "old-1", cli_session_id: a, cwd: "C:\\proj", draft: "brouillon A", sent: ["envoi a"] },
+              { session: null, cli_session_id: null, cwd: null, draft: "", sent: [] },
+              { session: "old-2", cli_session_id: b, cwd: "C:\\proj", draft: "", sent: [] },
+            ],
+            active: 2,
+            ui: "{}",
+          },
+        }),
+      );
+      localStorage.setItem(
+        "orchestrator.remoteControl",
+        JSON.stringify({ [b]: { bridgeSessionId: "cse_e2eclosed", name: "proj · Autre session", at: Date.now() } }),
+      );
+    },
+    [OPEN_TABS, SID1, SID2],
+  );
+}
+
+test("décision 25 : les onglets de la fermeture précédente sont rouverts, chaque conversation reprise par --resume", async ({ page }) => {
+  const dialogs: string[] = [];
+  page.on("dialog", (d) => {
+    dialogs.push(d.type());
+    void d.dismiss();
+  });
+  await seedClosedApp(page);
+  await withRemote(page);
+  await open(page, { fromArgs: false, launchError: null });
+  const tabs = page.getByTestId("tab");
+  await expect(tabs).toHaveCount(3);
+  // Ordre de la barre et onglet actif gardés ; aucune session sans `--resume`.
+  await expect
+    .poll(async () => (await of(page, "start_session")).map((a) => [a.cwd, a.resume]))
+    .toEqual([
+      ["C:\\proj", SID1],
+      ["C:\\proj", SID2],
+    ]);
+  await expect(tabs.nth(2).getByRole("tab")).toHaveAttribute("aria-selected", "true");
+  await expect(page.locator(PROMPT)).toBeEnabled();
+  // La conversation exposée se reconnecte à la même session claude.ai.
+  await expect
+    .poll(() => of(page, "remote_control"))
+    .toEqual([{ session: "k2", req: { enabled: true, name: "proj · Autre session", reattach_session_id: "cse_e2eclosed" } }]);
+  // Saisie et historique ↑↓ gardés ; l'onglet vide rouvre le sélecteur des projets.
+  await tabs.nth(0).getByRole("tab").click();
+  await expect(page.locator(PROMPT)).toHaveValue("brouillon A");
+  await tabs.nth(1).getByRole("tab").click();
+  await expect(page.getByTestId("project-picker")).toBeVisible();
+  await expect(tabs.nth(1)).toContainText("Nouvel onglet");
+
+  // Un rechargement de l'interface ne rouvre pas une seconde fois.
+  await page.reload();
+  await expect(page.getByTestId("project-picker")).toBeVisible();
+  await expect(tabs).toHaveCount(1);
+  expect(await of(page, "start_session")).toEqual([]);
+  expect(dialogs).toEqual([]);
+});
+
+test("décision 25 : reprise impossible (session effacée, dossier supprimé) : erreur lisible dans l'onglet, sans boîte", async ({ page }) => {
+  const dialogs: string[] = [];
+  page.on("dialog", (d) => {
+    dialogs.push(d.type());
+    void d.dismiss();
+  });
+  await seedClosedApp(page);
+  // Le premier démarrage (la reprise de A) échoue.
+  await open(page, { fromArgs: false, launchError: null, failStarts: 1 });
+  const tabs = page.getByTestId("tab");
+  await expect(tabs).toHaveCount(3);
+  await expect(page.locator(PROMPT)).toBeEnabled();
+  await tabs.nth(0).getByRole("tab").click();
+  await expect(page.locator(".banner.error")).toContainText("claude.exe absent (simulé)");
+  await expect(page.getByTestId("start-retry")).toBeVisible();
+  // L'onglet en échec reste gardé avec sa conversation pour le lancement suivant.
+  await expect
+    .poll(() => page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? "null")?.state?.tabs?.[0]?.cli_session_id, OPEN_TABS))
+    .toBe(SID1);
+  expect(dialogs).toEqual([]);
+});
+
+test("décision 25 : l'état est écrit au fil de l'eau ; un nouveau lancement rouvre l'onglet (sans fermeture propre)", async ({ page }) => {
+  await open(page, { fromArgs: true, launchError: null });
+  await expect(page.locator(PROMPT)).toBeEnabled();
+  await page.locator(PROMPT).fill("à garder");
+  await expect
+    .poll(() => page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? "null")?.state?.tabs, OPEN_TABS))
+    .toEqual([{ session: "k1", cli_session_id: "s", cwd: "C:\\cwd", draft: "à garder", sent: [] }]);
+
+  // Nouveau « processus » : même `localStorage`, `sessionStorage` neuf ; la
+  // page d'avant n'a jamais été fermée (plantage).
+  const next = await page.context().newPage();
+  await open(next, { fromArgs: false, launchError: null });
+  await expect(next.getByTestId("tab")).toHaveCount(1);
+  await expect.poll(async () => (await of(next, "start_session")).map((a) => [a.cwd, a.resume])).toEqual([["C:\\cwd", "s"]]);
+  await expect(next.locator(PROMPT)).toHaveValue("à garder");
+});
+
+test("décision 25 : un dossier passé en argument s'ouvre dans un onglet de plus, après les onglets rouverts", async ({ page }) => {
+  await seedClosedApp(page);
+  await open(page, { fromArgs: true, launchError: "avertissement de lancement" });
+  const tabs = page.getByTestId("tab");
+  await expect(tabs).toHaveCount(4);
+  await expect(tabs.nth(3).getByRole("tab")).toHaveAttribute("aria-selected", "true");
+  await expect
+    .poll(async () => (await of(page, "start_session")).map((a) => [a.cwd, a.resume]))
+    .toEqual([
+      ["C:\\proj", SID1],
+      ["C:\\proj", SID2],
+      ["C:\\cwd", null],
+    ]);
+  await expect(page.getByTestId("launch-error")).toContainText("avertissement de lancement");
+});

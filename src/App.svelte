@@ -151,6 +151,13 @@
     type HostBanner,
     type RestartAction,
   } from "./lib/state/restart";
+  import {
+    OPEN_TABS_SAVE_DELAY_MS,
+    chooseLaunchRestore,
+    loadOpenTabs,
+    saveOpenTabs,
+    serializeOpenTabs,
+  } from "./lib/state/openTabs";
   import type { CoreUpdateStatus } from "./lib/core/bindings/CoreUpdateStatus";
   import type { RestartState } from "./lib/core/bindings/RestartState";
   import {
@@ -175,6 +182,12 @@
   // chargé qu'à ce moment (import dynamique, hors du bundle principal).
   const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
   const mockMode = new URLSearchParams(location.search).has("mock") || !inTauri;
+  /**
+   * Onglets gardés rouverts au montage (décision 25) : toujours dans l'app ;
+   * en mode simulé seulement avec `?reopen` (les tests partagent sinon le
+   * `localStorage` d'une page à l'autre du même contexte).
+   */
+  const reopenEnabled = !mockMode || new URLSearchParams(location.search).has("reopen");
 
   /**
    * Magasin de la session affichée. Une reprise en crée un neuf (plan 1.5) :
@@ -1058,7 +1071,9 @@
         id: t.id,
         kind: t.kind,
         session: t.session ?? (mockMode && t.mockReady ? "mock-1" : null),
-        cliSessionId: t.store.meta.sessionId,
+        // Reprise pas encore confirmée (`init` pas arrivé) ou en échec : la
+        // conversation visée reste celle de l'onglet.
+        cliSessionId: t.store.cliSessionId ?? t.startFailed?.resumeId ?? null,
         cwd: t.phase === "projects" ? null : t.phase === "sessions" ? t.projectPath : (t.store.meta.cwd ?? t.cwd),
         draft: t.draft,
         sent: t.sent,
@@ -1625,6 +1640,40 @@
     if (booted) scheduleSave();
   });
 
+  // Décision 25 : onglets ouverts, gardés pour le lancement suivant
+  // (`state/openTabs.ts`). L'effet lit l'état complet de la barre (ordre,
+  // onglet actif, `session_id`, dossiers, saisies) et l'écrit 300 ms après le
+  // dernier changement : au fil de l'eau, pour survivre à un plantage ;
+  // `pagehide` écrit ce qui reste. Rien avant la fin du montage.
+  let openTabsJson: string | null = null;
+  let openTabsTimer: ReturnType<typeof setTimeout> | null = null;
+  function flushOpenTabs(): void {
+    if (openTabsTimer !== null) clearTimeout(openTabsTimer);
+    openTabsTimer = null;
+    if (!booted) return;
+    try {
+      saveOpenTabs(serializeOpenTabs(restartState()));
+    } catch {
+      // Jamais bloquant.
+    }
+  }
+  $effect(() => {
+    if (!booted) return;
+    let json: string;
+    try {
+      json = serializeOpenTabs(restartState());
+    } catch {
+      return;
+    }
+    if (json === openTabsJson) return;
+    openTabsJson = json;
+    if (openTabsTimer !== null) clearTimeout(openTabsTimer);
+    openTabsTimer = setTimeout(() => {
+      openTabsTimer = null;
+      saveOpenTabs(json);
+    }, OPEN_TABS_SAVE_DELAY_MS);
+  });
+
   /**
    * Magasin d'une session rattachée : la principale a les crochets de l'app
    * (palette, latence). La conversation d'une amélioration (J16) a un magasin
@@ -1772,15 +1821,23 @@
     // 1 bis. J17 : lancement après un redémarrage pour mise à jour du cœur
     //    (`LaunchInfo.restored`) : onglets rouverts dans leur ordre, une seule
     //    fois par processus (un rechargement de l'interface ne le rejoue pas).
+    //    Sinon, décision 25 : onglets ouverts à la fermeture précédente
+    //    (`state/openTabs.ts`), rouverts de la même façon (chaque conversation
+    //    reprise par `--resume`). La restauration est marquée faite au premier
+    //    montage même sans rien à rouvrir : un rechargement ne la joue jamais.
     let restoredTabs = false;
+    let reopened = false;
     try {
-      const restored = await launchRestored();
-      if (restored && !restoredApplied()) {
-        restoredTabs = applyRestored(restored, live, r);
-        markRestoredApplied();
+      const applied = restoredApplied();
+      const restarted = applied ? null : await launchRestored();
+      const pick = chooseLaunchRestore(applied, restarted, applied || !reopenEnabled ? null : loadOpenTabs());
+      if (pick.state) {
+        restoredTabs = applyRestored(pick.state, live, r);
+        reopened = restoredTabs && pick.source === "reopen";
       }
+      if (!applied) markRestoredApplied();
     } catch (err) {
-      console.warn("onglets du redémarrage non rouverts", describeError(err));
+      console.warn("onglets du lancement précédent non rouverts", describeError(err));
     }
     // 2. État de l'interface, puis signal « prêt » au watchdog du cœur, une
     //    fois le rattachement répondu, le rejeu fait et une image peinte.
@@ -1802,6 +1859,19 @@
         if (mockMode) restoreUi(saved);
       } catch (err) {
         startError = mockMode ? String(err) : describeError(err);
+      }
+    } else if (reopened && !mockMode) {
+      // Onglets rouverts : l'avertissement de lancement reste affiché, et un
+      // dossier passé en argument s'ouvre dans un onglet de plus.
+      try {
+        const info = await launchInfo();
+        launchError = info.launch_error;
+        if (info.cwd_from_args) {
+          newTab();
+          await startNew(info.cwd);
+        }
+      } catch (err) {
+        console.warn("get_launch_info", describeError(err));
       }
     }
     // 4. J16 : conversation d'amélioration encore vivante (cycle en cours, ou
@@ -1881,6 +1951,7 @@
       if (saveTimer !== null) clearTimeout(saveTimer);
       saveTimer = null;
       saveUi();
+      flushOpenTabs();
     };
     window.addEventListener("pagehide", onHide);
     window.addEventListener("beforeunload", onHide);
@@ -1929,6 +2000,7 @@
       window.removeEventListener("pagehide", onHide);
       window.removeEventListener("beforeunload", onHide);
       if (saveTimer !== null) clearTimeout(saveTimer);
+      if (openTabsTimer !== null) clearTimeout(openTabsTimer);
     };
   });
 
