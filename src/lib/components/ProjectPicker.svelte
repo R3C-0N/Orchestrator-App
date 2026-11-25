@@ -9,7 +9,11 @@
   //
   // Clavier : saisie = filtre, ↑/↓, Entrée ouvre, Échap annule (si `oncancel`).
   import { onMount } from "svelte";
-  import { ProjectList, projectLabel, relativeTime } from "../state/sessions.svelte";
+  //
+  // Un chemin absolu tapé dans le filtre (`typedFolder`) ajoute en tête
+  // l'entrée « Ouvrir le dossier … », sélectionnée d'office : on peut ainsi
+  // lancer une conversation dans un dossier qui n'en a encore eu aucune.
+  import { ProjectList, projectLabel, relativeTime, typedFolder } from "../state/sessions.svelte";
   import type { ProjectSummary } from "../core/bindings/ProjectSummary";
 
   let {
@@ -18,12 +22,21 @@
     oncancel,
   }: {
     list?: ProjectList;
-    onpick: (path: string, project: ProjectSummary) => void;
+    /** `project` absent : dossier tapé à la main, hors des projets récents. */
+    onpick: (path: string, project?: ProjectSummary) => void;
     oncancel?: () => void;
   } = $props();
 
   let input: HTMLInputElement | undefined = $state();
   let listEl: HTMLElement | undefined = $state();
+  const folder = $derived(typedFolder(list.filter));
+  /** L'entrée « Ouvrir le dossier » a la sélection (sinon `list.selected`). */
+  let onFolder = $state(false);
+
+  $effect(() => {
+    // Nouveau chemin tapé : il prend la sélection.
+    onFolder = folder !== null;
+  });
 
   onMount(() => {
     input?.focus();
@@ -32,6 +45,10 @@
 
   function pick(p: ProjectSummary | null) {
     if (p && list.isEnabled(p) && p.path) onpick(p.path, p);
+  }
+
+  function pickFolder() {
+    if (folder) onpick(folder);
   }
 
   /** Entrée ou Espace sur une option qui a le focus (clic au clavier). */
@@ -45,11 +62,20 @@
   function onkeydown(e: KeyboardEvent) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      list.move(e.key === "ArrowDown" ? 1 : -1);
+      const down = e.key === "ArrowDown";
+      if (onFolder) {
+        if (down && list.current) onFolder = false;
+        return;
+      }
+      const before = list.selected;
+      list.move(down ? 1 : -1);
+      // ↑ depuis la première entrée choisissable : retour au dossier tapé.
+      if (!down && folder && list.selected === before) onFolder = true;
       listEl?.querySelector(`[data-index="${list.selected}"]`)?.scrollIntoView({ block: "nearest" });
     } else if (e.key === "Enter") {
       e.preventDefault();
-      pick(list.current);
+      if (onFolder) pickFolder();
+      else pick(list.current);
     } else if (e.key === "Escape" && oncancel) {
       e.preventDefault();
       oncancel();
@@ -69,8 +95,8 @@
       role="combobox"
       aria-expanded="true"
       aria-controls="project-listbox"
-      aria-activedescendant={list.current ? `project-opt-${list.selected}` : undefined}
-      placeholder="filtrer"
+      aria-activedescendant={onFolder ? "project-opt-folder" : list.current ? `project-opt-${list.selected}` : undefined}
+      placeholder="filtrer, ou coller le chemin d'un dossier"
       aria-label="Filtrer les projets"
       spellcheck="false"
       autocomplete="off"
@@ -78,16 +104,33 @@
   </div>
   <div class="rule"></div>
   <ul bind:this={listEl} id="project-listbox" role="listbox" aria-label="Projets">
+    {#if folder}
+      <li
+        role="option"
+        aria-selected={onFolder}
+        data-testid="project-folder"
+        class:sel={onFolder}
+        id="project-opt-folder"
+        tabindex="-1"
+        onmousemove={() => (onFolder = true)}
+        onclick={pickFolder}
+        onkeydown={(e) => activate(e, pickFolder)}
+      >
+        <span class="mark">{onFolder ? "❯" : " "}</span>
+        <span class="path">Ouvrir le dossier {folder}</span>
+        <span class="info">nouvelle conversation possible</span>
+      </li>
+    {/if}
     {#if list.loading}
       <li class="dim">Lecture de ~/.claude/projects…</li>
     {:else if list.error}
       <li class="err" data-testid="picker-error">{list.error}</li>
-    {:else if list.visible.length === 0}
+    {:else if list.visible.length === 0 && !folder}
       <li class="dim">{list.items.length === 0 ? "Aucun projet dans ~/.claude/projects." : "Aucun projet ne correspond."}</li>
     {/if}
     {#each list.visible as p, i (p.encoded)}
       {@const enabled = list.isEnabled(p)}
-      {@const sel = i === list.selected && enabled}
+      {@const sel = i === list.selected && enabled && !onFolder}
       <li
         role="option"
         aria-selected={sel}
@@ -98,7 +141,12 @@
         class:gone={!enabled}
         id="project-opt-{i}"
         tabindex="-1"
-        onmousemove={() => enabled && (list.selected = i)}
+        onmousemove={() => {
+          if (enabled) {
+            list.selected = i;
+            onFolder = false;
+          }
+        }}
         onclick={() => pick(p)}
         onkeydown={(e) => activate(e, () => pick(p))}
       >
@@ -113,7 +161,7 @@
   </ul>
   <div class="rule"></div>
   <div class="foot">
-    ↑/↓ naviguer · Entrée ouvrir{oncancel ? " · Échap annuler" : ""}
+    ↑/↓ naviguer · Entrée ouvrir · chemin d'un dossier pour en ouvrir un nouveau{oncancel ? " · Échap annuler" : ""}
     {#if list.loadMs !== null}· {list.items.length} projets · {list.loadMs} ms{/if}
   </div>
 </section>
