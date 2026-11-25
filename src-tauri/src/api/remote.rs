@@ -11,16 +11,19 @@
 //! suivent la réponse `Attached` partent vers la nouvelle page, sans trou
 //! ni doublon de `seq`. Les événements d'une session encore inconnue (lancée,
 //! réponse `Started` pas encore lue) sont gardés puis rendus dans l'ordre à
-//! sa route.
+//! sa route, y compris quand une page est rattachée : l'hôte émet `starting`,
+//! `ready` (`remote_control_available`, commandes, modèles) avant de
+//! répondre `Started`. Tant qu'un lancement est en vol ([`StartGuard`]), une
+//! session sans route attend ; sans lancement en vol, elle part vers la page.
 //!
 //! Pipe coupé : état [`HostStatus::Lost`] (bandeau « hôte arrêté ») ; la
 //! requête suivante reconnecte (et relance l'hôte au besoin). Remplacé par
 //! un autre client : pas de reconnexion automatique (deux fenêtres se
 //! voleraient la place).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -79,6 +82,11 @@ struct Routes {
     ui: Option<Attachment>,
     /// Événements de sessions sans route, dans l'ordre.
     unrouted: HashMap<SessionKey, Vec<CoreEvent>>,
+    /// Lancements (`StartMain`) en vol : tant qu'il en reste, une session
+    /// sans route n'est pas envoyée à la page rattachée (c'est peut-être
+    /// celle qui démarre) mais gardée dans `unrouted`.
+    starts: HashSet<u64>,
+    next_start: u64,
     /// Dernier `seq` vu par session (notice `host.stopped` à la suite).
     last_seq: HashMap<SessionKey, u64>,
     /// `page_gen` du dernier `Attach` ou `Detach` envoyé à l'hôte (0
@@ -120,7 +128,14 @@ impl Router {
                     continue;
                 }
                 r.last_seq.insert(ev.session.clone(), ev.seq);
-                let dest = r.by_session.get(&ev.session).or(r.ui.as_ref()).cloned();
+                // Session sans route pendant un lancement : gardée pour la
+                // route que posera `Started` (événements émis par l'hôte
+                // avant sa réponse), même avec une page rattachée.
+                let dest = match r.by_session.get(&ev.session) {
+                    Some(a) => Some(a.clone()),
+                    None if r.starts.is_empty() => r.ui.clone(),
+                    None => None,
+                };
                 match dest {
                     Some(a) => match groups.last_mut() {
                         Some((last, evs)) if Arc::ptr_eq(&last.sink, &a.sink) => evs.push(ev),
@@ -145,6 +160,49 @@ impl Router {
                 tracing::debug!(page_gen = a.page_gen, "lot pour une page partie : ignoré");
             }
         }
+    }
+
+    /// Lancement en vol jusqu'à la destruction du jeton (rappel de la
+    /// réponse exécuté, ou abandonné : pipe coupé, échec d'envoi).
+    fn begin_start(self: &Arc<Self>) -> StartGuard {
+        let mut r = self.inner.lock().unwrap();
+        r.next_start += 1;
+        let id = r.next_start;
+        r.starts.insert(id);
+        StartGuard {
+            router: Arc::downgrade(self),
+            id,
+        }
+    }
+
+    /// Fin du lancement `id`. Plus aucun en vol : les événements gardés de
+    /// sessions restées sans route (lancement refusé ou échoué) partent vers
+    /// la page rattachée, comme avant ; sans page, ils attendent
+    /// l'instantané du prochain rattachement.
+    fn end_start(&self, id: u64) {
+        let out: Vec<(Attachment, Vec<CoreEvent>)> = {
+            let mut r = self.inner.lock().unwrap();
+            r.starts.remove(&id);
+            if !r.starts.is_empty() {
+                return;
+            }
+            let Some(ui) = r.ui.clone() else {
+                return;
+            };
+            r.unrouted
+                .drain()
+                .filter(|(_, evs)| !evs.is_empty())
+                .map(|(_, evs)| (ui.clone(), evs))
+                .collect()
+        };
+        for (a, evs) in out {
+            (a.sink)(evs);
+        }
+    }
+
+    /// Lancements en vol (tests).
+    pub fn starts_in_flight(&self) -> usize {
+        self.inner.lock().unwrap().starts.len()
     }
 
     /// Session `key` lancée par `start_session` : sa route, puis les
@@ -294,6 +352,22 @@ impl Router {
         r.unrouted.clear();
         r.last_seq.clear();
         r.ui.clone()
+    }
+}
+
+/// Jeton d'un lancement en vol ([`Router::begin_start`]) ; sa destruction
+/// le termine. Tenu par le rappel de la réponse `StartMain` : détruit après
+/// la pose de la route, ou avec la requête abandonnée.
+struct StartGuard {
+    router: Weak<Router>,
+    id: u64,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if let Some(r) = self.router.upgrade() {
+            r.end_start(self.id);
+        }
     }
 }
 
@@ -627,10 +701,14 @@ impl SessionBackend for Arc<RemoteBackend> {
         Box::pin(async move {
             let conn = self.connection().await?;
             let router = self.router.clone();
+            // Avant l'envoi : les événements de la session qui démarre
+            // peuvent précéder la réponse.
+            let guard = self.router.begin_start();
             let hook: client::Hook = Box::new(move |res| {
                 if let Ok(Response::Started(s)) = res {
                     router.route(s.session.clone(), page);
                 }
+                drop(guard);
             });
             match conn
                 .request_with(Request::StartMain(req), Some(hook), self.t_slow())

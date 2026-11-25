@@ -1111,3 +1111,136 @@ async fn restarted_app_gets_the_bridge_state_back_without_asking_the_cli() {
         "{rest:?}"
     );
 }
+
+/// Correctif J18 : page rattachée, lancement en vol. Les événements d'une
+/// session encore sans route attendent la réponse : `Started` les rend au
+/// canal du lancement ; un lancement refusé les rend à la page (comme
+/// avant). Une session déjà routée continue sans attendre.
+#[tokio::test(flavor = "multi_thread")]
+async fn early_events_wait_for_the_start_even_with_an_attached_page() {
+    let name = pipe_name();
+    let known = SessionKey("connue".into());
+    let fresh = SessionKey("neuve".into());
+    let rf = SessionKey("refusee".into());
+    let mut server = listen(&name);
+    let (kn, fr) = (known.clone(), fresh.clone());
+    let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let (id, req) = next_request(&mut server).await;
+        let gen = match req {
+            Request::Attach { page_gen } => page_gen,
+            r => panic!("Attach attendu : {r:?}"),
+        };
+        respond(
+            &mut server,
+            id,
+            Response::Attached {
+                sessions: vec![SessionResync {
+                    session: kn.clone(),
+                    role: SessionRole::Main,
+                    cwd: ".".into(),
+                    pid: 1,
+                    resumed_from: None,
+                    history: None,
+                    events: vec![ev(&kn, 1)],
+                    running: true,
+                }],
+            },
+        )
+        .await;
+        // Lancement accepté : 1..=3 de la session neuve avant `Started`,
+        // la session connue continue entre-temps.
+        let (id, _) = next_request(&mut server).await;
+        push(&mut server, gen, (1..=3).map(|n| ev(&fr, n)).collect()).await;
+        push(&mut server, gen, vec![ev(&kn, 2)]).await;
+        step_rx.recv().await.unwrap();
+        started(&mut server, id, &fr).await;
+        push(&mut server, gen, vec![ev(&fr, 4)]).await;
+        // Lancement refusé : ses événements reviennent à la page.
+        let (id, _) = next_request(&mut server).await;
+        push(&mut server, gen, (1..=2).map(|n| ev(&rf, n)).collect()).await;
+        write_frame(
+            &mut server,
+            &Frame::Response {
+                id,
+                res: Err(CoreError::Rejected("page rechargée".into())),
+            },
+        )
+        .await
+        .unwrap();
+        drain(&mut server, Duration::from_millis(300)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let (psink, page) = recording_sink();
+    backend
+        .attach_all(Attachment {
+            sink: psink,
+            page_gen: 1,
+        })
+        .await
+        .unwrap();
+    let (ssink, start) = recording_sink();
+    let b = backend.clone();
+    let first = tokio::spawn(async move {
+        b.start_main(
+            start_req(),
+            Attachment {
+                sink: ssink,
+                page_gen: 1,
+            },
+        )
+        .await
+    });
+    let wait = |got: Arc<Mutex<Vec<CoreEvent>>>, f: fn(&[CoreEvent]) -> bool| async move {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !f(&got.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+    // La session connue n'attend pas le lancement.
+    assert!(
+        wait(page.clone(), |e| e.iter().any(|e| e.session.0 == "connue")).await,
+        "session routée retenue pendant le lancement"
+    );
+    assert!(
+        page.lock().unwrap().iter().all(|e| e.session.0 == "connue"),
+        "session qui démarre partie vers la page"
+    );
+    assert_eq!(backend.router().starts_in_flight(), 1);
+    step_tx.send(()).unwrap();
+    assert_eq!(first.await.unwrap().unwrap().session, fresh);
+    assert!(
+        wait(start.clone(), |e| e.len() >= 4).await,
+        "suite du lancement"
+    );
+    let seqs: Vec<u64> = start.lock().unwrap().iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4], "dans l'ordre, sans doublon");
+    assert_eq!(backend.router().starts_in_flight(), 0);
+
+    let (rsink, _) = recording_sink();
+    let e = backend
+        .start_main(
+            start_req(),
+            Attachment {
+                sink: rsink,
+                page_gen: 1,
+            },
+        )
+        .await;
+    assert!(matches!(e, Err(CoreError::Rejected(_))), "{e:?}");
+    assert!(
+        wait(page.clone(), |e| e
+            .iter()
+            .filter(|e| e.session.0 == "refusee")
+            .count()
+            == 2)
+        .await,
+        "événements du lancement refusé rendus à la page"
+    );
+    assert_eq!(backend.router().starts_in_flight(), 0);
+    srv.await.unwrap();
+}

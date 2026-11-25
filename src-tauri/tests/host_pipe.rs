@@ -1253,3 +1253,123 @@ async fn zero_hold_cancels_previous_hold() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Événements d'une session reçus par une destination de test.
+fn recording(
+    page_gen: u64,
+) -> (
+    orchestrator_lib::process::supervisor::Attachment,
+    std::sync::Arc<std::sync::Mutex<Vec<CoreEvent>>>,
+) {
+    let got: std::sync::Arc<std::sync::Mutex<Vec<CoreEvent>>> = Default::default();
+    let g = got.clone();
+    let sink: orchestrator_lib::state::batcher::Sink = std::sync::Arc::new(move |b| {
+        g.lock().unwrap().extend(b);
+        true
+    });
+    (
+        orchestrator_lib::process::supervisor::Attachment { sink, page_gen },
+        got,
+    )
+}
+
+/// Correctif J18 : page rattachée (`attach_sessions`), puis `start_session`
+/// par le backend distant, contre le vrai hôte et le faux CLI. Les
+/// événements émis par l'hôte avant que l'app lise `Started` (`starting`,
+/// `ready`, `status`) arrivent sur le canal de `start_session`, dans l'ordre,
+/// sans trou ni doublon, et pas sur celui de la page : `ready` y porte
+/// `remote_control_available` (bouton « Accès mobile »).
+#[tokio::test(flavor = "multi_thread")]
+async fn start_with_an_attached_page_routes_ready_to_the_start_channel() {
+    use orchestrator_lib::api::backend::SessionBackend;
+    use orchestrator_lib::api::remote::RemoteBackend;
+    use orchestrator_lib::host::client::{ClientConfig, HelloInfo, HostCheck};
+
+    let pipe = unique_pipe();
+    let host = start_host(config(&pipe));
+    let dir = temp_dir("startpage");
+    let cfg = ClientConfig {
+        pipe: pipe.clone(),
+        check: HostCheck::Exact(std::env::current_exe().unwrap()),
+        spawn: None,
+        hello: HelloInfo::current(),
+        connect_timeout: Duration::from_secs(10),
+    };
+    // Sans lancement d'hôte : `NotFound` tant que le serveur n'écoute pas.
+    let t0 = Instant::now();
+    let backend = loop {
+        match RemoteBackend::connect(cfg.clone()).await {
+            Ok(b) => break b,
+            Err(e) if t0.elapsed() < Duration::from_secs(10) => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("hôte de test injoignable : {e:?}"),
+        }
+    };
+    let (page, page_got) = recording(1);
+    assert!(backend.attach_all(page).await.unwrap().is_empty());
+    let (start, start_got) = recording(1);
+    let started = backend
+        .start_main(
+            StartMain {
+                cwd: dir.display().to_string(),
+                resume: None,
+                model: None,
+            },
+            start,
+        )
+        .await
+        .unwrap();
+    let key = started.session.clone();
+    let t0 = Instant::now();
+    while !start_got
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e.body, EventBody::Ready { .. }))
+        && t0.elapsed() < Duration::from_secs(10)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let got = start_got.lock().unwrap().clone();
+    let leaked: Vec<String> = page_got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.session == key)
+        .map(|e| format!("{}:{:?}", e.seq, e.body))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "événements de la session partis vers la page : {leaked:?}"
+    );
+    assert!(
+        matches!(
+            got.first().map(|e| &e.body),
+            Some(EventBody::Starting { .. })
+        ),
+        "premier événement du canal de start_session : {:?}",
+        got.first().map(|e| &e.body)
+    );
+    let ready = got
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::Ready {
+                remote_control_available,
+                ..
+            } => Some(*remote_control_available),
+            _ => None,
+        })
+        .expect("ready sur le canal de start_session");
+    assert_eq!(ready, Some(true));
+    for w in got.windows(2) {
+        assert_eq!(w[1].seq, w[0].seq + 1, "trou ou doublon de seq");
+    }
+    assert!(got.iter().all(|e| e.session == key));
+    assert_eq!(backend.router().starts_in_flight(), 0, "lancement terminé");
+    backend.stop_all().await;
+    assert_exits(started.pid, Duration::from_secs(10), "StopAll").await;
+    host.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
