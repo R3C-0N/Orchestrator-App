@@ -15,6 +15,12 @@
 //! `ready` (`remote_control_available`, commandes, modèles) avant de
 //! répondre `Started`. Tant qu'un lancement est en vol ([`StartGuard`]), une
 //! session sans route attend ; sans lancement en vol, elle part vers la page.
+//! Le jeton est tenu par l'appel `start_main` lui-même (jamais par le rappel
+//! du fil de lecture) : il prend fin avec la réponse, le délai ou la coupure,
+//! hors des verrous du client ; une réponse tardive pose encore la route.
+//! Toutes les remises aux canaux passent par un même verrou d'envoi, pris
+//! avant celui des routes : l'ordre d'une session est gardé même quand un
+//! lancement se termine sur un autre fil qu'un lot en cours.
 //!
 //! Pipe coupé : état [`HostStatus::Lost`] (bandeau « hôte arrêté ») ; la
 //! requête suivante reconnecte (et relance l'hôte au besoin). Remplacé par
@@ -23,7 +29,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -105,15 +111,28 @@ pub const HOST_INCOMPATIBLE: &str = "host.incompatible";
 #[derive(Default)]
 pub struct Router {
     inner: Mutex<Routes>,
+    /// Sérialise les remises aux canaux (toujours pris avant `inner`) : un
+    /// lot calculé sous `inner` est remis avant qu'un autre fil n'en
+    /// calcule un suivant.
+    send: Mutex<()>,
 }
 
 impl Router {
+    fn routes(&self) -> MutexGuard<'_, Routes> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sending(&self) -> MutexGuard<'_, ()> {
+        self.send.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Lot `Push::Events` : chaque événement part vers la route de sa
     /// session (dans l'ordre), sinon vers la page rattachée, sinon attend.
     pub fn deliver(&self, page_gen: u64, batch: Vec<CoreEvent>) {
+        let _send = self.sending();
         let mut groups: Vec<(Attachment, Vec<CoreEvent>)> = Vec::new();
         {
-            let mut r = self.inner.lock().unwrap();
+            let mut r = self.routes();
             if page_gen < r.host_gen {
                 tracing::debug!(
                     page_gen,
@@ -162,10 +181,11 @@ impl Router {
         }
     }
 
-    /// Lancement en vol jusqu'à la destruction du jeton (rappel de la
-    /// réponse exécuté, ou abandonné : pipe coupé, échec d'envoi).
+    /// Lancement en vol jusqu'à la destruction du jeton, tenu par l'appel
+    /// `start_main` : réponse reçue (route déjà posée par le rappel), délai
+    /// dépassé, pipe coupé, ou appel abandonné.
     fn begin_start(self: &Arc<Self>) -> StartGuard {
-        let mut r = self.inner.lock().unwrap();
+        let mut r = self.routes();
         r.next_start += 1;
         let id = r.next_start;
         r.starts.insert(id);
@@ -180,8 +200,9 @@ impl Router {
     /// la page rattachée, comme avant ; sans page, ils attendent
     /// l'instantané du prochain rattachement.
     fn end_start(&self, id: u64) {
+        let _send = self.sending();
         let out: Vec<(Attachment, Vec<CoreEvent>)> = {
-            let mut r = self.inner.lock().unwrap();
+            let mut r = self.routes();
             r.starts.remove(&id);
             if !r.starts.is_empty() {
                 return;
@@ -202,20 +223,43 @@ impl Router {
 
     /// Lancements en vol (tests).
     pub fn starts_in_flight(&self) -> usize {
-        self.inner.lock().unwrap().starts.len()
+        self.routes().starts.len()
     }
 
     /// Session `key` lancée par `start_session` : sa route, puis les
     /// événements déjà reçus pour elle.
+    ///
+    /// Page rechargée pendant le lancement (route existante ou page
+    /// rattachée d'une génération plus récente) : la route récente est
+    /// gardée, les événements retenus y partent.
     fn route(&self, key: SessionKey, page: Attachment) {
-        let early = {
-            let mut r = self.inner.lock().unwrap();
-            r.by_session.insert(key.clone(), page.clone());
-            r.unrouted.remove(&key)
+        let _send = self.sending();
+        let (dest, early) = {
+            let mut r = self.routes();
+            let newer = r
+                .by_session
+                .get(&key)
+                .filter(|a| a.page_gen > page.page_gen)
+                .or(r.ui.as_ref().filter(|a| a.page_gen > page.page_gen))
+                .cloned();
+            let dest = match newer {
+                Some(a) => {
+                    tracing::warn!(
+                        session = %key.0,
+                        page_gen = page.page_gen,
+                        newer = a.page_gen,
+                        "Started d'une page rechargée : route récente gardée"
+                    );
+                    a
+                }
+                None => page,
+            };
+            r.by_session.insert(key.clone(), dest.clone());
+            (dest, r.unrouted.remove(&key))
         };
         if let Some(evs) = early {
             if !evs.is_empty() {
-                (page.sink)(evs);
+                (dest.sink)(evs);
             }
         }
     }
@@ -223,7 +267,7 @@ impl Router {
     /// `Attached` : `page` devient la destination de toutes les sessions ;
     /// les événements sans route sont dans l'instantané.
     fn attach(&self, page: Attachment, sessions: &[SessionResync]) {
-        let mut r = self.inner.lock().unwrap();
+        let mut r = self.routes();
         for s in sessions {
             if let Some(last) = s.events.last() {
                 let e = r.last_seq.entry(s.session.clone()).or_insert(0);
@@ -244,9 +288,10 @@ impl Router {
     /// au-delà du dernier rendu) lui sont rendus, dans l'ordre. Les lots
     /// suivants continuent l'instantané : ni trou ni doublon.
     fn resume(&self, sessions: Vec<SessionResync>) {
+        let _send = self.sending();
         let mut out: Vec<(Attachment, Vec<CoreEvent>)> = Vec::new();
         {
-            let mut r = self.inner.lock().unwrap();
+            let mut r = self.routes();
             for s in sessions {
                 let Some(dest) = r.by_session.get(&s.session).or(r.ui.as_ref()).cloned() else {
                     continue;
@@ -277,7 +322,7 @@ impl Router {
     /// Génération à redemander à l'hôte après une coupure : celle de la page
     /// rattachée, sinon la plus récente des routes ; `None` sans route.
     fn resume_gen(&self) -> Option<u64> {
-        let r = self.inner.lock().unwrap();
+        let r = self.routes();
         r.ui.as_ref()
             .map(|a| a.page_gen)
             .or_else(|| r.by_session.values().map(|a| a.page_gen).max())
@@ -285,7 +330,7 @@ impl Router {
 
     /// Page rechargée : routes des générations antérieures à `gen` retirées.
     fn detach_before(&self, gen: u64) -> usize {
-        let mut r = self.inner.lock().unwrap();
+        let mut r = self.routes();
         let before = r.by_session.len();
         r.by_session.retain(|_, a| a.page_gen >= gen);
         if r.ui.as_ref().is_some_and(|a| a.page_gen < gen) {
@@ -295,7 +340,7 @@ impl Router {
     }
 
     fn forget(&self, key: &SessionKey) {
-        let mut r = self.inner.lock().unwrap();
+        let mut r = self.routes();
         r.by_session.remove(key);
         r.unrouted.remove(key);
         r.last_seq.remove(key);
@@ -305,8 +350,9 @@ impl Router {
     /// session routée, au `seq` qui suit le dernier reçu. Renvoie le nombre
     /// de sessions prévenues.
     pub fn notify_all(&self, code: &str, message: &str, detail: Option<String>) -> usize {
+        let _send = self.sending();
         let out: Vec<(Attachment, CoreEvent)> = {
-            let mut r = self.inner.lock().unwrap();
+            let mut r = self.routes();
             let routed: Vec<(SessionKey, Attachment)> = r
                 .by_session
                 .iter()
@@ -341,12 +387,12 @@ impl Router {
 
     /// `Attach` ou `Detach` de génération `gen` sur le point de partir.
     fn sent_gen(&self, gen: u64) {
-        let mut r = self.inner.lock().unwrap();
+        let mut r = self.routes();
         r.host_gen = r.host_gen.max(gen);
     }
 
     fn reset(&self) -> Option<Attachment> {
-        let mut r = self.inner.lock().unwrap();
+        let mut r = self.routes();
         r.host_gen = 0;
         r.by_session.clear();
         r.unrouted.clear();
@@ -356,8 +402,10 @@ impl Router {
 }
 
 /// Jeton d'un lancement en vol ([`Router::begin_start`]) ; sa destruction
-/// le termine. Tenu par le rappel de la réponse `StartMain` : détruit après
-/// la pose de la route, ou avec la requête abandonnée.
+/// le termine. Tenu par l'appel `start_main`, jamais par le rappel du fil de
+/// lecture (détruit, lui, sous le verrou des requêtes en attente du
+/// client) : détruit à la réponse, au délai, à la coupure ou à l'abandon de
+/// l'appel.
 struct StartGuard {
     router: Weak<Router>,
     id: u64,
@@ -702,13 +750,14 @@ impl SessionBackend for Arc<RemoteBackend> {
             let conn = self.connection().await?;
             let router = self.router.clone();
             // Avant l'envoi : les événements de la session qui démarre
-            // peuvent précéder la réponse.
-            let guard = self.router.begin_start();
+            // peuvent précéder la réponse. Fin du jeton à la sortie de cet
+            // appel (réponse, délai, coupure) ; le rappel, gardé après le
+            // délai, pose encore la route d'une réponse tardive.
+            let _start = self.router.begin_start();
             let hook: client::Hook = Box::new(move |res| {
                 if let Ok(Response::Started(s)) = res {
                     router.route(s.session.clone(), page);
                 }
-                drop(guard);
             });
             match conn
                 .request_with(Request::StartMain(req), Some(hook), self.t_slow())

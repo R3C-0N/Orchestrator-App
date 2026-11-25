@@ -1244,3 +1244,247 @@ async fn early_events_wait_for_the_start_even_with_an_attached_page() {
     assert_eq!(backend.router().starts_in_flight(), 0);
     srv.await.unwrap();
 }
+
+/// Instantané d'une session pour `Attached`.
+fn snapshot(k: &SessionKey, upto: u64) -> SessionResync {
+    SessionResync {
+        session: k.clone(),
+        role: SessionRole::Main,
+        cwd: ".".into(),
+        pid: 1,
+        resumed_from: None,
+        history: None,
+        events: (1..=upto).map(|n| ev(k, n)).collect(),
+        running: true,
+    }
+}
+
+/// `seq` reçus pour la session `name`.
+fn seqs_of(got: &Arc<Mutex<Vec<CoreEvent>>>, name: &str) -> Vec<u64> {
+    got.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.session.0 == name)
+        .map(|e| e.seq)
+        .collect()
+}
+
+/// Attend que `f` soit vrai (3 s au plus).
+async fn until(mut f: impl FnMut() -> bool) -> bool {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Page rattachée de génération `gen`, avec ses événements.
+async fn attached_page(backend: &Arc<RemoteBackend>, gen: u64) -> Arc<Mutex<Vec<CoreEvent>>> {
+    let (sink, got) = recording_sink();
+    backend
+        .attach_all(Attachment {
+            sink,
+            page_gen: gen,
+        })
+        .await
+        .unwrap();
+    got
+}
+
+/// Rattachement initial du faux serveur, sans session ; rend `page_gen`.
+async fn accept_attach(s: &mut NamedPipeServer) -> u64 {
+    let (id, req) = next_request(s).await;
+    let gen = match req {
+        Request::Attach { page_gen } => page_gen,
+        r => panic!("Attach attendu : {r:?}"),
+    };
+    respond(s, id, Response::Attached { sessions: vec![] }).await;
+    gen
+}
+
+/// Réponse `Started` hors délai : le lancement prend fin au délai (les
+/// événements retenus partent vers la page, une autre session sans route
+/// n'attend plus), puis la réponse tardive pose quand même la route.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_timeout_releases_held_events_and_late_started_still_routes() {
+    let name = pipe_name();
+    let fr = SessionKey("neuve".into());
+    let mut server = listen(&name);
+    let (step_tx, mut step_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let f = fr.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let gen = accept_attach(&mut server).await;
+        let (id, _) = next_request(&mut server).await;
+        push(&mut server, gen, (1..=2).map(|n| ev(&f, n)).collect()).await;
+        step_rx.recv().await.unwrap();
+        push(&mut server, gen, vec![ev(&SessionKey("autre".into()), 1)]).await;
+        started(&mut server, id, &f).await;
+        push(&mut server, gen, vec![ev(&f, 3)]).await;
+        drain(&mut server, Duration::from_millis(300)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    backend.set_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+    let page = attached_page(&backend, 1).await;
+    let (sink, start) = recording_sink();
+    let e = backend
+        .start_main(start_req(), Attachment { sink, page_gen: 1 })
+        .await;
+    assert!(matches!(e, Err(CoreError::Timeout(_))), "{e:?}");
+    assert_eq!(
+        backend.router().starts_in_flight(),
+        0,
+        "jeton libéré au délai"
+    );
+    assert!(
+        until(|| seqs_of(&page, "neuve") == vec![1, 2]).await,
+        "événements retenus rendus à la page au délai"
+    );
+    step_tx.send(()).unwrap();
+    assert!(
+        until(|| seqs_of(&start, "neuve") == vec![3]).await,
+        "réponse tardive : route posée"
+    );
+    assert_eq!(seqs_of(&page, "autre"), vec![1], "plus de rétention");
+    assert_eq!(seqs_of(&page, "neuve"), vec![1, 2], "sans doublon");
+    srv.await.unwrap();
+}
+
+/// Pipe coupé pendant un lancement : l'appel échoue, le lancement prend
+/// fin (plus rien n'est retenu).
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_pipe_during_start_ends_the_start() {
+    let name = pipe_name();
+    let fr = SessionKey("neuve".into());
+    let mut server = listen(&name);
+    let f = fr.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let gen = accept_attach(&mut server).await;
+        let _ = next_request(&mut server).await;
+        push(&mut server, gen, vec![ev(&f, 1)]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(server);
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let _page = attached_page(&backend, 1).await;
+    let (sink, start) = recording_sink();
+    let e = backend
+        .start_main(start_req(), Attachment { sink, page_gen: 1 })
+        .await;
+    assert!(e.is_err(), "{e:?}");
+    assert_eq!(backend.router().starts_in_flight(), 0);
+    assert!(seqs_of(&start, "neuve").is_empty());
+    srv.await.unwrap();
+}
+
+/// Deux lancements simultanés, réponses dans l'ordre inverse : chaque
+/// canal reçoit sa session, dans l'ordre, sans doublon ; rien vers la page.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_concurrent_starts_each_get_their_session() {
+    let name = pipe_name();
+    let mut server = listen(&name);
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        let gen = accept_attach(&mut server).await;
+        let mut ids = std::collections::HashMap::new();
+        for _ in 0..2 {
+            match next_request(&mut server).await {
+                (id, Request::StartMain(s)) => {
+                    ids.insert(s.cwd.clone(), id);
+                }
+                (_, r) => panic!("StartMain attendu : {r:?}"),
+            }
+        }
+        let (a, b) = (SessionKey("sa".into()), SessionKey("sb".into()));
+        push(&mut server, gen, vec![ev(&a, 1), ev(&b, 1), ev(&a, 2)]).await;
+        push(&mut server, gen, vec![ev(&b, 2)]).await;
+        started(&mut server, ids["B"], &b).await;
+        push(&mut server, gen, vec![ev(&a, 3), ev(&b, 3)]).await;
+        started(&mut server, ids["A"], &a).await;
+        push(&mut server, gen, vec![ev(&a, 4)]).await;
+        drain(&mut server, Duration::from_millis(300)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let page = attached_page(&backend, 1).await;
+    let launch = |cwd: &str| {
+        let b = backend.clone();
+        let (sink, got) = recording_sink();
+        let req = StartMain {
+            cwd: cwd.into(),
+            resume: None,
+            model: None,
+        };
+        let t =
+            tokio::spawn(async move { b.start_main(req, Attachment { sink, page_gen: 1 }).await });
+        (t, got)
+    };
+    let (ta, got_a) = launch("A");
+    let (tb, got_b) = launch("B");
+    assert_eq!(ta.await.unwrap().unwrap().session.0, "sa");
+    assert_eq!(tb.await.unwrap().unwrap().session.0, "sb");
+    assert!(until(|| seqs_of(&got_a, "sa") == vec![1, 2, 3, 4]).await);
+    assert!(until(|| seqs_of(&got_b, "sb") == vec![1, 2, 3]).await);
+    assert!(seqs_of(&got_a, "sb").is_empty() && seqs_of(&got_b, "sa").is_empty());
+    assert!(page.lock().unwrap().is_empty(), "rien vers la page");
+    assert_eq!(backend.router().starts_in_flight(), 0);
+    srv.await.unwrap();
+}
+
+/// Page rechargée et rattachée pendant un lancement, `Started` lu après
+/// `Attached` : la route de la nouvelle page (génération supérieure) est
+/// gardée ; la suite ne part pas vers le canal mort de l'ancienne page.
+#[tokio::test(flavor = "multi_thread")]
+async fn started_after_a_newer_attach_keeps_the_newer_route() {
+    let name = pipe_name();
+    let fr = SessionKey("neuve".into());
+    let mut server = listen(&name);
+    let f = fr.clone();
+    let srv = tokio::spawn(async move {
+        handshake(&mut server, PROTOCOL_VERSION).await;
+        accept_attach(&mut server).await;
+        // StartMain et le second Attach, dans un ordre quelconque.
+        let (mut start_id, mut attach) = (None, None);
+        while start_id.is_none() || attach.is_none() {
+            match next_request(&mut server).await {
+                (id, Request::StartMain(_)) => start_id = Some(id),
+                (id, Request::Attach { page_gen }) => attach = Some((id, page_gen)),
+                (_, r) => panic!("requête inattendue : {r:?}"),
+            }
+        }
+        let (aid, gen) = attach.unwrap();
+        respond(
+            &mut server,
+            aid,
+            Response::Attached {
+                sessions: vec![snapshot(&f, 2)],
+            },
+        )
+        .await;
+        started(&mut server, start_id.unwrap(), &f).await;
+        push(&mut server, gen, vec![ev(&f, 3)]).await;
+        drain(&mut server, Duration::from_millis(300)).await
+    });
+    let backend = RemoteBackend::connect(cfg(&name, me())).await.unwrap();
+    let _old = attached_page(&backend, 1).await;
+    let (sink, start) = recording_sink();
+    let b = backend.clone();
+    let t = tokio::spawn(async move {
+        b.start_main(start_req(), Attachment { sink, page_gen: 1 })
+            .await
+    });
+    assert!(until(|| backend.router().starts_in_flight() == 1).await);
+    let page2 = attached_page(&backend, 2).await;
+    assert_eq!(t.await.unwrap().unwrap().session, fr);
+    assert!(
+        until(|| seqs_of(&page2, "neuve") == vec![3]).await,
+        "suite vers la nouvelle page"
+    );
+    assert!(
+        seqs_of(&start, "neuve").is_empty(),
+        "rien vers l'ancienne page"
+    );
+    srv.await.unwrap();
+}
