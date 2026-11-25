@@ -5,7 +5,8 @@
 //! le réducteur. Les lignes du pilote de capture sont traduites en ce que
 //! ferait le superviseur de l'app à leur place :
 //! - `>>> {"type":"user",…}` : message tapé (`user_message` `Typed`, puis
-//!   `status` `Requesting`), comme `send_message` ;
+//!   `status` `Requesting`), comme `send_message` ; son `uuid` de premier
+//!   niveau (J18) est gardé pour reconnaître l'écho `isReplay` ;
 //! - `>>> control_request` `initialize` : réponse attendue (produit `ready`) ;
 //!   `interrupt` : passage en `Interrupting` pendant un tour ;
 //! - `>>> control_response` à une question en attente : `question_closed`
@@ -33,12 +34,12 @@ use crate::protocol::inbound::Inbound;
 use super::pending::close_reason_of_response;
 use super::reducer::{Action, Reducer};
 
-/// Captures rejouées en `fixtures/ui-events/` : les 16 captures réelles
+/// Captures rejouées en `fixtures/ui-events/` : les 17 captures réelles
 /// (`t2` n'existe pas). `t15`, générée (10 505 lignes), n'en fait pas partie :
 /// le mode simulé a sa propre session longue (`?mock=long`).
 pub const UI_EVENT_FIXTURES: &[&str] = &[
     "t1", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t16",
-    "t17", "t18",
+    "t17", "t18", "t19",
 ];
 
 /// 2026-11-16 10:00:00 UTC, jour des captures.
@@ -133,7 +134,9 @@ fn sent(r: &mut Reducer, v: &Value) -> Vec<Action> {
                     .join("\n"),
                 _ => String::new(),
             };
-            r.user_sent(&text)
+            // `uuid` de premier niveau (J18, `t19`) : gardé comme le fait le
+            // superviseur, pour reconnaître l'écho `isReplay` comme le nôtre.
+            r.user_sent_with_uuid(&text, str_at("/uuid"))
         }
         Some("control_request") => {
             let mut out = Vec::new();
