@@ -1275,17 +1275,59 @@ async fn main_moved_before_switch_prevents_activation() {
     assert!(host.switched.lock().unwrap().is_empty(), "jamais activée");
 }
 
-/// Exe réinstallé pendant que l'app tourne (règle de démarrage) : le cycle
-/// n'est ni fusionné ni activé, branche gardée, raison dans le statut.
+/// Hôte dont la session pose « exe remplacé » pendant son tour.
+fn replaced_during_session(commits: Vec<FakeCommit>) -> FakeHost {
+    let flag: Arc<Mutex<Option<String>>> = Arc::default();
+    let set = flag.clone();
+    FakeHost {
+        commits,
+        switch_ok: true,
+        extra: Some(Box::new(move |_| {
+            *set.lock().unwrap() = Some("exe remplacé (test)".into());
+        })),
+        exe_replaced: flag,
+        ..Default::default()
+    }
+}
+
+/// Exe réinstallé avant un tour : pas de session lancée, rien de fusionné.
 #[tokio::test]
-async fn replaced_exe_stops_cycle_before_merge_or_switch() {
-    let root = TempRoot::new("exe-replaced");
+async fn replaced_exe_prevents_next_turn() {
+    let root = TempRoot::new("exe-replaced-turn");
     let (cfg, c1, _) = ready_clone(&root).await;
     let host = Arc::new(success_host(vec![commit_src(
         vec![("src/a.txt", "a\n")],
         "a",
     )]));
     *host.exe_replaced.lock().unwrap() = Some("exe remplacé (test)".into());
+    let p = pipeline(
+        &root,
+        cfg.clone(),
+        host.clone(),
+        Arc::new(FakeToolchain::new()),
+    );
+    let (out, _) = run(&p, "exe remplacé avant le tour").await;
+    match out {
+        ImproveOutcome::Failed {
+            step: ImproveStep::Working,
+            reason,
+        } => assert!(reason.contains("exe remplacé (test)"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(host.prompts.lock().unwrap().is_empty(), "aucun tour lancé");
+    assert_eq!(main_of(&cfg), c1, "main inchangé");
+}
+
+/// Exe réinstallé pendant le tour (règle de démarrage) : le cycle n'est ni
+/// fusionné ni activé, branche gardée, raison dans le statut.
+#[tokio::test]
+async fn replaced_exe_stops_cycle_before_merge_or_switch() {
+    let root = TempRoot::new("exe-replaced");
+    let (cfg, c1, _) = ready_clone(&root).await;
+    let host = Arc::new(replaced_during_session(vec![commit_src(
+        vec![("src/a.txt", "a\n")],
+        "a",
+    )]));
     let p = pipeline(
         &root,
         cfg.clone(),
@@ -1303,11 +1345,10 @@ async fn replaced_exe_stops_cycle_before_merge_or_switch() {
 async fn replaced_exe_stops_restart_required_merge() {
     let root = TempRoot::new("exe-replaced-rust");
     let (cfg, c1, _) = ready_clone(&root).await;
-    let host = Arc::new(success_host(vec![commit_src(
+    let host = Arc::new(replaced_during_session(vec![commit_src(
         vec![("src-tauri/core.rs", "fn main() { println!(); }\n")],
         "cœur",
     )]));
-    *host.exe_replaced.lock().unwrap() = Some("exe remplacé (test)".into());
     let p = pipeline(
         &root,
         cfg.clone(),

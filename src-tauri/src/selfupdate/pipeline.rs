@@ -1738,6 +1738,11 @@ impl Pipeline {
         ctl: &Control,
     ) -> Result<Result<TurnEnd, CoreError>, Stop> {
         use ImproveStep as S;
+        // Exe réinstallé depuis le lancement : pas de tour de plus (le cycle
+        // ne pourrait de toute façon ni fusionner ni activer).
+        if let Some(why) = self.host.exe_replaced() {
+            return Err(Stop::Failed(S::Working, why));
+        }
         // Verrou posé avant : un arrêt brutal pendant le tour laisse de quoi
         // rétablir l'attribut au démarrage suivant.
         let lock = ActiveLock::create(&ctx.common)
