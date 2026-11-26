@@ -69,6 +69,19 @@ export function formatSize(bytes: number): string {
 /** Libellé d'un projet : son vrai chemin, sinon le nom encodé du dossier. */
 export const projectLabel = (p: ProjectSummary) => p.path ?? p.encoded;
 
+/**
+ * Chemin de dossier tapé dans le filtre du sélecteur de projets, pour ouvrir
+ * un dossier qui n'a encore eu aucune conversation (absent de
+ * `~/.claude/projects`). Seul un chemin absolu compte (`C:\…`, `C:/…`,
+ * `\\serveur\…`, `/…`) ; les guillemets d'un « copier le chemin » de
+ * l'Explorateur sont retirés. Sinon `null` : le filtre reste un filtre.
+ * L'existence du dossier est vérifiée par le cœur au démarrage de la session.
+ */
+export function typedFolder(filter: string): string | null {
+  const t = filter.trim().replace(/^"(.*)"$/, "$1").trim();
+  return /^([A-Za-z]:[\\/]|\\\\[^\\]|\/)/.test(t) ? t : null;
+}
+
 /** Libellé d'une session : titre, sinon dernier prompt (session `-p`), sinon l'id. */
 export const sessionLabel = (s: SessionSummary) => s.title ?? s.last_prompt ?? `(sans titre) ${s.id.slice(0, 8)}`;
 
