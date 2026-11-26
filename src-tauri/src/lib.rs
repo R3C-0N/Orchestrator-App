@@ -19,6 +19,9 @@ use api::self_update;
 use tauri::Manager;
 
 pub fn run() {
+    // Identité de l'exe lancé (taille, date) : `/ameliorer` est refusé s'il
+    // est remplacé sur disque pendant que l'app tourne (installation).
+    self_update::record_running_exe();
     // Journal dans %LOCALAPPDATA%\orchestrator\logs (plan 1.9) ; l'app
     // continue sans journal s'il est indisponible.
     logging::init();
@@ -52,9 +55,14 @@ pub fn run() {
     );
     // Verrous de build laissés par un arrêt brutal : aucun build ne tourne.
     self_update::clear_orphan_build_locks(ui.root());
-    // Version active construite pour un autre contrat (exe réinstallé) :
-    // jamais servie, retour à une compatible ou à l'embarquée.
-    self_update::leave_incompatible_ui(&ui, build_info::CONTRACT);
+    // Version active construite pour un autre contrat ou par un autre exe
+    // (exe réinstallé, ou recompilé après une « relance requise ») : jamais
+    // servie, retour à une servable ou à l'embarquée (spec, règle de
+    // démarrage). Pas en `tauri dev` : l'interface vient de Vite, et le
+    // dossier des versions est celui de l'app installée.
+    if !cfg!(dev) {
+        self_update::leave_incompatible_ui(&ui, build_info::CONTRACT, build_info::BUILD_COMMIT);
+    }
     ui.install_assets(&mut context);
 
     let app = tauri::Builder::default()

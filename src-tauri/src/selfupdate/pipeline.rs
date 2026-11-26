@@ -1966,6 +1966,10 @@ impl Pipeline {
         self.guard_tested(ctx, &req.branch, &head)
             .await
             .map_err(|e| Stop::Failed(S::Checking, e))?;
+        // Exe réinstallé pendant le cycle : ni fusion, ni activation.
+        if let Some(why) = self.host.exe_replaced() {
+            return Err(Stop::Failed(S::Checking, why));
+        }
         let mut reasons = restart_reasons(&v.files);
         match v.fingerprint {
             Ok(fp) if fp.trim() == self.contract => {}
@@ -2042,6 +2046,10 @@ impl Pipeline {
         self.guard_tested(ctx, &req.branch, &head)
             .await
             .map_err(|e| Stop::Failed(S::Checking, e))?;
+        // Exe réinstallé pendant le build ou l'attente du repos.
+        if let Some(why) = self.host.exe_replaced() {
+            return Err(Stop::Failed(S::Switching, why));
+        }
         // Plus d'annulation à partir d'ici : la bascule va au bout.
         rep.emit(S::Switching, None);
         rep.note(

@@ -212,6 +212,9 @@ struct FakeHost {
     /// seule, verrou `improve-active` présent) à ce moment.
     watch_git: Option<PathBuf>,
     stopped_seen: Mutex<Option<(bool, bool)>>,
+    /// Exe sur disque remplacé (`PipelineHost::exe_replaced`), partagé avec
+    /// la toolchain pour le poser pendant le build.
+    exe_replaced: Arc<Mutex<Option<String>>>,
 }
 
 impl PipelineHost for FakeHost {
@@ -279,6 +282,10 @@ impl PipelineHost for FakeHost {
             self.rollbacks.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
+    }
+
+    fn exe_replaced(&self) -> Option<String> {
+        self.exe_replaced.lock().unwrap().clone()
     }
 
     fn session_stopped(&self) -> BoxFut<'_, ()> {
@@ -1265,6 +1272,77 @@ async fn main_moved_before_switch_prevents_activation() {
         } => assert!(reason.contains("fusion impossible"), "{reason}"),
         other => panic!("{other:?}"),
     }
+    assert!(host.switched.lock().unwrap().is_empty(), "jamais activée");
+}
+
+/// Exe réinstallé pendant que l'app tourne (règle de démarrage) : le cycle
+/// n'est ni fusionné ni activé, branche gardée, raison dans le statut.
+#[tokio::test]
+async fn replaced_exe_stops_cycle_before_merge_or_switch() {
+    let root = TempRoot::new("exe-replaced");
+    let (cfg, c1, _) = ready_clone(&root).await;
+    let host = Arc::new(success_host(vec![commit_src(
+        vec![("src/a.txt", "a\n")],
+        "a",
+    )]));
+    *host.exe_replaced.lock().unwrap() = Some("exe remplacé (test)".into());
+    let p = pipeline(
+        &root,
+        cfg.clone(),
+        host.clone(),
+        Arc::new(FakeToolchain::new()),
+    );
+    let (out, _) = run(&p, "exe remplacé").await;
+    assert_refused(&out, "exe remplacé (test)");
+    assert_eq!(main_of(&cfg), c1, "main inchangé");
+    assert!(host.switched.lock().unwrap().is_empty(), "jamais activée");
+}
+
+/// Même règle pour une « relance requise » : pas de fusion dans `main`.
+#[tokio::test]
+async fn replaced_exe_stops_restart_required_merge() {
+    let root = TempRoot::new("exe-replaced-rust");
+    let (cfg, c1, _) = ready_clone(&root).await;
+    let host = Arc::new(success_host(vec![commit_src(
+        vec![("src-tauri/core.rs", "fn main() { println!(); }\n")],
+        "cœur",
+    )]));
+    *host.exe_replaced.lock().unwrap() = Some("exe remplacé (test)".into());
+    let p = pipeline(
+        &root,
+        cfg.clone(),
+        host.clone(),
+        Arc::new(FakeToolchain::new()),
+    );
+    let (out, _) = run(&p, "cœur").await;
+    assert_refused(&out, "exe remplacé (test)");
+    assert_eq!(main_of(&cfg), c1, "pas de fusion");
+}
+
+/// Exe remplacé pendant le build de l'interface : bascule refusée.
+#[tokio::test]
+async fn exe_replaced_during_build_prevents_switch() {
+    let root = TempRoot::new("exe-replaced-build");
+    let (cfg, c1, _) = ready_clone(&root).await;
+    let host = Arc::new(success_host(vec![commit_src(
+        vec![("src/a.txt", "a\n")],
+        "a",
+    )]));
+    let flag = host.exe_replaced.clone();
+    let mut tc = FakeToolchain::new();
+    tc.on_build = Some(Box::new(move |_| {
+        *flag.lock().unwrap() = Some("exe remplacé (build)".into());
+    }));
+    let p = pipeline(&root, cfg.clone(), host.clone(), Arc::new(tc));
+    let (out, _) = run(&p, "exe remplacé au build").await;
+    match out {
+        ImproveOutcome::Failed {
+            step: ImproveStep::Switching,
+            reason,
+        } => assert!(reason.contains("exe remplacé (build)"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(main_of(&cfg), c1, "main inchangé");
     assert!(host.switched.lock().unwrap().is_empty(), "jamais activée");
 }
 

@@ -289,31 +289,179 @@ pub fn ui_contract_matches(dir: &Path, contract: &str) -> bool {
     walk(dir, contract, 0)
 }
 
-/// Démarrage : la version d'interface active a été construite pour un autre
-/// contrat que celui de l'exe (exe recompilé et réinstallé après une
-/// « relance requise », par exemple) ; elle appellerait des commandes
-/// absentes ou changées. On la quitte, sans la marquer fautive, pour la
-/// précédente compatible, sinon l'interface embarquée. À appeler avant
-/// `install_assets`. Renvoie les versions quittées.
-pub fn leave_incompatible_ui(ui: &UiHost, contract: &str) -> Vec<String> {
+/// Clé de `contract.json` ajoutée par l'exe qui installe une version
+/// d'interface : son `build_info::BUILD_COMMIT`. Écrite par le cœur en
+/// cours ([`install_for_exe`]), jamais par le build de Vite (code que la
+/// session d'amélioration peut modifier).
+pub const UI_EXE_KEY: &str = "exe";
+
+/// Clé de `contract.json` posée avec [`UI_EXE_KEY`] quand une « relance
+/// requise » attend : le commit de l'exe qui va remplacer l'exe en cours.
+/// La version a été construite sur un `main` qui contient ce commit (il y
+/// a été fusionné avant le début du cycle) : le nouvel exe peut la servir.
+pub const UI_NEXT_EXE_KEY: &str = "next_exe";
+
+fn read_contract_key(dir: &Path, key: &str) -> Option<String> {
+    std::fs::read(dir.join(UI_CONTRACT_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get(key)?.as_str().map(str::to_string))
+}
+
+/// Commit d'exe inscrit dans `contract.json` de `dir` (clé [`UI_EXE_KEY`]).
+pub fn ui_exe_commit(dir: &Path) -> Option<String> {
+    read_contract_key(dir, UI_EXE_KEY)
+}
+
+/// Inscrit `commit` (clé [`UI_EXE_KEY`]) et `next` (clé
+/// [`UI_NEXT_EXE_KEY`], retirée si `None`) dans `contract.json` de `dir`,
+/// en gardant les autres clés ; fichier absent ou illisible : remplacé par
+/// `{ "exe": commit }` (la vérification du contrat retombe alors sur les
+/// scripts).
+pub fn stamp_ui_exe(dir: &Path, commit: &str, next: Option<&str>) -> std::io::Result<()> {
+    let path = dir.join(UI_CONTRACT_FILE);
+    let mut v = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    v[UI_EXE_KEY] = serde_json::Value::String(commit.to_string());
+    if let Some(obj) = v.as_object_mut() {
+        match next {
+            Some(n) => {
+                obj.insert(UI_NEXT_EXE_KEY.into(), n.into());
+            }
+            None => {
+                obj.remove(UI_NEXT_EXE_KEY);
+            }
+        }
+    }
+    let mut bytes = serde_json::to_vec(&v).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes)
+}
+
+/// Installe le build `dir` comme version `hash` construite par l'exe de
+/// commit `commit` (et servable par l'exe `next` qui attend une relance) :
+/// commits inscrits dans `contract.json` avant le manifeste (couverts par
+/// ses empreintes), sous le verrou de build. N'active pas.
+pub fn install_for_exe(
+    ui: &UiHost,
+    hash: &str,
+    dir: &Path,
+    commit: &str,
+    next: Option<&str>,
+) -> Result<PathBuf, CoreError> {
+    let _lock = ui.build_lock(hash)?;
+    stamp_ui_exe(dir, commit, next)
+        .map_err(|e| CoreError::Io(format!("contract.json de l'interface {hash} : {e}")))?;
+    ui.install(hash, dir)
+}
+
+/// Raison de ne pas servir au démarrage la version de `dir` à l'exe de
+/// contrat `contract` et de commit `exe` ; `None` si elle est servable.
+pub fn ui_incompatibility(dir: &Path, contract: &str, exe: &str) -> Option<String> {
+    if !ui_contract_matches(dir, contract) {
+        return Some(format!(
+            "construite pour un autre contrat que celui de l'exe ({contract})"
+        ));
+    }
+    let next = read_contract_key(dir, UI_NEXT_EXE_KEY);
+    match ui_exe_commit(dir) {
+        None => Some(format!(
+            "sans commit d'exe dans {UI_CONTRACT_FILE} (construite avant la règle de \
+             démarrage), exe en cours {exe}"
+        )),
+        Some(c)
+            if !corebuild::same_commit(&c, exe)
+                && !next
+                    .as_deref()
+                    .is_some_and(|n| corebuild::same_commit(n, exe)) =>
+        {
+            Some(format!(
+                "construite par l'exe {c}, pas par l'exe en cours ({exe})"
+            ))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Démarrage (spec, règle de démarrage) : la version d'interface active n'a
+/// pas été construite par cet exe (contrat différent, ou commit d'exe
+/// absent ou autre : exe réinstallé, ou recompilé après une « relance
+/// requise ») ; elle appellerait des commandes absentes ou changées, ou
+/// masquerait les nouveautés de l'interface embarquée. On la quitte, sans
+/// la marquer fautive, pour la précédente servable, sinon l'interface
+/// embarquée. À appeler avant `install_assets`. Renvoie les versions
+/// quittées.
+pub fn leave_incompatible_ui(ui: &UiHost, contract: &str, exe: &str) -> Vec<String> {
     let mut left = Vec::new();
-    for _ in 0..crate::ui::KEEP_RECENT + 2 {
+    // Chaque tour retire une activation : borne = leur nombre.
+    let rounds = ui.store().read_state().activations.len() + 2;
+    for _ in 0..rounds {
         let Some(h) = ui.store().read_pointer().active else {
             break;
         };
-        if ui_contract_matches(&ui.store().version_dir(&h), contract) {
+        let Some(why) = ui_incompatibility(&ui.store().version_dir(&h), contract, exe) else {
             break;
-        }
-        tracing::warn!(
-            "interface {h} construite pour un autre contrat que celui de l'exe ({contract}) : \
-             non servie"
-        );
+        };
+        tracing::warn!("interface {h} {why} : non servie, retour à l'interface précédente");
         if ui.step_back().is_err() {
             break;
         }
         left.push(h);
     }
     left
+}
+
+/// Identité de l'exe sur disque (taille, date d'écriture), relevée au
+/// lancement et comparée avant un cycle `/ameliorer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExeStamp {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl ExeStamp {
+    pub fn of(path: &Path) -> Option<ExeStamp> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(ExeStamp {
+            path: path.to_path_buf(),
+            len: m.len(),
+            modified: m.modified().ok(),
+        })
+    }
+
+    /// Le fichier n'est plus celui relevé (remplacé, ou absent) : raison
+    /// lisible, sinon `None`.
+    pub fn replaced(&self) -> Option<String> {
+        let why = match ExeStamp::of(&self.path) {
+            None => "introuvable",
+            Some(now) if now != *self => "remplacé (nouvelle installation)",
+            Some(_) => return None,
+        };
+        Some(format!(
+            "l'exe {} a été {why} depuis le lancement de l'app (exe en cours : {}) ; \
+             relancez Orchestrator puis refaites /ameliorer",
+            self.path.display(),
+            crate::build_info::BUILD_COMMIT
+        ))
+    }
+}
+
+static RUNNING_EXE: std::sync::OnceLock<Option<ExeStamp>> = std::sync::OnceLock::new();
+
+/// Démarrage : relève l'identité de l'exe en cours (avant toute autre
+/// chose ; une installation peut le remplacer pendant que l'app tourne).
+pub fn record_running_exe() {
+    RUNNING_EXE.get_or_init(|| std::env::current_exe().ok().and_then(|p| ExeStamp::of(&p)));
+}
+
+/// L'exe en cours a été remplacé sur disque depuis le lancement : raison.
+/// Sans relevé (exe illisible au lancement) : `None`.
+pub fn running_exe_replaced() -> Option<String> {
+    RUNNING_EXE.get().and_then(Option::as_ref)?.replaced()
 }
 
 /// Supprime les verrous de build `<hash>.lock` laissés par un arrêt brutal
@@ -648,11 +796,30 @@ impl<R: Runtime> PipelineHost for AppHost<R> {
                     crate::build_info::CONTRACT
                 )));
             }
-            let ui = self.app.state::<UiHost>();
-            {
-                let _lock = ui.build_lock(hash)?;
-                ui.install(hash, dir)?;
+            if let Some(why) = running_exe_replaced() {
+                return Err(CoreError::InvalidArgument(why));
             }
+            let ui = self.app.state::<UiHost>();
+            // Commit de cet exe inscrit dans la version : au démarrage, seul
+            // l'exe qui l'a construite la sert (spec, règle de démarrage).
+            // « Relance requise » en attente : le prochain exe (compilé sur
+            // un commit que contient la base de ce cycle) la servira aussi.
+            let next = visible_restart_required(
+                self.app
+                    .state::<SelfUpdate>()
+                    .restart_required
+                    .lock()
+                    .unwrap()
+                    .clone(),
+                crate::build_info::BUILD_COMMIT,
+            );
+            install_for_exe(
+                &ui,
+                hash,
+                dir,
+                crate::build_info::BUILD_COMMIT,
+                next.as_deref(),
+            )?;
             ui.activate(&self.app, hash)?;
             let ready = self.wait_ready(hash).await;
             let removed = ui.cleanup();
@@ -663,6 +830,10 @@ impl<R: Runtime> PipelineHost for AppHost<R> {
 
     fn rollback_ui(&self) -> BoxFut<'_, Result<(), CoreError>> {
         Box::pin(async move { self.app.state::<UiHost>().rollback(&self.app).map(drop) })
+    }
+
+    fn exe_replaced(&self) -> Option<String> {
+        running_exe_replaced()
     }
 
     fn wait_idle(&self) -> BoxFut<'_, Result<(), CoreError>> {
@@ -1184,6 +1355,14 @@ pub async fn improve_start(
             ))
         }
     }
+    // Exe réinstallé pendant que l'app tourne : un cycle construirait pour
+    // l'ancien exe (interface non servie au prochain lancement, `main` du
+    // clone divergent). Refus avec la raison, affichée dans l'onglet.
+    if let Some(why) = running_exe_replaced() {
+        return Err(CoreError::InvalidArgument(format!(
+            "/ameliorer refusé : {why}"
+        )));
+    }
     let req = improver.pipeline.request(&request)?;
     let guard = improver.try_begin()?;
     // J16 : la conversation du cycle existe dès le départ (clé stable =
@@ -1515,28 +1694,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Commit d'exe des tests (abrégé, comme `BUILD_COMMIT`).
+    const EXE: &str = "e0e0e0e";
+
+    /// Build Vite simulé : `index.html`, script portant l'empreinte du
+    /// contrat, `contract.json` `{ contract, commit }` du plugin.
+    fn fake_build(root: &Path, name: &str, contract: &str) -> PathBuf {
+        let b = root.join("builds").join(name);
+        let _ = std::fs::remove_dir_all(&b);
+        std::fs::create_dir_all(b.join("assets")).unwrap();
+        std::fs::write(b.join("index.html"), "<!doctype html>").unwrap();
+        std::fs::write(b.join("assets/i.js"), format!("Ze=`{contract}`")).unwrap();
+        let json = serde_json::json!({ "contract": contract, "commit": name });
+        std::fs::write(b.join(UI_CONTRACT_FILE), format!("{json}\n")).unwrap();
+        b
+    }
+
+    fn tmp_root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("orch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
     #[test]
     fn active_ui_of_another_contract_is_left_at_startup() {
-        let d = std::env::temp_dir().join(format!("orch-leave-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        let build = |name: &str, contract: &str| {
-            let b = d.join("builds").join(name);
-            std::fs::create_dir_all(b.join("assets")).unwrap();
-            std::fs::write(b.join("index.html"), "<!doctype html>").unwrap();
-            std::fs::write(b.join("assets/i.js"), format!("Ze=`{contract}`")).unwrap();
-            b
-        };
+        let d = tmp_root("leave");
         let ui = UiHost::new(d.join("ui"));
-        ui.install("aaaaaaa", &build("a", "1111111111111111"))
-            .unwrap();
+        install_for_exe(
+            &ui,
+            "aaaaaaa",
+            &fake_build(&d, "a", "1111111111111111"),
+            EXE,
+            None,
+        )
+        .unwrap();
         ui.switch_to("aaaaaaa").unwrap();
-        ui.install("bbbbbbb", &build("b", "2222222222222222"))
-            .unwrap();
+        install_for_exe(
+            &ui,
+            "bbbbbbb",
+            &fake_build(&d, "b", "2222222222222222"),
+            EXE,
+            None,
+        )
+        .unwrap();
         ui.switch_to("bbbbbbb").unwrap();
         // Contrat de l'exe = celui de « aaaaaaa » : « bbbbbbb » est quittée.
         let fresh = UiHost::new(d.join("ui"));
         assert_eq!(
-            leave_incompatible_ui(&fresh, "1111111111111111"),
+            leave_incompatible_ui(&fresh, "1111111111111111", EXE),
             vec!["bbbbbbb".to_string()]
         );
         assert_eq!(
@@ -1546,11 +1751,176 @@ mod tests {
         assert!(fresh.store().read_state().bad.is_empty(), "pas fautive");
         // Aucun compatible : interface embarquée.
         assert_eq!(
-            leave_incompatible_ui(&fresh, "3333333333333333"),
+            leave_incompatible_ui(&fresh, "3333333333333333", EXE),
             vec!["aaaaaaa".to_string()]
         );
         assert_eq!(fresh.store().read_pointer().active, None);
-        assert!(leave_incompatible_ui(&fresh, "3333333333333333").is_empty());
+        assert!(leave_incompatible_ui(&fresh, "3333333333333333", EXE).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Règle de démarrage : une version de même contrat mais construite par
+    /// un autre exe (ou avant la règle, sans commit d'exe : cas `c1ca89b`)
+    /// n'est pas servie ; celle de l'exe en cours l'est (redémarrage du
+    /// même exe), commit abrégé ou complet.
+    #[test]
+    fn active_ui_built_by_another_exe_is_left_at_startup() {
+        const C: &str = "1111111111111111";
+        let d = tmp_root("leave-exe");
+        let ui = UiHost::new(d.join("ui"));
+        // Avant la règle : `install` seul, pas de clé `exe`.
+        ui.install("0000aaa", &fake_build(&d, "old", C)).unwrap();
+        ui.switch_to("0000aaa").unwrap();
+        install_for_exe(&ui, "1111aaa", &fake_build(&d, "x", C), EXE, None).unwrap();
+        ui.switch_to("1111aaa").unwrap();
+        install_for_exe(&ui, "2222aaa", &fake_build(&d, "y", C), "f1f1f1f", None).unwrap();
+        ui.switch_to("2222aaa").unwrap();
+
+        // Exe neuf (autre commit, même contrat) : tout est quitté.
+        let fresh = UiHost::new(d.join("ui"));
+        let left = leave_incompatible_ui(&fresh, C, "abcdef0123");
+        assert_eq!(left, ["2222aaa", "1111aaa", "0000aaa"]);
+        assert_eq!(fresh.store().read_pointer().active, None, "embarquée");
+        assert!(fresh.store().read_state().bad.is_empty(), "pas fautive");
+        assert_eq!(fresh.load().source, UiSource::Embedded);
+
+        // Exe `EXE` (commit complet) : sa version est gardée, celle d'après
+        // (autre exe) quittée.
+        let d2 = tmp_root("leave-exe2");
+        let ui = UiHost::new(d2.join("ui"));
+        install_for_exe(&ui, "1111aaa", &fake_build(&d2, "x", C), EXE, None).unwrap();
+        ui.switch_to("1111aaa").unwrap();
+        install_for_exe(&ui, "2222aaa", &fake_build(&d2, "y", C), "f1f1f1f", None).unwrap();
+        ui.switch_to("2222aaa").unwrap();
+        let fresh = UiHost::new(d2.join("ui"));
+        let full = format!("{EXE}0123456789abcdef0123456789abcdef0");
+        assert_eq!(leave_incompatible_ui(&fresh, C, &full), ["2222aaa"]);
+        assert_eq!(
+            fresh.store().read_pointer().active.as_deref(),
+            Some("1111aaa")
+        );
+        let served = fresh.load();
+        assert_eq!(
+            (served.source, served.hash.as_deref()),
+            (UiSource::Disk, Some("1111aaa"))
+        );
+        // Redémarrage du même exe : rien n'est quitté.
+        assert!(leave_incompatible_ui(&UiHost::new(d2.join("ui")), C, EXE).is_empty());
+        // `unknown` (exe hors dépôt git) ne correspond à rien.
+        assert_eq!(
+            leave_incompatible_ui(&UiHost::new(d2.join("ui")), C, "unknown"),
+            ["1111aaa"]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    /// Version construite par l'exe `EXE` pendant qu'une relance vers
+    /// `f1f1f1f` attendait : servie par `f1f1f1f` après le redémarrage
+    /// (sa base contient ce commit), et toujours par `EXE` ; pas par un
+    /// troisième exe.
+    #[test]
+    fn ui_built_while_restart_pending_is_kept_by_next_exe() {
+        const C: &str = "1111111111111111";
+        let d = tmp_root("leave-next");
+        let ui = UiHost::new(d.join("ui"));
+        install_for_exe(
+            &ui,
+            "1111aaa",
+            &fake_build(&d, "x", C),
+            EXE,
+            Some("f1f1f1f"),
+        )
+        .unwrap();
+        ui.switch_to("1111aaa").unwrap();
+        let dir = ui.store().version_dir("1111aaa");
+        assert_eq!(ui_incompatibility(&dir, C, EXE), None);
+        assert!(leave_incompatible_ui(&UiHost::new(d.join("ui")), C, "f1f1f1f").is_empty());
+        assert_eq!(
+            leave_incompatible_ui(&UiHost::new(d.join("ui")), C, "abcdef0"),
+            ["1111aaa"]
+        );
+        // Réinstallée sans relance en attente : la clé disparaît.
+        let b = fake_build(&d, "y", C);
+        stamp_ui_exe(&b, EXE, Some("f1f1f1f")).unwrap();
+        stamp_ui_exe(&b, EXE, None).unwrap();
+        assert!(ui_incompatibility(&b, C, "f1f1f1f").is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Plus de versions incompatibles que l'ancienne borne (KEEP_RECENT + 2)
+    /// : toutes sont quittées, aucune ne reste servie.
+    #[test]
+    fn long_chain_of_foreign_versions_is_fully_left() {
+        const C: &str = "1111111111111111";
+        let d = tmp_root("leave-chain");
+        let ui = UiHost::new(d.join("ui"));
+        let hashes: Vec<String> = (0..12).map(|i| format!("{i:07x}")).collect();
+        for h in &hashes {
+            install_for_exe(&ui, h, &fake_build(&d, h, C), "f1f1f1f", None).unwrap();
+            ui.switch_to(h).unwrap();
+        }
+        let fresh = UiHost::new(d.join("ui"));
+        let left = leave_incompatible_ui(&fresh, C, EXE);
+        assert!(left.len() >= crate::ui::KEEP_RECENT + 3, "{left:?}");
+        assert_eq!(fresh.store().read_pointer().active, None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Le commit d'exe est ajouté à `contract.json` sans perdre les autres
+    /// clés, avant le manifeste : la version installée se vérifie, et une
+    /// retouche de la clé casse la vérification.
+    #[test]
+    fn exe_stamp_keeps_contract_and_is_in_manifest() {
+        const C: &str = "1111111111111111";
+        let d = tmp_root("stamp");
+        let b = fake_build(&d, "a", C);
+        stamp_ui_exe(&b, EXE, None).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(b.join(UI_CONTRACT_FILE)).unwrap()).unwrap();
+        assert_eq!(v["contract"], C);
+        assert_eq!(v["commit"], "a");
+        assert_eq!(v[UI_EXE_KEY], EXE);
+        // Clé `exe` déjà écrite par le build (session) : remplacée.
+        let forged = serde_json::json!({ "contract": C, "exe": EXE }).to_string();
+        std::fs::write(b.join(UI_CONTRACT_FILE), &forged).unwrap();
+        let ui = UiHost::new(d.join("ui"));
+        install_for_exe(&ui, "aaaaaaa", &b, "f1f1f1f", None).unwrap();
+        let dir = ui.store().version_dir("aaaaaaa");
+        assert_eq!(ui_exe_commit(&dir).as_deref(), Some("f1f1f1f"));
+        assert!(ui.store().load_version("aaaaaaa").is_ok());
+        std::fs::write(dir.join(UI_CONTRACT_FILE), &forged).unwrap();
+        assert!(ui.store().load_version("aaaaaaa").is_err(), "manifeste");
+        // Sans `contract.json` : créé, contrat retrouvé dans les scripts.
+        let b2 = fake_build(&d, "b", C);
+        std::fs::remove_file(b2.join(UI_CONTRACT_FILE)).unwrap();
+        stamp_ui_exe(&b2, EXE, None).unwrap();
+        assert_eq!(ui_exe_commit(&b2).as_deref(), Some(EXE));
+        assert_eq!(ui_incompatibility(&b2, C, EXE), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Exe remplacé sur disque (taille ou date), ou absent : signalé.
+    #[test]
+    fn replaced_exe_is_detected() {
+        let d = tmp_root("exe-stamp");
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("orchestrator.exe");
+        std::fs::write(&exe, b"ancien exe").unwrap();
+        let stamp = ExeStamp::of(&exe).unwrap();
+        assert_eq!(stamp.replaced(), None);
+        std::fs::write(&exe, b"nouvel exe, plus long").unwrap();
+        let why = stamp.replaced().expect("remplacé");
+        assert!(why.contains("remplacé"), "{why}");
+        // Même taille, date différente.
+        std::fs::write(&exe, b"ancien exe").unwrap();
+        let f = std::fs::File::options().write(true).open(&exe).unwrap();
+        f.set_modified(stamp.modified.unwrap() + Duration::from_secs(60))
+            .unwrap();
+        drop(f);
+        assert!(stamp.replaced().is_some());
+        std::fs::remove_file(&exe).unwrap();
+        assert!(stamp.replaced().unwrap().contains("introuvable"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

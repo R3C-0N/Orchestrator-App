@@ -217,6 +217,16 @@ pub trait PipelineHost: Send + Sync {
     /// d'amélioration (événement `notice` de code `improve.*`, émis dans le
     /// journal de la conversation du cycle). Par défaut : rien.
     fn note(&self, _level: NoticeLevel, _code: &str, _message: &str) {}
+
+    /// L'exe sur disque n'est plus celui du processus en cours (nouvelle
+    /// installation pendant que l'app tourne) : raison lisible, sinon
+    /// `None`. Le cycle n'est alors ni fusionné ni activé : le `main` du
+    /// clone divergerait du commit de l'exe installé, et l'interface
+    /// construite par cet exe ne serait pas servie par le suivant
+    /// (spec, règle de démarrage). Par défaut : jamais.
+    fn exe_replaced(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Fin d'un tour de la session dédiée ([`PipelineHost::run_turn`]).
