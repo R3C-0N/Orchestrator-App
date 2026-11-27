@@ -54,11 +54,14 @@ fn driver_reply(name: &str, request_id: &Value) -> Value {
         .unwrap_or_else(|| panic!("{name} : pas de réponse du pilote à {request_id}"))
 }
 
+/// Lignes écrites, remises (`Deliver`) comprises.
 fn writes(actions: &[Action]) -> Vec<Value> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Write(l) => Some(serde_json::from_str(l).unwrap()),
+            Action::Write(l) | Action::Deliver { line: l, .. } => {
+                Some(serde_json::from_str(l).unwrap())
+            }
             _ => None,
         })
         .collect()
@@ -271,13 +274,15 @@ fn t21_subagent_waits_then_cancel_and_interrupt() {
                     "f1",
                     &FormAnswer::Choix {
                         q: "q1".into(),
+                        version: 1,
                         cle: "A".into(),
                         note: None,
                     },
                     0,
                 )
                 .unwrap();
-            answered = Some(out);
+            // Remise confirmée une fois écrite (comme le superviseur).
+            answered = Some(r.settle(out));
         }
         if n == 185 {
             let w = writes(&out);
@@ -390,7 +395,14 @@ fn agent_end_and_exit_abandon_waiting_calls() {
         }
     )));
     assert!(r
-        .form_answer("f1", &FormAnswer::Decide { q: "q1".into() }, 0)
+        .form_answer(
+            "f1",
+            &FormAnswer::Decide {
+                q: "q1".into(),
+                version: 1
+            },
+            0
+        )
         .is_err());
 }
 
@@ -404,6 +416,7 @@ fn main_thread_messages_wait_for_the_idle_hook() {
             "f1",
             &FormAnswer::Choix {
                 q: "q1".into(),
+                version: 1,
                 cle: "B".into(),
                 note: Some("plutôt sombre".into()),
             },
@@ -416,16 +429,133 @@ fn main_thread_messages_wait_for_the_idle_hook() {
         events(&out).as_slice(),
         [EventBody::FormMessage { message, .. }] if !message.delivered
     ));
-    let (text, out) = r.take_form_messages_for_main().unwrap();
+    let batch = r.take_form_messages_for_main().unwrap();
     assert_eq!(
-        text,
-        "[CHOIX] q1 : B (Option B). Détail : plutôt sombre ·m:m1"
+        batch.text,
+        "Formulaire f1 « Essai » :\n[CHOIX] q1 : B (Option B). Détail : plutôt sombre ·m:m1"
     );
+    // Rien n'est marqué avant l'envoi.
+    assert_eq!(r.take_form_messages_for_main(), Some(batch.clone()));
+    let out = r.form_messages_sent_to_main(&batch);
     assert!(matches!(
         events(&out).as_slice(),
         [EventBody::FormDelivered { mids, .. }] if mids == &["m1".to_string()]
     ));
     assert!(r.take_form_messages_for_main().is_none());
+}
+
+/// Relecture A, point 3 : la réponse de l'utilisateur part juste avant que
+/// la `notifications/cancelled` de l'appel ne soit lue : le CLI a jeté la
+/// réponse, les messages repassent en file (`form_requeued`) et vont au
+/// fil principal une fois l'agent terminé (point 4).
+#[test]
+fn cancel_read_after_the_answer_requeues_the_messages() {
+    let mut r = Reducer::new();
+    r.enable_forms();
+    // Poignée de main (génération 1), formulaire, sous-agent qui attend.
+    r.handle(&mcp_message(
+        "i",
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+    ));
+    open_form(&mut r, 1);
+    r.handle(
+        &json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m0",
+        "content": [{"type": "tool_use", "id": "toolu_agent", "name": "Agent",
+                     "input": {"subagent_type": "general-purpose", "description": "Étude"}}]}}),
+    );
+    r.handle(
+        &json!({"type": "assistant", "parent_tool_use_id": "toolu_agent",
+        "message": {"id": "m1", "content": [{"type": "tool_use", "id": "toolu_w",
+            "name": "mcp__orchestrator__formulaire_attendre", "input": {"id": "f1"}}]}}),
+    );
+    let out = r.handle(&mcp_message(
+        "c5",
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "formulaire_attendre", "arguments": {"id": "f1"},
+            "_meta": {"claudecode/toolUseId": "toolu_w"}}}),
+    ));
+    assert!(writes(&out).is_empty());
+    let out = r
+        .form_answer(
+            "f1",
+            &FormAnswer::Choix {
+                q: "q1".into(),
+                version: 1,
+                cle: "A".into(),
+                note: None,
+            },
+            0,
+        )
+        .unwrap();
+    // Remise non confirmée tant qu'elle n'est pas écrite.
+    assert!(out.iter().any(|a| matches!(a, Action::Deliver { .. })));
+    assert!(!r.forms().get("f1").unwrap().messages[0].delivered);
+    let out = r.settle(out);
+    assert!(r.forms().get("f1").unwrap().messages[0].delivered);
+    assert!(events(&out)
+        .iter()
+        .any(|e| matches!(e, EventBody::FormDelivered { .. })));
+    // L'annulation arrive ensuite (`stop_task`) : messages de nouveau en file.
+    let out = r.handle(&mcp_message(
+        "x",
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+               "params": {"requestId": 5, "reason": "AbortError: The operation was aborted."}}),
+    ));
+    assert!(
+        matches!(events(&out).as_slice(),
+        [EventBody::FormRequeued { form_id, mids }] if form_id == "f1" && mids == &["m1".to_string()]),
+        "{out:?}"
+    );
+    assert!(!r.forms().get("f1").unwrap().messages[0].delivered);
+    // Le formulaire est du fil principal : ses messages repartent au repos.
+    let batch = r.take_form_messages_for_main().unwrap();
+    assert!(batch.text.ends_with("[CHOIX] q1 : A (Option A) ·m:m1"));
+}
+
+/// Relecture A, point 8 : une nouvelle poignée de main MCP remet les ids
+/// JSON-RPC à zéro : l'appel d'avant est abandonné, et une annulation du
+/// même id ne touche pas l'appel d'après.
+#[test]
+fn new_mcp_handshake_abandons_previous_calls() {
+    let mut r = Reducer::new();
+    r.enable_forms();
+    open_form(&mut r, 1);
+    let wait = |r: &mut Reducer, tool: &str| {
+        r.handle(
+            &json!({"type": "assistant", "parent_tool_use_id": "toolu_agent",
+            "message": {"id": format!("m-{tool}"), "content": [{"type": "tool_use", "id": tool,
+                "name": "mcp__orchestrator__formulaire_attendre", "input": {"id": "f1"}}]}}),
+        );
+        r.handle(&mcp_message(
+            &format!("c-{tool}"),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "formulaire_attendre", "arguments": {"id": "f1"},
+                "_meta": {"claudecode/toolUseId": tool}}}),
+        ))
+    };
+    wait(&mut r, "toolu_a");
+    let out = r.handle(&mcp_message(
+        "i2",
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+    ));
+    assert!(events(&out).iter().any(|e| matches!(
+        e,
+        EventBody::FormCall {
+            state: FormCallState::Abandoned,
+            ..
+        }
+    )));
+    wait(&mut r, "toolu_b");
+    assert_eq!(r.forms().waiting().len(), 1);
+    assert_eq!(r.forms().waiting()[0].gen, r.forms().gen());
+    let out = r.handle(&mcp_message(
+        "x",
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}}),
+    ));
+    assert!(events(&out).iter().any(|e| matches!(
+        e,
+        EventBody::FormCall { state: FormCallState::Cancelled, tool_use_id: Some(t), .. } if t == "toolu_b"
+    )));
 }
 
 #[test]

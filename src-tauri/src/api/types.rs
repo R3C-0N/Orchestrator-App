@@ -606,10 +606,15 @@ pub enum BridgeState {
 
 // --- J19 : formulaire dynamique natif (spec, décision 27) ---------------------
 
-/// Réponse de l'utilisateur à une question d'un formulaire (étape A :
-/// `Session::answer_form` ; commande de l'interface à l'étape B). Chaque
-/// réponse devient un message pour l'agent au format du skill
-/// `formulaire-dynamique` (`[CHOIX] id : … ·m:<mid>`).
+/// Réponse de l'utilisateur à une question d'un formulaire (commande
+/// `form_answer`). Chaque réponse devient un message pour l'agent au format
+/// du skill `formulaire-dynamique` (`[CHOIX] id : … ·m:<mid>`).
+///
+/// `version` : version de la question **affichée** quand l'utilisateur a
+/// répondu (`FormQuestion::version`). Si l'agent a publié une autre version
+/// entre-temps, la réponse est refusée (« question modifiée, réponse à
+/// redonner ») : elle ne passe jamais pour une réponse à la nouvelle
+/// version. Refusée aussi pour une question masquée par sa condition `si`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 #[ts(export)]
@@ -617,14 +622,17 @@ pub enum FormAnswer {
     /// Réponse unique : `[CHOIX] q : A (titre). Détail : note`.
     Choix {
         q: String,
+        version: u32,
         cle: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         note: Option<String>,
     },
-    /// Réponse multiple : `[CHOIX] q : A (…), C (…)`.
+    /// Réponse multiple : `[CHOIX] q : A (…), C (…)` (au moins `min`, 1
+    /// par défaut, au plus `max`).
     Multiple {
         q: String,
+        version: u32,
         cles: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -633,14 +641,17 @@ pub enum FormAnswer {
     /// Classement : `[CHOIX] q : classement C (…) > A (…) > B (…)`.
     Classement {
         q: String,
+        version: u32,
         ordre: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         note: Option<String>,
     },
-    /// Échelle : `[CHOIX] q : 36 px`.
+    /// Échelle : `[CHOIX] q : 36 px` (valeur dans les bornes, alignée sur
+    /// `pas`, 1 par défaut, à partir de `min`).
     Echelle {
         q: String,
+        version: u32,
         valeur: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -649,23 +660,54 @@ pub enum FormAnswer {
     /// `[COMBINAISON] q : A + C. Détail : A → … ; C → …`.
     Combinaison {
         q: String,
+        version: u32,
         cles: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         detail: Option<String>,
     },
     /// « Choisis pour moi » : `[DÉCIDE] q : choisis pour moi`.
-    Decide { q: String },
+    Decide { q: String, version: u32 },
     /// Aucune option ne convient (pas une réponse).
-    Aucune { q: String, texte: String },
+    Aucune {
+        q: String,
+        version: u32,
+        texte: String,
+    },
     /// Question ou demande de modification (pas une réponse).
-    Demande { q: String, texte: String },
+    Demande {
+        q: String,
+        version: u32,
+        texte: String,
+    },
     /// Note libre sur une question (pas une réponse).
-    Note { q: String, texte: String },
+    Note {
+        q: String,
+        version: u32,
+        texte: String,
+    },
     /// Synthèse validée : `[FIN] n/m décisions validées. Remarque finale : …`.
     Fin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         remarque: Option<String>,
     },
+}
+
+impl FormAnswer {
+    /// Question visée et version vue par l'utilisateur ; `None` pour `Fin`.
+    pub fn target(&self) -> Option<(&str, u32)> {
+        match self {
+            FormAnswer::Choix { q, version, .. }
+            | FormAnswer::Multiple { q, version, .. }
+            | FormAnswer::Classement { q, version, .. }
+            | FormAnswer::Echelle { q, version, .. }
+            | FormAnswer::Combinaison { q, version, .. }
+            | FormAnswer::Decide { q, version }
+            | FormAnswer::Aucune { q, version, .. }
+            | FormAnswer::Demande { q, version, .. }
+            | FormAnswer::Note { q, version, .. } => Some((q.as_str(), *version)),
+            FormAnswer::Fin { .. } => None,
+        }
+    }
 }

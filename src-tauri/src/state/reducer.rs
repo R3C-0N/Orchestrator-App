@@ -69,7 +69,9 @@ use crate::protocol::mcp::{self, RpcRequest, ToolCall};
 use crate::protocol::outbound;
 
 use super::agents::AgentRegistry;
-use super::forms::{FormChange, Forms, WaitOutcome, WaitingCall, NOTHING_YET};
+use super::forms::{
+    CallRef, CancelOutcome, FormChange, Forms, MainBatch, WaitOutcome, WaitingCall, NOTHING_YET,
+};
 use super::threads::{thread_of, BlockCounters};
 
 pub use super::pending::{parse_questions, CAP_UNANSWERED};
@@ -106,6 +108,17 @@ pub enum Action {
     Resolve {
         request_id: String,
         result: Result<Value, String>,
+    },
+    /// J19 : ligne à écrire sur stdin qui remet des messages d'un
+    /// formulaire (réponse à `formulaire_attendre`). Une fois la ligne
+    /// partie, l'exécutant appelle [`Reducer::form_delivered`] (messages
+    /// marqués remis, `form_delivered`) ; si elle ne part pas, les messages
+    /// restent en file.
+    Deliver {
+        line: String,
+        form_id: String,
+        mids: Vec<String>,
+        call: Option<CallRef>,
     },
 }
 
@@ -202,8 +215,8 @@ impl Reducer {
 
     /// J19 : réponse de l'utilisateur à un formulaire. Émet `form_message` ;
     /// si un sous-agent attend sur ce formulaire, lui remet les messages en
-    /// file (`mcp_response`, `form_delivered`, `form_call` `Answered`).
-    /// Rien n'est changé en cas d'erreur.
+    /// file ([`Action::Deliver`] de sa `mcp_response`, puis `form_call`
+    /// `Answered`). Rien n'est changé en cas d'erreur.
     pub fn form_answer(
         &mut self,
         form_id: &str,
@@ -218,30 +231,76 @@ impl Reducer {
             form_id: form_id.to_string(),
             message,
         })];
-        if let Some((call, text, mids)) = self.forms.resolve_wait(form_id) {
-            out.push(Action::Write(outbound::mcp_response(
-                &call.request_id,
-                mcp::rpc_result(&call.rpc_id, mcp::tool_text(&text, false)),
-            )));
-            out.push(Action::Emit(EventBody::FormDelivered {
-                form_id: form_id.to_string(),
-                mids,
-            }));
+        if let Some((call, d)) = self.forms.resolve_wait(form_id) {
+            out.push(Action::Deliver {
+                line: outbound::mcp_response(
+                    &call.request_id,
+                    mcp::rpc_result(&call.rpc_id, mcp::tool_text(&d.text, false)),
+                ),
+                form_id: d.form_id,
+                mids: d.mids,
+                call: Some(call.call_ref()),
+            });
             push_form_call(&mut out, &call, FormCallState::Answered);
         }
         Ok(out)
     }
 
-    /// J19, étape B (point d'accroche) : messages en file des formulaires du
-    /// fil principal, à envoyer en **un** message utilisateur au repos ;
-    /// `form_delivered` pour chacun. `None` si rien n'attend.
-    pub fn take_form_messages_for_main(&mut self) -> Option<(String, Vec<Action>)> {
-        let (text, per_form) = self.forms.take_for_main()?;
-        let out = per_form
+    /// J19 : une [`Action::Deliver`] est partie : messages marqués remis,
+    /// `form_delivered` émis (rien si tous l'étaient déjà).
+    pub fn form_delivered(
+        &mut self,
+        form_id: &str,
+        mids: &[String],
+        call: Option<CallRef>,
+    ) -> Vec<Action> {
+        let mids = self.forms.delivered(form_id, mids, call);
+        if mids.is_empty() {
+            return vec![];
+        }
+        vec![Action::Emit(EventBody::FormDelivered {
+            form_id: form_id.to_string(),
+            mids,
+        })]
+    }
+
+    /// Rejeu (fixtures, tests) : chaque [`Action::Deliver`] est tenue pour
+    /// écrite, remplacée par son `Write` suivi de ses événements.
+    pub fn settle(&mut self, actions: Vec<Action>) -> Vec<Action> {
+        let mut out = Vec::with_capacity(actions.len());
+        for a in actions {
+            match a {
+                Action::Deliver {
+                    line,
+                    form_id,
+                    mids,
+                    call,
+                } => {
+                    out.push(Action::Write(line));
+                    out.extend(self.form_delivered(&form_id, &mids, call));
+                }
+                a => out.push(a),
+            }
+        }
+        out
+    }
+
+    /// J19 : messages en file pour le fil principal (ses formulaires, et
+    /// ceux d'un sous-agent terminé), à envoyer en **un** message
+    /// utilisateur au repos ; rien n'est marqué avant
+    /// [`Reducer::form_messages_sent_to_main`]. `None` si rien n'attend.
+    pub fn take_form_messages_for_main(&self) -> Option<MainBatch> {
+        self.forms.take_for_main()
+    }
+
+    /// J19 : message utilisateur de `batch` écrit : messages marqués remis,
+    /// `form_delivered` pour chaque formulaire.
+    pub fn form_messages_sent_to_main(&mut self, batch: &MainBatch) -> Vec<Action> {
+        self.forms
+            .main_delivered(&batch.per_form)
             .into_iter()
             .map(|(form_id, mids)| Action::Emit(EventBody::FormDelivered { form_id, mids }))
-            .collect();
-        Some((text, out))
+            .collect()
     }
 
     /// Déclare un `request_id` d'`initialize` envoyé par nous : sa réponse
@@ -741,7 +800,17 @@ impl Reducer {
             // J19 : ses appels `formulaire_attendre` ne recevront plus de
             // réponse (le CLI envoie normalement `notifications/cancelled`
             // avant, `t21`).
-            for w in self.forms.abandon_thread(&ThreadId(a.tool_use_id.clone())) {
+            // Ses formulaires n'ont plus de destinataire : leurs messages
+            // iront au fil principal, avec la mention de l'agent.
+            let mention = if a.description.trim().is_empty() {
+                a.agent_type.clone()
+            } else {
+                format!("{} « {} »", a.agent_type, a.description.trim())
+            };
+            for w in self
+                .forms
+                .abandon_thread(&ThreadId(a.tool_use_id.clone()), &mention)
+            {
                 push_form_call(out, &w, FormCallState::Abandoned);
             }
         }
@@ -1039,8 +1108,16 @@ impl Reducer {
             // Notification : `initialized`, `cancelled`, autres.
             if req.method == "notifications/cancelled" {
                 if let Some(rpc) = mcp::cancelled_request_id(&req.params) {
-                    if let Some(w) = self.forms.cancel(&rpc) {
-                        push_form_call(out, &w, FormCallState::Cancelled);
+                    match self.forms.cancel(&rpc) {
+                        CancelOutcome::Cancelled(w) => {
+                            push_form_call(out, &w, FormCallState::Cancelled);
+                        }
+                        // Réponse déjà envoyée, jetée par le CLI : messages
+                        // de nouveau en file.
+                        CancelOutcome::Requeued { form_id, mids } => {
+                            out.push(Action::Emit(EventBody::FormRequeued { form_id, mids }));
+                        }
+                        CancelOutcome::Unknown => {}
                     }
                 }
             }
@@ -1051,10 +1128,19 @@ impl Reducer {
             return;
         };
         let msg = match req.method.as_str() {
-            "initialize" => mcp::rpc_result(
-                &id,
-                mcp::initialize_result(req.params.get("protocolVersion").and_then(Value::as_str)),
-            ),
+            "initialize" => {
+                // Nouvelle poignée de main : les ids JSON-RPC repartent de
+                // zéro ; les appels d'avant n'auront plus de réponse.
+                for w in self.forms.mcp_initialized() {
+                    push_form_call(out, &w, FormCallState::Abandoned);
+                }
+                mcp::rpc_result(
+                    &id,
+                    mcp::initialize_result(
+                        req.params.get("protocolVersion").and_then(Value::as_str),
+                    ),
+                )
+            }
             "ping" => mcp::rpc_result(&id, json!({})),
             "tools/list" => mcp::rpc_result(&id, mcp::tools_list()),
             "tools/call" => {
@@ -1073,8 +1159,9 @@ impl Reducer {
         out.push(Action::Write(outbound::mcp_response(request_id, msg)));
     }
 
-    /// Un `tools/call` : réponse JSON-RPC à renvoyer, ou `None` si l'appel
-    /// attend une réponse de l'utilisateur (sous-agent).
+    /// Un `tools/call` : réponse JSON-RPC à renvoyer, ou `None` si la
+    /// réponse part autrement : appel qui attend une réponse de
+    /// l'utilisateur (sous-agent), ou remise ([`Action::Deliver`]).
     fn on_tool_call(
         &mut self,
         request_id: &str,
@@ -1085,10 +1172,17 @@ impl Reducer {
         // Pas d'identifiant d'agent dans l'appel : fil du `tool_use` de même
         // id ; inconnu (ordre des lignes changé) : fil principal, qui
         // n'attend pas.
-        let thread = self
-            .forms
-            .thread_of(call.tool_use_id.as_deref())
-            .unwrap_or_else(ThreadId::main);
+        let thread = match self.forms.thread_of(call.tool_use_id.as_deref()) {
+            Some(t) => t,
+            None => {
+                tracing::warn!(
+                    tool = %call.name,
+                    tool_use_id = call.tool_use_id.as_deref().unwrap_or("?"),
+                    "tools/call sans tool_use vu avant : traité comme du fil principal"
+                );
+                ThreadId::main()
+            }
+        };
         let refused = |tool: &str, e: String| mcp::tool_text(&format!("{tool} refusé : {e}"), true);
         let result = match call.name.as_str() {
             mcp::TOOL_OPEN => match self.forms.open(
@@ -1132,19 +1226,27 @@ impl Reducer {
                 let w = WaitingCall {
                     request_id: request_id.to_string(),
                     rpc_id: rpc_id.clone(),
+                    gen: self.forms.gen(),
                     form_id: String::new(),
                     tool_use_id: call.tool_use_id.clone(),
                     thread,
                     since: self.now,
                 };
+                let gen = w.gen;
                 match self.forms.wait(&call.arguments, w) {
-                    Ok(WaitOutcome::Ready {
-                        form_id,
-                        text,
-                        mids,
-                    }) => {
-                        out.push(Action::Emit(EventBody::FormDelivered { form_id, mids }));
-                        mcp::tool_text(&text, false)
+                    Ok(WaitOutcome::Ready(d)) => {
+                        // Marqués remis une fois la réponse écrite.
+                        let msg = mcp::rpc_result(rpc_id, mcp::tool_text(&d.text, false));
+                        out.push(Action::Deliver {
+                            line: outbound::mcp_response(request_id, msg),
+                            form_id: d.form_id,
+                            mids: d.mids,
+                            call: Some(CallRef {
+                                gen,
+                                rpc_id: rpc_id.clone(),
+                            }),
+                        });
+                        return None;
                     }
                     Ok(WaitOutcome::Nothing) => mcp::tool_text(NOTHING_YET, false),
                     Ok(WaitOutcome::Pending) => {

@@ -212,6 +212,15 @@ pub enum EventBody {
         thread: ThreadId,
         state: FormCallState,
     },
+    /// J19 : messages remis à un appel `formulaire_attendre` que le CLI a
+    /// annulé dans la même fenêtre (`notifications/cancelled` lu après
+    /// l'envoi de la réponse) : la réponse est perdue pour l'agent, les
+    /// messages repassent « non remis » et repartiront (appel suivant, ou
+    /// fil principal au repos).
+    FormRequeued {
+        form_id: String,
+        mids: Vec<String>,
+    },
 }
 
 // --- J19 : formulaire dynamique natif (spec, décision 27) ---------------------

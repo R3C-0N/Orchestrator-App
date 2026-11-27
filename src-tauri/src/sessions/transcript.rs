@@ -379,7 +379,7 @@ impl<'a> HistoryReader<'a> {
                 Action::Emit(b) => self.events.push((b, t)),
                 // Pas de requête de contrôle dans un transcript ; rien à
                 // écrire ni à résoudre.
-                Action::Write(_) | Action::Resolve { .. } => {}
+                Action::Write(_) | Action::Resolve { .. } | Action::Deliver { .. } => {}
             }
         }
     }

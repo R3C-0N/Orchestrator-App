@@ -4,16 +4,24 @@
 //! - **Formulaires** ouverts par un agent (`formulaire_ouvrir`), modifiés
 //!   (`formulaire_modifier`) : questions au format du skill
 //!   `formulaire-dynamique`, validées et plafonnées ([`MAX_QUESTIONS`],
-//!   [`MAX_OPTIONS`], [`MAX_VISUAL_BYTES`], [`MAX_FORM_BYTES`]).
-//! - **Réponses** de l'utilisateur ([`FormAnswer`]) : chacune devient un
-//!   message pour l'agent, au format du skill (`[CHOIX] id : A (titre).
-//!   Détail : … ·m:<mid>`, `-MODIFIÉ (au lieu de : …)`, ` (vN)`), gardé dans
-//!   la file du formulaire jusqu'à sa remise.
+//!   [`MAX_OPTIONS`], [`MAX_VISUAL_BYTES`], [`MAX_FORM_BYTES`]) ; par
+//!   session, [`MAX_OPEN_FORMS`] formulaires ouverts et [`MAX_TOTAL_BYTES`]
+//!   en tout.
+//! - **Réponses** de l'utilisateur ([`FormAnswer`], avec la `version` de la
+//!   question vue) : chacune devient un message pour l'agent, au format du
+//!   skill (`[CHOIX] id : A (titre). Détail : … ·m:<mid>`, `-MODIFIÉ (au lieu
+//!   de : …)`, ` (vN)`), gardé dans la file du formulaire jusqu'à sa remise.
 //! - **Remise hybride** (choix 2) : un sous-agent qui appelle
 //!   `formulaire_attendre` sans message en file **attend** ([`WaitingCall`]) ;
 //!   le fil principal reçoit aussitôt ce qui est arrivé, ou [`NOTHING_YET`].
-//!   Les messages restés en file pour le fil principal partent en message
-//!   utilisateur au repos (étape B : [`Forms::take_for_main`]).
+//!   Les messages restés en file pour le fil principal, et ceux d'un
+//!   sous-agent terminé (sans destinataire), partent en message utilisateur
+//!   au repos ([`Forms::take_for_main`]).
+//! - **Remise en deux temps** : une remise ([`Delivery`]) n'est marquée
+//!   « remise » qu'une fois l'écriture faite ([`Forms::delivered`],
+//!   [`Forms::main_delivered`]). Si le CLI annule un appel déjà répondu dans
+//!   la même fenêtre (`notifications/cancelled` lu après l'envoi), ses
+//!   messages repassent en file ([`CancelOutcome::Requeued`]).
 //! - **Fil d'un appel** : `tools/call` ne porte pas d'identifiant d'agent ;
 //!   le fil se déduit du `tool_use` de même id (`_meta`
 //!   `claudecode/toolUseId`), lu juste avant sur stdout
@@ -41,8 +49,21 @@ pub const MAX_VISUAL_BYTES: usize = 256 * 1024;
 pub const MAX_FORM_BYTES: usize = 4 * 1024 * 1024;
 /// Longueur d'un id de question.
 pub const MAX_ID_CHARS: usize = 64;
+/// Formulaires ouverts (sans `[FIN]`) par session.
+pub const MAX_OPEN_FORMS: usize = 20;
+/// Mémoire de tous les formulaires d'une session (questions, messages,
+/// accusés, notes).
+pub const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Messages de l'utilisateur par formulaire.
+pub const MAX_MESSAGES: usize = 500;
+/// Notes de l'agent par formulaire.
+pub const MAX_NOTES: usize = 200;
+/// Accusés de lecture par formulaire (un par message au plus).
+pub const MAX_ACKS: usize = MAX_MESSAGES;
 /// `tool_use` d'outils du serveur gardés pour retrouver leur fil.
 const KEEP_TOOL_THREADS: usize = 256;
+/// Appels répondus gardés pour une annulation tardive.
+const KEEP_ANSWERED_CALLS: usize = 32;
 
 /// Réponse de `formulaire_attendre` au fil principal quand rien n'est arrivé.
 pub const NOTHING_YET: &str = "Rien pour l'instant. Les réponses arriveront en message \
@@ -51,6 +72,14 @@ utilisateur quand la session sera au repos ; inutile de rappeler formulaire_atte
 /// `mid` remis, par formulaire : `(form_id, mids)`.
 pub type PerForm = Vec<(String, Vec<String>)>;
 
+/// Un appel `tools/call` : génération de la poignée de main MCP (remise à
+/// zéro des ids JSON-RPC à chaque `initialize`) et id JSON-RPC.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallRef {
+    pub gen: u64,
+    pub rpc_id: Value,
+}
+
 /// Appel `formulaire_attendre` d'un sous-agent en attente d'une réponse.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WaitingCall {
@@ -58,25 +87,60 @@ pub struct WaitingCall {
     pub request_id: String,
     /// `id` JSON-RPC du `tools/call` (`notifications/cancelled.requestId`).
     pub rpc_id: Value,
+    /// Génération de la poignée de main MCP de l'appel.
+    pub gen: u64,
     pub form_id: String,
     pub tool_use_id: Option<String>,
     pub thread: ThreadId,
     pub since: u64,
 }
 
+impl WaitingCall {
+    pub fn call_ref(&self) -> CallRef {
+        CallRef {
+            gen: self.gen,
+            rpc_id: self.rpc_id.clone(),
+        }
+    }
+}
+
+/// Messages à remettre (texte joint par des sauts de ligne), à confirmer
+/// par [`Forms::delivered`] une fois l'écriture faite.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delivery {
+    pub form_id: String,
+    pub text: String,
+    pub mids: Vec<String>,
+}
+
 /// Issue d'un `formulaire_attendre`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WaitOutcome {
-    /// Messages remis (texte joint par des sauts de ligne, `mid` remis).
-    Ready {
-        form_id: String,
-        text: String,
-        mids: Vec<String>,
-    },
+    /// Messages à remettre dans la réponse.
+    Ready(Delivery),
     /// Fil principal, rien en file : [`NOTHING_YET`].
     Nothing,
     /// Sous-agent, rien en file : l'appel attend.
     Pending,
+}
+
+/// Issue d'une `notifications/cancelled`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CancelOutcome {
+    /// Appel en attente retiré.
+    Cancelled(WaitingCall),
+    /// Appel déjà répondu : ses messages repassent en file.
+    Requeued { form_id: String, mids: Vec<String> },
+    /// Appel inconnu (fil principal, ou déjà oublié).
+    Unknown,
+}
+
+/// Messages pour le fil principal, à envoyer en **un** message utilisateur,
+/// puis à confirmer par [`Forms::main_delivered`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MainBatch {
+    pub text: String,
+    pub per_form: PerForm,
 }
 
 /// Effet d'un `formulaire_modifier`.
@@ -101,6 +165,14 @@ struct Stored {
     valeur: Option<f64>,
 }
 
+/// Appel répondu, gardé pour une annulation lue après la réponse.
+#[derive(Debug, Clone, PartialEq)]
+struct AnsweredCall {
+    call: CallRef,
+    form_id: String,
+    mids: Vec<String>,
+}
+
 /// Un formulaire et son état.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Form {
@@ -111,6 +183,11 @@ pub struct Form {
     pub notes: Vec<FormNote>,
     /// `[FIN]` envoyé (la synthèse reste modifiable).
     pub finished: bool,
+    /// Sous-agent qui l'a ouvert, terminé (mention pour le fil principal) :
+    /// ses messages partent au fil principal.
+    pub orphan_of: Option<String>,
+    /// Taille des questions sérialisées.
+    q_bytes: usize,
 }
 
 impl Form {
@@ -158,20 +235,55 @@ impl Form {
         (done, active.len())
     }
 
-    fn undelivered(&self) -> impl Iterator<Item = &FormMessageView> {
-        self.messages.iter().filter(|m| !m.delivered)
+    /// Messages en file (non remis) : (texte joint, `mid`), sans les marquer.
+    fn pending(&self) -> Option<(String, Vec<String>)> {
+        let (texts, mids): (Vec<&str>, Vec<String>) = self
+            .messages
+            .iter()
+            .filter(|m| !m.delivered)
+            .map(|m| (m.text.as_str(), m.mid.clone()))
+            .unzip();
+        (!mids.is_empty()).then(|| (texts.join("\n"), mids))
     }
 
-    /// Remet tous les messages en file : (texte joint, `mid`).
-    fn deliver_all(&mut self) -> Option<(String, Vec<String>)> {
-        let mut texts = Vec::new();
-        let mut mids = Vec::new();
-        for m in self.messages.iter_mut().filter(|m| !m.delivered) {
-            m.delivered = true;
-            texts.push(m.text.clone());
-            mids.push(m.mid.clone());
+    fn mark(&mut self, mids: &[String], delivered: bool) -> Vec<String> {
+        let mut changed = Vec::new();
+        for m in self.messages.iter_mut().filter(|m| mids.contains(&m.mid)) {
+            if m.delivered != delivered {
+                m.delivered = delivered;
+                changed.push(m.mid.clone());
+            }
         }
-        (!mids.is_empty()).then(|| (texts.join("\n"), mids))
+        changed
+    }
+
+    /// Mémoire tenue : questions, messages, accusés, notes.
+    pub fn bytes(&self) -> usize {
+        self.q_bytes
+            + self.messages.iter().map(|m| m.text.len()).sum::<usize>()
+            + self
+                .acks
+                .iter()
+                .map(|a| a.mid.len() + a.texte.as_ref().map_or(0, String::len))
+                .sum::<usize>()
+            + self.notes.iter().map(|n| n.texte.len()).sum::<usize>()
+    }
+
+    /// En-tête du formulaire dans un message au fil principal.
+    fn header(&self) -> String {
+        match &self.orphan_of {
+            Some(agent) => format!(
+                "Formulaire {} « {} », ouvert par le sous-agent {agent} (terminé) :",
+                self.view.id, self.view.titre
+            ),
+            None => format!("Formulaire {} « {} » :", self.view.id, self.view.titre),
+        }
+    }
+
+    /// Ses messages vont au fil principal (ouvert par lui, ou sous-agent
+    /// terminé).
+    fn for_main(&self) -> bool {
+        self.view.thread == ThreadId::main() || self.orphan_of.is_some()
     }
 }
 
@@ -186,6 +298,10 @@ pub struct Forms {
     /// `tool_use` des outils du serveur -> fil (`main` ou l'appel `Agent`).
     tool_threads: VecDeque<(String, ThreadId)>,
     waits: Vec<WaitingCall>,
+    /// Génération de la poignée de main MCP (`initialize` reçus).
+    gen: u64,
+    /// Derniers appels répondus (annulation tardive).
+    answered: VecDeque<AnsweredCall>,
 }
 
 impl Forms {
@@ -216,10 +332,41 @@ impl Forms {
             .ok_or_else(|| format!("formulaire inconnu : {id}"))
     }
 
-    /// Appels `formulaire_attendre` en attente (étape B : repli de mise à
-    /// jour, décision 27 choix 10 ; délai « pas devant l'app », choix 6).
+    /// Mémoire de tous les formulaires.
+    pub fn total_bytes(&self) -> usize {
+        self.forms.iter().map(Form::bytes).sum()
+    }
+
+    fn check_room(&self, add: usize, minus: usize) -> Result<(), String> {
+        let total = self.total_bytes().saturating_sub(minus) + add;
+        if total > MAX_TOTAL_BYTES {
+            return Err(format!(
+                "mémoire des formulaires de la session dépassée ({} Mo au plus)",
+                MAX_TOTAL_BYTES / (1024 * 1024)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Appels `formulaire_attendre` en attente : un formulaire en attente
+    /// compte comme une question pour le repos (repli de mise à jour,
+    /// décision 27 choix 10) ; délai « pas devant l'app » (choix 6).
     pub fn waiting(&self) -> &[WaitingCall] {
         &self.waits
+    }
+
+    /// Génération de la poignée de main MCP en cours.
+    pub fn gen(&self) -> u64 {
+        self.gen
+    }
+
+    /// `initialize` MCP reçu : nouvelle génération (les ids JSON-RPC
+    /// repartent de zéro). Les appels de la génération précédente ne
+    /// recevront plus de réponse : rendus, abandonnés.
+    pub fn mcp_initialized(&mut self) -> Vec<WaitingCall> {
+        self.gen += 1;
+        self.answered.clear();
+        std::mem::take(&mut self.waits)
     }
 
     /// Un `tool_use` d'un outil du serveur, lu sur stdout : son fil.
@@ -256,14 +403,14 @@ impl Forms {
             None | Some(Value::Null) => Vec::new(),
             Some(v) => parse_questions(v)?,
         };
-        let mut seen = Vec::new();
-        for q in &questions {
-            if seen.contains(&q.id) {
-                return Err(format!("question {} : id en double", q.id));
-            }
-            seen.push(q.id.clone());
+        let q_bytes = check_form(&questions)?;
+        let open = self.forms.iter().filter(|f| !f.finished).count();
+        if open >= MAX_OPEN_FORMS {
+            return Err(format!(
+                "{open} formulaires ouverts dans la session, {MAX_OPEN_FORMS} au plus : terminer ([FIN]) ou réutiliser un formulaire ouvert"
+            ));
         }
-        check_form(&questions)?;
+        self.check_room(q_bytes + titre.len(), 0)?;
         self.next_form += 1;
         let view = FormView {
             id: format!("f{}", self.next_form),
@@ -280,6 +427,8 @@ impl Forms {
             acks: Vec::new(),
             notes: Vec::new(),
             finished: false,
+            orphan_of: None,
+            q_bytes,
         });
         Ok(view)
     }
@@ -296,7 +445,11 @@ impl Forms {
         let removed = string_list(args, "supprimer")?;
         let acks: Vec<FormAck> = parse_list(args, "accuses")?;
         let notes: Vec<FormNote> = parse_list(args, "notes")?;
-        let form = self.get_mut(&id)?;
+        let form = self
+            .forms
+            .iter()
+            .find(|f| f.view.id == id)
+            .ok_or_else(|| format!("formulaire inconnu : {id}"))?;
         for a in &acks {
             if !form.messages.iter().any(|m| m.mid == a.mid) {
                 return Err(format!("accusé : message inconnu {}", a.mid));
@@ -307,6 +460,16 @@ impl Forms {
                 return Err("note vide".into());
             }
         }
+        if form.notes.len() + notes.len() > MAX_NOTES {
+            return Err(format!("{MAX_NOTES} notes au plus par formulaire"));
+        }
+        let new_acks = acks
+            .iter()
+            .filter(|a| !form.acks.iter().any(|x| x.mid == a.mid))
+            .count();
+        if form.acks.len() + new_acks > MAX_ACKS {
+            return Err(format!("{MAX_ACKS} accusés au plus par formulaire"));
+        }
         let mut questions = form.view.questions.clone();
         let mut seen = Vec::new();
         for q in &upserts {
@@ -314,15 +477,32 @@ impl Forms {
                 return Err(format!("question {} : id en double", q.id));
             }
             seen.push(q.id.clone());
+            if removed.contains(&q.id) {
+                return Err(format!(
+                    "question {} : à la fois remplacée (questions) et supprimée (supprimer)",
+                    q.id
+                ));
+            }
             match questions.iter_mut().find(|x| x.id == q.id) {
                 Some(old) => {
-                    // Options changées d'une question déjà répondue sans
-                    // nouvelle version : l'ancienne réponse passerait pour
-                    // valable (skill, « À ne pas faire »).
-                    let answered = form.answers.get(&q.id).map(|s| s.version);
-                    if answered == Some(q.version) && old.options != q.options {
+                    if q.version < old.version {
                         return Err(format!(
-                            "question {} : déjà répondue en version {} ; incrémenter version pour changer ses options",
+                            "question {} : version {} inférieure à la version en cours {}",
+                            q.id, q.version, old.version
+                        ));
+                    }
+                    // Question déjà répondue changée sans nouvelle version :
+                    // l'ancienne réponse passerait pour valable (skill, « À
+                    // ne pas faire »).
+                    let answered = form.answers.get(&q.id).map(|s| s.version);
+                    let changed = old.options != q.options
+                        || old.kind != q.kind
+                        || old.echelle != q.echelle
+                        || old.min != q.min
+                        || old.max != q.max;
+                    if answered == Some(q.version) && changed {
+                        return Err(format!(
+                            "question {} : déjà répondue en version {} ; incrémenter version pour changer ses options, son type, son échelle ou ses bornes",
                             q.id, q.version
                         ));
                     }
@@ -337,8 +517,16 @@ impl Forms {
             }
         }
         questions.retain(|q| !removed.contains(&q.id));
-        check_form(&questions)?;
+        let q_bytes = check_form(&questions)?;
+        let added: usize = acks
+            .iter()
+            .map(|a| a.mid.len() + a.texte.as_ref().map_or(0, String::len))
+            .sum::<usize>()
+            + notes.iter().map(|n| n.texte.len()).sum::<usize>();
+        self.check_room(q_bytes + added, form.q_bytes)?;
+        let form = self.get_mut(&id)?;
         form.view.questions = questions;
+        form.q_bytes = q_bytes;
         if let Some(t) = &titre {
             form.view.titre = t.clone();
         }
@@ -362,18 +550,19 @@ impl Forms {
         })
     }
 
-    /// `formulaire_attendre`. Remet les messages en file ; sinon le fil
-    /// principal reçoit [`WaitOutcome::Nothing`] et un sous-agent attend
+    /// `formulaire_attendre`. Rend les messages en file (à confirmer par
+    /// [`Forms::delivered`]) ; sinon le fil principal reçoit
+    /// [`WaitOutcome::Nothing`] et un sous-agent attend
     /// ([`WaitOutcome::Pending`], appel gardé).
     pub fn wait(&mut self, args: &Value, call: WaitingCall) -> Result<WaitOutcome, String> {
         let id = text_arg(args, "id")?.ok_or("id manquant")?;
         let form = self.get_mut(&id)?;
-        if let Some((text, mids)) = form.deliver_all() {
-            return Ok(WaitOutcome::Ready {
+        if let Some((text, mids)) = form.pending() {
+            return Ok(WaitOutcome::Ready(Delivery {
                 form_id: id,
                 text,
                 mids,
-            });
+            }));
         }
         if call.thread == ThreadId::main() {
             return Ok(WaitOutcome::Nothing);
@@ -394,6 +583,10 @@ impl Forms {
     ) -> Result<FormMessageView, String> {
         let form = self.get_mut(form_id)?;
         let built = build_message(form, answer)?;
+        if form.messages.len() >= MAX_MESSAGES {
+            return Err(format!("{MAX_MESSAGES} messages au plus par formulaire"));
+        }
+        self.check_room(built.text.len() + 16, 0)?;
         let mid = format!("m{}", self.next_mid + 1);
         self.next_mid += 1;
         let form = self.get_mut(form_id)?;
@@ -415,55 +608,139 @@ impl Forms {
         Ok(msg)
     }
 
-    /// Après une réponse : le plus ancien appel en attente sur ce formulaire,
-    /// avec les messages qu'il remet (marqués remis).
-    pub fn resolve_wait(&mut self, form_id: &str) -> Option<(WaitingCall, String, Vec<String>)> {
+    /// Après une réponse : le plus ancien appel en attente sur ce formulaire
+    /// (retiré), avec les messages à lui remettre (à confirmer par
+    /// [`Forms::delivered`]).
+    pub fn resolve_wait(&mut self, form_id: &str) -> Option<(WaitingCall, Delivery)> {
         let pos = self.waits.iter().position(|w| w.form_id == form_id)?;
-        let (text, mids) = self.get_mut(form_id).ok()?.deliver_all()?;
-        Some((self.waits.remove(pos), text, mids))
+        let (text, mids) = self.get(form_id)?.pending()?;
+        Some((
+            self.waits.remove(pos),
+            Delivery {
+                form_id: form_id.to_string(),
+                text,
+                mids,
+            },
+        ))
     }
 
-    /// `notifications/cancelled` : retire l'appel d'id JSON-RPC `rpc_id`.
-    pub fn cancel(&mut self, rpc_id: &Value) -> Option<WaitingCall> {
-        let pos = self.waits.iter().position(|w| &w.rpc_id == rpc_id)?;
-        Some(self.waits.remove(pos))
+    /// Remise écrite : messages marqués remis ; l'appel répondu est gardé
+    /// pour une annulation lue après coup. Rend les `mid` qui viennent de
+    /// passer « remis ».
+    pub fn delivered(
+        &mut self,
+        form_id: &str,
+        mids: &[String],
+        call: Option<CallRef>,
+    ) -> Vec<String> {
+        let Ok(form) = self.get_mut(form_id) else {
+            return Vec::new();
+        };
+        let changed = form.mark(mids, true);
+        if let Some(call) = call {
+            if self.answered.len() == KEEP_ANSWERED_CALLS {
+                self.answered.pop_front();
+            }
+            self.answered.push_back(AnsweredCall {
+                call,
+                form_id: form_id.to_string(),
+                mids: changed.clone(),
+            });
+        }
+        changed
     }
 
-    /// Fin d'un agent : ses appels en attente sont abandonnés.
-    pub fn abandon_thread(&mut self, thread: &ThreadId) -> Vec<WaitingCall> {
+    /// `notifications/cancelled` : retire l'appel d'id JSON-RPC `rpc_id` de
+    /// la génération en cours ; s'il était déjà répondu, ses messages
+    /// repassent en file (la réponse a été jetée par le CLI).
+    pub fn cancel(&mut self, rpc_id: &Value) -> CancelOutcome {
+        let gen = self.gen;
+        if let Some(pos) = self
+            .waits
+            .iter()
+            .position(|w| w.gen == gen && &w.rpc_id == rpc_id)
+        {
+            return CancelOutcome::Cancelled(self.waits.remove(pos));
+        }
+        let Some(pos) = self
+            .answered
+            .iter()
+            .position(|a| a.call.gen == gen && &a.call.rpc_id == rpc_id)
+        else {
+            return CancelOutcome::Unknown;
+        };
+        let a = self.answered.remove(pos).expect("position valide");
+        let mids = match self.get_mut(&a.form_id) {
+            Ok(f) => f.mark(&a.mids, false),
+            Err(_) => Vec::new(),
+        };
+        if mids.is_empty() {
+            return CancelOutcome::Unknown;
+        }
+        CancelOutcome::Requeued {
+            form_id: a.form_id,
+            mids,
+        }
+    }
+
+    /// Fin d'un agent : ses appels en attente sont abandonnés, et ses
+    /// formulaires n'ont plus de destinataire : leurs messages iront au fil
+    /// principal, avec `mention` (type et description de l'agent).
+    pub fn abandon_thread(&mut self, thread: &ThreadId, mention: &str) -> Vec<WaitingCall> {
         let (gone, kept) = std::mem::take(&mut self.waits)
             .into_iter()
             .partition(|w| &w.thread == thread);
         self.waits = kept;
+        if thread != &ThreadId::main() {
+            for f in self.forms.iter_mut().filter(|f| &f.view.thread == thread) {
+                f.orphan_of.get_or_insert_with(|| mention.to_string());
+            }
+        }
         gone
     }
 
     /// Fin du processus : tous les appels en attente sont abandonnés.
     pub fn abandon_all(&mut self) -> Vec<WaitingCall> {
         self.tool_threads.clear();
+        self.answered.clear();
         std::mem::take(&mut self.waits)
     }
 
-    /// Étape B (point d'accroche) : messages en file des formulaires ouverts
-    /// par le fil principal, à envoyer **en un seul message utilisateur**
-    /// quand la session est au repos ; marqués remis. `None` si rien.
-    pub fn take_for_main(&mut self) -> Option<(String, PerForm)> {
+    /// Messages en file pour le fil principal : formulaires ouverts par lui
+    /// et formulaires d'un sous-agent terminé (avec la mention de l'agent),
+    /// un en-tête par formulaire, à envoyer **en un seul message
+    /// utilisateur** au repos. Rien n'est marqué : [`Forms::main_delivered`]
+    /// après l'envoi. `None` si rien n'attend.
+    pub fn take_for_main(&self) -> Option<MainBatch> {
         let mut texts = Vec::new();
         let mut per_form = Vec::new();
-        for f in self
-            .forms
-            .iter_mut()
-            .filter(|f| f.view.thread == ThreadId::main())
-        {
-            if f.undelivered().next().is_none() {
+        for f in self.forms.iter().filter(|f| f.for_main()) {
+            // Un appel en attente sur ce formulaire prend ses messages.
+            if self.waits.iter().any(|w| w.form_id == f.view.id) {
                 continue;
             }
-            if let Some((text, mids)) = f.deliver_all() {
-                texts.push(text);
+            if let Some((text, mids)) = f.pending() {
+                texts.push(format!("{}\n{text}", f.header()));
                 per_form.push((f.view.id.clone(), mids));
             }
         }
-        (!per_form.is_empty()).then(|| (texts.join("\n"), per_form))
+        (!per_form.is_empty()).then(|| MainBatch {
+            text: texts.join("\n\n"),
+            per_form,
+        })
+    }
+
+    /// Message du fil principal envoyé : ses messages sont marqués remis.
+    /// Rend, par formulaire, les `mid` qui viennent de passer « remis ».
+    pub fn main_delivered(&mut self, per_form: &PerForm) -> PerForm {
+        let mut out = Vec::new();
+        for (id, mids) in per_form {
+            let changed = self.delivered(id, mids, None);
+            if !changed.is_empty() {
+                out.push((id.clone(), changed));
+            }
+        }
+        out
     }
 }
 
@@ -526,6 +803,22 @@ fn build_message(form: &Form, answer: &FormAnswer) -> Result<Built, String> {
         form.question(id)
             .ok_or_else(|| format!("question inconnue : {id}"))
     };
+    // Version vue par l'utilisateur : une réponse faite sur l'ancienne
+    // version ne passe jamais pour une réponse à la nouvelle.
+    if let Some((id, version)) = answer.target() {
+        let q = qref(id)?;
+        if version != q.version {
+            return Err(format!(
+                "question {id} modifiée par l'agent (version {} ; réponse faite sur la version {version}) : réponse à redonner",
+                q.version
+            ));
+        }
+        if !form.active(q, &mut Vec::new()) {
+            return Err(format!(
+                "question {id} masquée (condition si non remplie) : pas de réponse possible"
+            ));
+        }
+    }
     let vtag = |q: &FormQuestion| {
         if q.version > 1 {
             format!(" (v{})", q.version)
@@ -582,21 +875,23 @@ fn build_message(form: &Form, answer: &FormAnswer) -> Result<Built, String> {
             valeur,
         };
     Ok(match answer {
-        FormAnswer::Choix { q, cle, note } => {
+        FormAnswer::Choix { q, cle, note, .. } => {
             let q = qref(q)?;
             expect_kind(q, FormQuestionKind::Unique)?;
             let tete = format!("{cle} ({})", option_title(q, cle)?);
             let s = stored(q, tete.clone(), vec![cle.clone()], None);
             reply(q, "CHOIX", tete, clean(note), s)
         }
-        FormAnswer::Multiple { q, cles, note } => {
+        FormAnswer::Multiple { q, cles, note, .. } => {
             let q = qref(q)?;
             expect_kind(q, FormQuestionKind::Multiple)?;
             if !distinct(cles) {
                 return Err(format!("question {} : option en double", q.id));
             }
+            // `min` vaut 1 par défaut, comme le moteur du skill
+            // (`validerMultiple`) ; `min: 0` permet de n'en retenir aucune.
             let n = cles.len() as u32;
-            if q.min.is_some_and(|m| n < m) || q.max.is_some_and(|m| n > m) {
+            if n < q.min.unwrap_or(1) || q.max.is_some_and(|m| n > m) {
                 return Err(format!(
                     "question {} : {n} option(s) retenue(s), hors des bornes",
                     q.id
@@ -610,7 +905,7 @@ fn build_message(form: &Form, answer: &FormAnswer) -> Result<Built, String> {
             let s = stored(q, resume.clone(), cles.clone(), None);
             reply(q, "CHOIX", resume, clean(note), s)
         }
-        FormAnswer::Classement { q, ordre, note } => {
+        FormAnswer::Classement { q, ordre, note, .. } => {
             let q = qref(q)?;
             expect_kind(q, FormQuestionKind::Classement)?;
             let complete = ordre.len() == q.options.len()
@@ -627,12 +922,27 @@ fn build_message(form: &Form, answer: &FormAnswer) -> Result<Built, String> {
             let s = stored(q, resume.clone(), ordre[..1].to_vec(), None);
             reply(q, "CHOIX", format!("classement {resume}"), clean(note), s)
         }
-        FormAnswer::Echelle { q, valeur, note } => {
+        FormAnswer::Echelle {
+            q, valeur, note, ..
+        } => {
             let q = qref(q)?;
             expect_kind(q, FormQuestionKind::Echelle)?;
             let e = q.echelle.as_ref().ok_or("échelle sans bornes")?;
             if !valeur.is_finite() || *valeur < e.min || *valeur > e.max {
                 return Err(format!("question {} : valeur hors de l'échelle", q.id));
+            }
+            // Pas du curseur (1 par défaut, comme `step` du moteur), compté
+            // à partir de `min`.
+            let pas = e.pas.unwrap_or(1.0);
+            let k = (*valeur - e.min) / pas;
+            if (k - k.round()).abs() > 1e-6 {
+                return Err(format!(
+                    "question {} : valeur {} non alignée sur le pas {} (à partir de {})",
+                    q.id,
+                    fmt_num(*valeur),
+                    fmt_num(pas),
+                    fmt_num(e.min)
+                ));
             }
             let resume = match clean(&e.unite) {
                 Some(u) => format!("{} {u}", fmt_num(*valeur)),
@@ -641,7 +951,9 @@ fn build_message(form: &Form, answer: &FormAnswer) -> Result<Built, String> {
             let s = stored(q, resume.clone(), vec![], Some(*valeur));
             reply(q, "CHOIX", resume, clean(note), s)
         }
-        FormAnswer::Combinaison { q, cles, detail } => {
+        FormAnswer::Combinaison {
+            q, cles, detail, ..
+        } => {
             let q = qref(q)?;
             if cles.len() < 2 || !distinct(cles) {
                 return Err(format!(
@@ -660,14 +972,14 @@ fn build_message(form: &Form, answer: &FormAnswer) -> Result<Built, String> {
             );
             reply(q, "COMBINAISON", cles.join(" + "), clean(detail), s)
         }
-        FormAnswer::Decide { q } => {
+        FormAnswer::Decide { q, .. } => {
             let q = qref(q)?;
             let s = stored(q, "je laisse Claude décider".into(), vec![], None);
             reply(q, "DÉCIDE", "choisis pour moi".into(), None, s)
         }
-        FormAnswer::Aucune { q, texte } => plain(qref(q)?, "AUCUNE", texte)?,
-        FormAnswer::Demande { q, texte } => plain(qref(q)?, "DEMANDE", texte)?,
-        FormAnswer::Note { q, texte } => plain(qref(q)?, "NOTE", texte)?,
+        FormAnswer::Aucune { q, texte, .. } => plain(qref(q)?, "AUCUNE", texte)?,
+        FormAnswer::Demande { q, texte, .. } => plain(qref(q)?, "DEMANDE", texte)?,
+        FormAnswer::Note { q, texte, .. } => plain(qref(q)?, "NOTE", texte)?,
         FormAnswer::Fin { remarque } => {
             let (done, total) = form.progress();
             let mut text = format!("[FIN] {done}/{total} décisions validées");
@@ -779,6 +1091,15 @@ pub fn check_question(q: &FormQuestion) -> Result<(), String> {
             if e.pas.is_some_and(|p| !(p.is_finite() && p > 0.0)) {
                 return Err(format!("question {id} : pas positif attendu"));
             }
+            if e.defaut
+                .is_some_and(|d| !(d.is_finite() && d >= e.min && d <= e.max))
+            {
+                return Err(format!(
+                    "question {id} : defaut hors de l'échelle [{}, {}]",
+                    fmt_num(e.min),
+                    fmt_num(e.max)
+                ));
+            }
         }
         _ => {
             if q.options.len() < 2 {
@@ -810,19 +1131,54 @@ pub fn check_question(q: &FormQuestion) -> Result<(), String> {
             return Err(format!("question {id} : bornes min / max incohérentes"));
         }
     }
-    if q.si.as_ref().is_some_and(|s| &s.q == id) {
-        return Err(format!("question {id} : condition sur elle-même"));
+    if let Some(si) = &q.si {
+        if &si.q == id {
+            return Err(format!("question {id} : condition sur elle-même"));
+        }
+        if si.cle.is_empty() && si.min.is_none() && si.max.is_none() {
+            return Err(format!(
+                "question {id} : condition si sans cle ni min / max"
+            ));
+        }
+        if [si.min, si.max].iter().flatten().any(|v| !v.is_finite()) {
+            return Err(format!(
+                "question {id} : condition si : bornes finies attendues"
+            ));
+        }
     }
     check_visual(&format!("question {id}"), &q.visuel)
 }
 
-/// Le formulaire entier : nombre de questions et taille totale.
-fn check_form(questions: &[FormQuestion]) -> Result<(), String> {
+/// Le formulaire entier : nombre de questions, ids uniques, conditions `si`
+/// (question connue, pas de cycle) et taille totale, rendue.
+fn check_form(questions: &[FormQuestion]) -> Result<usize, String> {
     if questions.len() > MAX_QUESTIONS {
         return Err(format!(
             "{} questions : {MAX_QUESTIONS} au plus par formulaire",
             questions.len()
         ));
+    }
+    let find = |id: &str| questions.iter().find(|q| q.id == id);
+    for (i, q) in questions.iter().enumerate() {
+        if questions[..i].iter().any(|x| x.id == q.id) {
+            return Err(format!("question {} : id en double", q.id));
+        }
+        let mut chain = vec![q.id.as_str()];
+        let mut cur = q;
+        while let Some(si) = &cur.si {
+            let Some(src) = find(&si.q) else {
+                return Err(format!(
+                    "question {} : condition si sur une question inconnue ({})",
+                    cur.id, si.q
+                ));
+            };
+            if chain.contains(&src.id.as_str()) {
+                chain.push(&src.id);
+                return Err(format!("conditions si en cycle : {}", chain.join(" → ")));
+            }
+            chain.push(&src.id);
+            cur = src;
+        }
     }
     let size: usize = questions
         .iter()
@@ -834,7 +1190,7 @@ fn check_form(questions: &[FormQuestion]) -> Result<(), String> {
             MAX_FORM_BYTES / (1024 * 1024)
         ));
     }
-    Ok(())
+    Ok(size)
 }
 
 #[cfg(test)]
@@ -851,6 +1207,7 @@ mod tests {
         WaitingCall {
             request_id: format!("r{rpc}"),
             rpc_id: json!(rpc),
+            gen: 0,
             form_id: String::new(),
             tool_use_id: Some(format!("toolu_{rpc}")),
             thread: ThreadId(thread.into()),
@@ -879,6 +1236,31 @@ mod tests {
             .collect()
     }
 
+    fn ans(x: Value) -> FormAnswer {
+        serde_json::from_value(x).unwrap()
+    }
+
+    fn choix(q: &str, c: &str) -> FormAnswer {
+        FormAnswer::Choix {
+            q: q.into(),
+            version: 1,
+            cle: c.into(),
+            note: None,
+        }
+    }
+
+    fn decide(q: &str) -> FormAnswer {
+        FormAnswer::Decide {
+            q: q.into(),
+            version: 1,
+        }
+    }
+
+    /// Remise confirmée (écriture faite), comme l'exécutant du réducteur.
+    fn confirm(f: &mut Forms, d: &Delivery, call: Option<CallRef>) {
+        f.delivered(&d.form_id, &d.mids, call);
+    }
+
     #[test]
     fn messages_follow_the_skill_format() {
         let mut f = opened(json!([
@@ -893,47 +1275,47 @@ mod tests {
             {"id": "persistance", "version": 2, "titre": "P", "options": [
                 {"cle": "A", "titre": "TOML"}, {"cle": "B", "titre": "SQLite"}]}
         ]));
-        let a = |f: &mut Forms, x: Value| {
-            f.answer("f1", &serde_json::from_value(x).unwrap(), 5)
-                .unwrap()
-        };
+        let a = |f: &mut Forms, x: Value| f.answer("f1", &ans(x), 5).unwrap();
         a(
             &mut f,
-            json!({"mode": "choix", "q": "barre", "cle": "A", "note": "plus sombre"}),
+            json!({"mode": "choix", "q": "barre", "version": 1, "cle": "A", "note": "plus sombre"}),
         );
         a(
             &mut f,
-            json!({"mode": "choix", "q": "barre", "cle": "B", "note": ""}),
+            json!({"mode": "choix", "q": "barre", "version": 1, "cle": "B", "note": ""}),
         );
         a(
             &mut f,
-            json!({"mode": "multiple", "q": "fonctions", "cles": ["A", "C"]}),
+            json!({"mode": "multiple", "q": "fonctions", "version": 1, "cles": ["A", "C"]}),
         );
         a(
             &mut f,
-            json!({"mode": "classement", "q": "prio", "ordre": ["B", "A"]}),
+            json!({"mode": "classement", "q": "prio", "version": 1, "ordre": ["B", "A"]}),
         );
         a(
             &mut f,
-            json!({"mode": "echelle", "q": "taille", "valeur": 36}),
+            json!({"mode": "echelle", "q": "taille", "version": 1, "valeur": 36}),
         );
         a(
             &mut f,
-            json!({"mode": "combinaison", "q": "persistance", "cles": ["A", "B"],
+            json!({"mode": "combinaison", "q": "persistance", "version": 2, "cles": ["A", "B"],
                    "detail": "A → lisible ; B → requêtes"}),
         );
-        a(&mut f, json!({"mode": "decide", "q": "persistance"}));
         a(
             &mut f,
-            json!({"mode": "aucune", "q": "barre", "texte": "trop chargé"}),
+            json!({"mode": "decide", "q": "persistance", "version": 2}),
         );
         a(
             &mut f,
-            json!({"mode": "demande", "q": "persistance", "texte": "et JSON ?"}),
+            json!({"mode": "aucune", "q": "barre", "version": 1, "texte": "trop chargé"}),
         );
         a(
             &mut f,
-            json!({"mode": "note", "q": "barre", "texte": "à revoir"}),
+            json!({"mode": "demande", "q": "persistance", "version": 2, "texte": "et JSON ?"}),
+        );
+        a(
+            &mut f,
+            json!({"mode": "note", "q": "barre", "version": 1, "texte": "à revoir"}),
         );
         a(&mut f, json!({"mode": "fin", "remarque": "merci"}));
         assert_eq!(
@@ -959,24 +1341,72 @@ mod tests {
     fn invalid_answers_are_refused_and_change_nothing() {
         let mut f = opened(json!([q_unique("q1")]));
         for bad in [
-            json!({"mode": "choix", "q": "q1", "cle": "Z"}),
-            json!({"mode": "choix", "q": "inconnue", "cle": "A"}),
-            json!({"mode": "multiple", "q": "q1", "cles": ["A"]}),
-            json!({"mode": "combinaison", "q": "q1", "cles": ["A"]}),
-            json!({"mode": "demande", "q": "q1", "texte": "  "}),
+            json!({"mode": "choix", "q": "q1", "version": 1, "cle": "Z"}),
+            json!({"mode": "choix", "q": "inconnue", "version": 1, "cle": "A"}),
+            json!({"mode": "multiple", "q": "q1", "version": 1, "cles": ["A"]}),
+            json!({"mode": "combinaison", "q": "q1", "version": 1, "cles": ["A"]}),
+            json!({"mode": "demande", "q": "q1", "version": 1, "texte": "  "}),
         ] {
-            let a: FormAnswer = serde_json::from_value(bad.clone()).unwrap();
-            assert!(f.answer("f1", &a, 1).is_err(), "{bad}");
+            assert!(f.answer("f1", &ans(bad.clone()), 1).is_err(), "{bad}");
         }
-        assert!(f
-            .answer("f9", &FormAnswer::Decide { q: "q1".into() }, 1)
-            .is_err());
+        // Sans version : refusé à la lecture (champ obligatoire).
+        assert!(
+            serde_json::from_value::<FormAnswer>(json!({"mode": "decide", "q": "q1"})).is_err()
+        );
+        assert!(f.answer("f9", &decide("q1"), 1).is_err());
         assert!(texts(&f).is_empty());
         // Le compteur de `mid` n'a pas bougé.
-        let m = f
-            .answer("f1", &FormAnswer::Decide { q: "q1".into() }, 1)
-            .unwrap();
+        let m = f.answer("f1", &decide("q1"), 1).unwrap();
         assert_eq!(m.mid, "m1");
+    }
+
+    /// Relecture A, point 1 : une réponse faite sur la v1 n'est jamais
+    /// enregistrée comme réponse à la v2.
+    #[test]
+    fn answer_on_an_older_version_is_refused() {
+        let mut f = opened(json!([q_unique("q1")]));
+        let mut v2 = q_unique("q1");
+        v2["version"] = json!(2);
+        f.modify(&json!({"id": "f1", "questions": [v2]})).unwrap();
+        let err = f.answer("f1", &choix("q1", "A"), 1).unwrap_err();
+        assert!(err.contains("réponse à redonner"), "{err}");
+        assert!(texts(&f).is_empty());
+        let ok = f
+            .answer(
+                "f1",
+                &FormAnswer::Choix {
+                    q: "q1".into(),
+                    version: 2,
+                    cle: "A".into(),
+                    note: None,
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!(ok.text, "[CHOIX] q1 (v2) : A (Discrète) ·m:m1");
+    }
+
+    /// Relecture A, point 2 : `min` vaut 1 par défaut (moteur du skill).
+    #[test]
+    fn empty_multiple_needs_min_zero() {
+        let mut f = opened(json!([
+            {"id": "m", "type": "multiple", "titre": "M", "options": [
+                {"cle": "A", "titre": "a"}, {"cle": "B", "titre": "b"}]},
+            {"id": "z", "type": "multiple", "min": 0, "titre": "Z", "options": [
+                {"cle": "A", "titre": "a"}, {"cle": "B", "titre": "b"}]}
+        ]));
+        let empty = |q: &str| FormAnswer::Multiple {
+            q: q.into(),
+            version: 1,
+            cles: vec![],
+            note: None,
+        };
+        assert!(f
+            .answer("f1", &empty("m"), 1)
+            .unwrap_err()
+            .contains("bornes"));
+        let m = f.answer("f1", &empty("z"), 1).unwrap();
+        assert_eq!(m.text, "[CHOIX] z : aucune ·m:m1");
     }
 
     #[test]
@@ -987,16 +1417,7 @@ mod tests {
                 {"cle": "A", "titre": "x"}, {"cle": "B", "titre": "y"}]}
         ]));
         assert_eq!(f.get("f1").unwrap().progress(), (0, 1));
-        f.answer(
-            "f1",
-            &FormAnswer::Choix {
-                q: "base".into(),
-                cle: "B".into(),
-                note: None,
-            },
-            1,
-        )
-        .unwrap();
+        f.answer("f1", &choix("base", "B"), 1).unwrap();
         assert_eq!(f.get("f1").unwrap().progress(), (1, 2), "suite affichée");
         // Nouvelle version de « base » : la réponse n'est plus valable, et
         // la nouvelle réponse n'est pas un `-MODIFIÉ`.
@@ -1010,6 +1431,7 @@ mod tests {
                 "f1",
                 &FormAnswer::Choix {
                     q: "base".into(),
+                    version: 2,
                     cle: "A".into(),
                     note: None,
                 },
@@ -1019,11 +1441,35 @@ mod tests {
         assert_eq!(m.text, "[CHOIX] base (v2) : A (Discrète) ·m:m2");
     }
 
+    /// Relecture A, point 6 : réponse à une question masquée par `si`.
+    #[test]
+    fn answer_to_a_hidden_question_is_refused() {
+        let mut f = opened(json!([
+            q_unique("base"),
+            {"id": "suite", "si": {"q": "base", "cle": "B"}, "titre": "S", "options": [
+                {"cle": "A", "titre": "x"}, {"cle": "B", "titre": "y"}]}
+        ]));
+        let err = f.answer("f1", &choix("suite", "A"), 1).unwrap_err();
+        assert!(err.contains("masquée"), "{err}");
+        let note = FormAnswer::Note {
+            q: "suite".into(),
+            version: 1,
+            texte: "n".into(),
+        };
+        assert!(f.answer("f1", &note, 1).is_err());
+        f.answer("f1", &choix("base", "A"), 1).unwrap();
+        assert!(
+            f.answer("f1", &choix("suite", "A"), 1).is_err(),
+            "toujours masquée"
+        );
+        f.answer("f1", &choix("base", "B"), 1).unwrap();
+        f.answer("f1", &choix("suite", "A"), 1).unwrap();
+    }
+
     #[test]
     fn modify_refuses_changed_options_without_new_version() {
         let mut f = opened(json!([q_unique("q1")]));
-        f.answer("f1", &FormAnswer::Decide { q: "q1".into() }, 1)
-            .unwrap();
+        f.answer("f1", &decide("q1"), 1).unwrap();
         let mut same = q_unique("q1");
         same["options"][0]["titre"] = json!("Autre");
         let err = f
@@ -1031,6 +1477,18 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("incrémenter version"), "{err}");
         assert!(f.get("f1").unwrap().notes.is_empty(), "tout ou rien");
+        // Type, échelle, bornes changés : aussi refusé sans version.
+        let mut multi = q_unique("q1");
+        multi["type"] = json!("multiple");
+        assert!(f
+            .modify(&json!({"id": "f1", "questions": [multi]}))
+            .unwrap_err()
+            .contains("incrémenter version"));
+        let mut bornes = q_unique("q1");
+        bornes["max"] = json!(1);
+        assert!(f
+            .modify(&json!({"id": "f1", "questions": [bornes]}))
+            .is_err());
         // Contexte seul changé : accepté sans version.
         let mut ctx = q_unique("q1");
         ctx["contexte"] = json!("Précisé");
@@ -1047,6 +1505,33 @@ mod tests {
         let ch = f.modify(&json!({"id": "f1", "supprimer": ["q1"]})).unwrap();
         assert_eq!(ch.removed, ["q1"]);
         assert!(f.get("f1").unwrap().view.questions.is_empty());
+    }
+
+    /// Relecture A, point 6 : une version ne baisse pas.
+    #[test]
+    fn version_cannot_go_down() {
+        let mut v3 = q_unique("q1");
+        v3["version"] = json!(3);
+        let mut f = opened(json!([v3]));
+        let mut v2 = q_unique("q1");
+        v2["version"] = json!(2);
+        let err = f
+            .modify(&json!({"id": "f1", "questions": [v2]}))
+            .unwrap_err();
+        assert!(err.contains("inférieure"), "{err}");
+        assert_eq!(f.get("f1").unwrap().view.questions[0].version, 3);
+    }
+
+    /// Relecture A, point 9 : `supprimer` et `questions` du même id dans un
+    /// appel : refusé, rien n'est changé.
+    #[test]
+    fn remove_and_replace_same_id_is_refused() {
+        let mut f = opened(json!([q_unique("q1"), q_unique("q2")]));
+        let err = f
+            .modify(&json!({"id": "f1", "questions": [q_unique("q1")], "supprimer": ["q1"]}))
+            .unwrap_err();
+        assert!(err.contains("à la fois"), "{err}");
+        assert_eq!(f.get("f1").unwrap().view.questions.len(), 2);
     }
 
     #[test]
@@ -1090,7 +1575,7 @@ mod tests {
             json!([{"id": "q", "titre": "T", "type": "echelle", "echelle": {"min": 5, "max": 1}}]),
             json!([{"id": "q", "titre": "T", "type": "bizarre", "options": []}]),
             json!([q_unique("q"), q_unique("q")]),
-            json!([{"id": "q", "titre": "T", "si": {"q": "q", "cle": "A"}, "options": [
+            json!([{"id": "q", "titre": "T", "options": [
                 {"cle":"A","titre":"a"},{"cle":"A","titre":"b"}]}]),
         ] {
             assert!(open(&mut f, bad.clone()).is_err(), "{bad}");
@@ -1108,14 +1593,211 @@ mod tests {
         assert_eq!(ok.questions[1].si.as_ref().unwrap().cle, ["A"]);
     }
 
+    /// Relecture A, point 9 : plafond de 256 Ko sur le visuel **de la
+    /// question** (pas seulement des options).
+    #[test]
+    fn question_visual_is_capped() {
+        let mut f = Forms::new();
+        let mut q = q_unique("q");
+        q["visuel"] = json!("x".repeat(MAX_VISUAL_BYTES + 1));
+        let err = f
+            .open(
+                &json!({"titre": "T", "questions": [q]}),
+                ThreadId::main(),
+                None,
+                0,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("question q :") && err.contains("256 Ko"),
+            "{err}"
+        );
+        let mut ok = q_unique("q");
+        ok["visuel"] = json!("x".repeat(MAX_VISUAL_BYTES));
+        assert!(f
+            .open(
+                &json!({"titre": "T", "questions": [ok]}),
+                ThreadId::main(),
+                None,
+                0
+            )
+            .is_ok());
+    }
+
+    /// Relecture A, points 6 et 9 : conditions `si` (sur elle-même,
+    /// question inconnue, sans clé ni bornes, cycle).
+    #[test]
+    fn conditions_are_checked() {
+        let open = |qs: Value| {
+            Forms::new().open(
+                &json!({"titre": "T", "questions": qs}),
+                ThreadId::main(),
+                None,
+                0,
+            )
+        };
+        let with_si = |id: &str, si: Value| {
+            let mut q = q_unique(id);
+            q["si"] = si;
+            q
+        };
+        // Sur elle-même, seule erreur de la question (clés valides).
+        let err = open(json!([with_si("q", json!({"q": "q", "cle": "A"}))])).unwrap_err();
+        assert!(err.contains("condition sur elle-même"), "{err}");
+        let err = open(json!([with_si("q", json!({"q": "autre", "cle": "A"}))])).unwrap_err();
+        assert!(err.contains("question inconnue (autre)"), "{err}");
+        let err = open(json!([q_unique("a"), with_si("b", json!({"q": "a"}))])).unwrap_err();
+        assert!(err.contains("sans cle ni min / max"), "{err}");
+        let err = open(json!([
+            with_si("a", json!({"q": "c", "cle": "A"})),
+            with_si("b", json!({"q": "a", "cle": "A"})),
+            with_si("c", json!({"q": "b", "cle": "A"}))
+        ]))
+        .unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+        // Chaîne sans cycle : acceptée.
+        assert!(open(json!([
+            q_unique("a"),
+            with_si("b", json!({"q": "a", "cle": "A"})),
+            with_si("c", json!({"q": "b", "cle": ["A", "B"]}))
+        ]))
+        .is_ok());
+        // `modify` qui crée un cycle ou retire la source : refusé.
+        let mut f = opened(json!([
+            q_unique("a"),
+            with_si("b", json!({"q": "a", "cle": "A"}))
+        ]));
+        assert!(f
+            .modify(
+                &json!({"id": "f1", "questions": [with_si("a", json!({"q": "b", "cle": "A"}))]})
+            )
+            .unwrap_err()
+            .contains("cycle"));
+        assert!(f
+            .modify(&json!({"id": "f1", "supprimer": ["a"]}))
+            .unwrap_err()
+            .contains("inconnue"));
+    }
+
+    /// Relecture A, point 6 : `echelle.defaut` dans les bornes, réponse
+    /// alignée sur `pas` (1 par défaut).
+    #[test]
+    fn scale_default_and_step() {
+        let scale = |e: Value| json!([{"id": "t", "type": "echelle", "titre": "T", "echelle": e}]);
+        assert!(Forms::new()
+            .open(
+                &json!({"titre": "T", "questions": scale(json!({"min": 0, "max": 10, "defaut": 11}))}),
+                ThreadId::main(),
+                None,
+                0
+            )
+            .unwrap_err()
+            .contains("defaut"));
+        let mut f = opened(scale(json!({"min": 10, "max": 48, "pas": 2, "defaut": 20})));
+        let at = |v: f64| FormAnswer::Echelle {
+            q: "t".into(),
+            version: 1,
+            valeur: v,
+            note: None,
+        };
+        assert!(f.answer("f1", &at(13.0), 1).unwrap_err().contains("pas 2"));
+        assert!(f.answer("f1", &at(50.0), 1).is_err());
+        f.answer("f1", &at(14.0), 1).unwrap();
+        let mut g = opened(scale(json!({"min": 0, "max": 1, "pas": 0.1})));
+        g.answer("f1", &at(0.3), 1).unwrap();
+        let mut h = opened(scale(json!({"min": 0, "max": 10})));
+        assert!(h.answer("f1", &at(2.5), 1).is_err(), "pas de 1 par défaut");
+    }
+
+    /// Relecture A, point 9 : classement à 4 options.
+    #[test]
+    fn ranking_with_four_options() {
+        let mut f = opened(
+            json!([{"id": "p", "type": "classement", "titre": "P", "options": [
+            {"cle": "A", "titre": "a"}, {"cle": "B", "titre": "b"},
+            {"cle": "C", "titre": "c"}, {"cle": "D", "titre": "d"}]}]),
+        );
+        let rank = |o: &[&str]| FormAnswer::Classement {
+            q: "p".into(),
+            version: 1,
+            ordre: o.iter().map(|s| s.to_string()).collect(),
+            note: None,
+        };
+        assert!(f.answer("f1", &rank(&["D", "C", "B"]), 1).is_err());
+        assert!(f.answer("f1", &rank(&["D", "C", "B", "B"]), 1).is_err());
+        let m = f.answer("f1", &rank(&["D", "B", "A", "C"]), 1).unwrap();
+        assert_eq!(
+            m.text,
+            "[CHOIX] p : classement D (d) > B (b) > A (a) > C (c) ·m:m1"
+        );
+    }
+
+    /// Relecture A, point 5 : formulaires ouverts, messages, notes bornés.
+    #[test]
+    fn session_bounds() {
+        let mut f = Forms::new();
+        for i in 0..MAX_OPEN_FORMS {
+            f.open(
+                &json!({"titre": format!("F{i}")}),
+                ThreadId::main(),
+                None,
+                0,
+            )
+            .unwrap();
+        }
+        let err = f
+            .open(&json!({"titre": "trop"}), ThreadId::main(), None, 0)
+            .unwrap_err();
+        assert!(err.contains("20 au plus"), "{err}");
+        // Un formulaire terminé libère une place.
+        f.answer("f1", &FormAnswer::Fin { remarque: None }, 0)
+            .unwrap();
+        f.open(&json!({"titre": "encore"}), ThreadId::main(), None, 0)
+            .unwrap();
+        // Mémoire totale : 5 formulaires de ~3,6 Mo dépassent 16 Mo.
+        let mut g = Forms::new();
+        let heavy: Vec<Value> = (0..9)
+            .map(|i| {
+                let mut q = q_unique(&format!("q{i}"));
+                q["options"][0]["visuel"] = json!("x".repeat(200 * 1024));
+                q["options"][1]["visuel"] = json!("x".repeat(200 * 1024));
+                q
+            })
+            .collect();
+        let mut refused = None;
+        for _ in 0..5 {
+            if let Err(e) = g.open(
+                &json!({"titre": "lourd", "questions": heavy}),
+                ThreadId::main(),
+                None,
+                0,
+            ) {
+                refused = Some(e);
+            }
+        }
+        assert!(refused.unwrap().contains("16 Mo"));
+        assert!(g.total_bytes() <= MAX_TOTAL_BYTES);
+        // Notes : MAX_NOTES au plus.
+        let mut h = opened(json!([q_unique("q1")]));
+        let notes: Vec<Value> = (0..MAX_NOTES).map(|_| json!({"texte": "n"})).collect();
+        h.modify(&json!({"id": "f1", "notes": notes})).unwrap();
+        assert!(h
+            .modify(&json!({"id": "f1", "notes": [{"texte": "une de trop"}]}))
+            .unwrap_err()
+            .contains("notes au plus"));
+        // Messages : MAX_MESSAGES au plus.
+        for _ in 0..MAX_MESSAGES {
+            h.answer("f1", &decide("q1"), 0).unwrap();
+        }
+        assert!(h
+            .answer("f1", &decide("q1"), 0)
+            .unwrap_err()
+            .contains("messages au plus"));
+    }
+
     #[test]
     fn hybrid_delivery_main_returns_subagent_waits() {
         let mut f = opened(json!([q_unique("q1")]));
-        let choix = |c: &str| FormAnswer::Choix {
-            q: "q1".into(),
-            cle: c.into(),
-            note: None,
-        };
         // Fil principal, rien en file : retour immédiat.
         assert_eq!(
             f.wait(&json!({"id": "f1"}), call("main", 1)).unwrap(),
@@ -1129,42 +1811,131 @@ mod tests {
         );
         assert_eq!(f.waiting().len(), 1);
         assert_eq!(f.waiting()[0].form_id, "f1");
-        f.answer("f1", &choix("A"), 3).unwrap();
-        let (w, text, mids) = f.resolve_wait("f1").unwrap();
+        f.answer("f1", &choix("q1", "A"), 3).unwrap();
+        // Un appel attend : le fil principal ne prend pas ces messages.
+        assert!(f.take_for_main().is_none());
+        let (w, d) = f.resolve_wait("f1").unwrap();
         assert_eq!(w.rpc_id, json!(2));
-        assert_eq!(text, "[CHOIX] q1 : A (Discrète) ·m:m1");
-        assert_eq!(mids, ["m1"]);
+        assert_eq!(d.text, "[CHOIX] q1 : A (Discrète) ·m:m1");
+        assert_eq!(d.mids, ["m1"]);
         assert!(f.waiting().is_empty());
+        // Pas encore écrit : toujours en file.
+        assert!(!f.get("f1").unwrap().messages[0].delivered);
+        confirm(&mut f, &d, Some(w.call_ref()));
+        assert!(f.get("f1").unwrap().messages[0].delivered);
         assert!(f.resolve_wait("f1").is_none());
-        // Messages en file : remis au fil principal en un bloc, une fois.
-        f.answer("f1", &choix("B"), 4).unwrap();
+        // Messages en file : remis au fil principal en un bloc, une fois,
+        // seulement après l'envoi.
+        f.answer("f1", &choix("q1", "B"), 4).unwrap();
         f.answer(
             "f1",
             &FormAnswer::Note {
                 q: "q1".into(),
+                version: 1,
                 texte: "n".into(),
             },
             5,
         )
         .unwrap();
-        let (text, per_form) = f.take_for_main().unwrap();
+        let batch = f.take_for_main().unwrap();
         assert_eq!(
-            text,
-            "[CHOIX-MODIFIÉ] q1 : B (Colorée) (au lieu de : A (Discrète)) ·m:m2\n[NOTE] q1 : n ·m:m3"
+            batch.text,
+            "Formulaire f1 « Essai » :\n[CHOIX-MODIFIÉ] q1 : B (Colorée) (au lieu de : A (Discrète)) ·m:m2\n[NOTE] q1 : n ·m:m3"
         );
         assert_eq!(
-            per_form,
+            batch.per_form,
             [("f1".to_string(), vec!["m2".into(), "m3".into()])]
         );
+        assert_eq!(f.take_for_main(), Some(batch.clone()), "rien marqué");
+        assert_eq!(f.main_delivered(&batch.per_form), batch.per_form);
         assert!(f.take_for_main().is_none());
         // Message en file : `formulaire_attendre` le rend sans attendre.
-        f.answer("f1", &choix("A"), 6).unwrap();
+        f.answer("f1", &choix("q1", "A"), 6).unwrap();
         assert!(matches!(
             f.wait(&json!({"id": "f1"}), call("toolu_agent", 7))
                 .unwrap(),
-            WaitOutcome::Ready { .. }
+            WaitOutcome::Ready(_)
         ));
         assert!(f.wait(&json!({"id": "f7"}), call("main", 8)).is_err());
+    }
+
+    /// Relecture A, point 3 : annulation lue après la réponse : messages de
+    /// nouveau en file. Point 8 : appariement sur la génération.
+    #[test]
+    fn late_cancel_requeues_and_generation_matters() {
+        let mut f = opened(json!([q_unique("q1")]));
+        f.mcp_initialized();
+        let mut c = call("toolu_a", 3);
+        c.gen = f.gen();
+        f.wait(&json!({"id": "f1"}), c).unwrap();
+        f.answer("f1", &choix("q1", "A"), 1).unwrap();
+        let (w, d) = f.resolve_wait("f1").unwrap();
+        confirm(&mut f, &d, Some(w.call_ref()));
+        assert_eq!(
+            f.cancel(&json!(3)),
+            CancelOutcome::Requeued {
+                form_id: "f1".into(),
+                mids: vec!["m1".into()]
+            }
+        );
+        assert!(!f.get("f1").unwrap().messages[0].delivered);
+        assert_eq!(f.cancel(&json!(3)), CancelOutcome::Unknown, "une fois");
+        // Nouvelle poignée de main : même id JSON-RPC, autre appel.
+        let mut c = call("toolu_b", 3);
+        c.gen = f.gen();
+        let _ = f.wait(&json!({"id": "f1"}), c);
+        // (messages en file : rendus tout de suite, pas d'attente)
+        let mut c = call("toolu_b", 4);
+        c.gen = f.gen();
+        let d = match f.wait(&json!({"id": "f1"}), c).unwrap() {
+            WaitOutcome::Ready(d) => d,
+            o => panic!("{o:?}"),
+        };
+        let gen = f.gen();
+        confirm(
+            &mut f,
+            &d,
+            Some(CallRef {
+                gen,
+                rpc_id: json!(4),
+            }),
+        );
+        let abandoned = {
+            let mut c = call("toolu_c", 5);
+            c.gen = f.gen();
+            f.wait(&json!({"id": "f1"}), c).unwrap();
+            f.mcp_initialized()
+        };
+        assert_eq!(abandoned.len(), 1, "appels de l'ancienne génération rendus");
+        // L'id 4 de l'ancienne génération ne touche plus rien.
+        assert_eq!(f.cancel(&json!(4)), CancelOutcome::Unknown);
+        let mut c = call("toolu_d", 5);
+        c.gen = f.gen();
+        f.wait(&json!({"id": "f1"}), c).unwrap();
+        assert!(matches!(f.cancel(&json!(5)), CancelOutcome::Cancelled(_)));
+    }
+
+    /// Relecture A, point 4 : formulaire d'un sous-agent terminé : ses
+    /// messages vont au fil principal, avec la mention de l'agent.
+    #[test]
+    fn orphan_messages_go_to_main() {
+        let mut f = Forms::new();
+        let agent = ThreadId("toolu_agent".into());
+        f.open(
+            &json!({"titre": "Sous", "questions": [q_unique("q1")]}),
+            agent.clone(),
+            None,
+            0,
+        )
+        .unwrap();
+        f.answer("f1", &choix("q1", "A"), 1).unwrap();
+        assert!(f.take_for_main().is_none(), "l'agent peut encore attendre");
+        f.abandon_thread(&agent, "general-purpose « Étude »");
+        let batch = f.take_for_main().unwrap();
+        assert_eq!(
+            batch.text,
+            "Formulaire f1 « Sous », ouvert par le sous-agent general-purpose « Étude » (terminé) :\n[CHOIX] q1 : A (Discrète) ·m:m1"
+        );
     }
 
     #[test]
@@ -1173,9 +1944,12 @@ mod tests {
         f.wait(&json!({"id": "f1"}), call("toolu_a", 3)).unwrap();
         f.wait(&json!({"id": "f1"}), call("toolu_b", 4)).unwrap();
         f.wait(&json!({"id": "f1"}), call("toolu_b", 5)).unwrap();
-        assert!(f.cancel(&json!(9)).is_none());
-        assert_eq!(f.cancel(&json!(3)).unwrap().thread.0, "toolu_a");
-        assert_eq!(f.abandon_thread(&ThreadId("toolu_b".into())).len(), 2);
+        assert_eq!(f.cancel(&json!(9)), CancelOutcome::Unknown);
+        match f.cancel(&json!(3)) {
+            CancelOutcome::Cancelled(w) => assert_eq!(w.thread.0, "toolu_a"),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(f.abandon_thread(&ThreadId("toolu_b".into()), "b").len(), 2);
         f.wait(&json!({"id": "f1"}), call("toolu_c", 6)).unwrap();
         f.note_tool_use("toolu_x", &ThreadId::main());
         assert_eq!(f.abandon_all().len(), 1);

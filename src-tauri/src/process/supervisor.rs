@@ -565,7 +565,15 @@ impl Supervision {
                         }
                         let mut r = self.reducer.lock().unwrap();
                         let actions = r.handle_inbound_at(&msg, t);
-                        apply_actions(actions, &self.em, &self.writer, &self.pending, &self.raw, t);
+                        apply_actions(
+                            &mut r,
+                            actions,
+                            &self.em,
+                            &self.writer,
+                            &self.pending,
+                            &self.raw,
+                            t,
+                        );
                         drop(r);
                     }
                     Err(e) => {
@@ -1393,6 +1401,22 @@ impl Session {
             match a {
                 Action::Emit(b) => self.emitter.emit(b, t),
                 Action::Write(line) => self.write(line)?,
+                // Marqués remis seulement si la réponse est partie ; sinon
+                // ils restent en file (appel suivant, ou fil principal).
+                Action::Deliver {
+                    line,
+                    form_id,
+                    mids,
+                    call,
+                } => match self.write(line) {
+                    Ok(()) => {
+                        let out = r.form_delivered(&form_id, &mids, call);
+                        self.emitter.emit_actions(out, t);
+                    }
+                    Err(e) => {
+                        tracing::warn!(session = %self.key.0, form = %form_id, "réponse au formulaire non écrite : {e}");
+                    }
+                },
                 Action::Resolve { .. } => {}
             }
         }
@@ -1458,7 +1482,10 @@ pub(crate) fn send_then_close_question(
     Ok(())
 }
 
+/// Exécute les actions du réducteur `r` (verrou tenu par l'appelant) : une
+/// remise ([`Action::Deliver`]) n'est confirmée qu'une fois sa ligne partie.
 fn apply_actions(
+    r: &mut Reducer,
     actions: Vec<Action>,
     em: &Emitter,
     writer: &mpsc::WeakUnboundedSender<String>,
@@ -1466,15 +1493,31 @@ fn apply_actions(
     raw: &Option<Arc<RawLog>>,
     t: u64,
 ) {
+    let write = |line: String| -> bool {
+        let Some(w) = writer.upgrade() else {
+            return false;
+        };
+        if let Some(log) = raw {
+            log.sent(&line);
+        }
+        w.send(line).is_ok()
+    };
     for a in actions {
         match a {
             Action::Emit(body) => em.emit(body, t),
             Action::Write(line) => {
-                if let Some(w) = writer.upgrade() {
-                    if let Some(log) = raw {
-                        log.sent(&line);
-                    }
-                    let _ = w.send(line);
+                write(line);
+            }
+            Action::Deliver {
+                line,
+                form_id,
+                mids,
+                call,
+            } => {
+                if write(line) {
+                    em.emit_actions(r.form_delivered(&form_id, &mids, call), t);
+                } else {
+                    tracing::warn!(form = %form_id, "remise au formulaire non écrite : messages gardés en file");
                 }
             }
             Action::Resolve { request_id, result } => {

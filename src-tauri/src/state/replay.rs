@@ -105,7 +105,8 @@ pub fn replay_fixture(text: &str, session: &str) -> Replay {
             }
             FixtureLine::Exit(code) => r.exited(code, stderr.iter().cloned().collect()),
         };
-        for a in actions {
+        // Rejeu : chaque remise est tenue pour écrite.
+        for a in r.settle(actions) {
             match a {
                 Action::Emit(body) => {
                     rep.events.push(CoreEvent {
@@ -117,7 +118,7 @@ pub fn replay_fixture(text: &str, session: &str) -> Replay {
                     seq += 1;
                 }
                 Action::Write(w) => rep.writes.push(w),
-                Action::Resolve { .. } => {}
+                Action::Resolve { .. } | Action::Deliver { .. } => {}
             }
         }
     }

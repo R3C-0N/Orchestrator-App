@@ -205,6 +205,7 @@ async fn subagent_waits_until_the_user_answers() {
     // Réponse refusée : rien ne part.
     let bad = FormAnswer::Choix {
         q: "q1".into(),
+        version: 1,
         cle: "Z".into(),
         note: None,
     };
@@ -216,6 +217,7 @@ async fn subagent_waits_until_the_user_answers() {
         "f1",
         &FormAnswer::Choix {
             q: "q1".into(),
+            version: 1,
             cle: "A".into(),
             note: Some("plus sombre".into()),
         },
@@ -278,8 +280,14 @@ async fn interrupt_cancels_the_waiting_call() {
     })
     .await;
     // Réponse après l'annulation : gardée en file (aucun appel ne l'attend).
-    s.answer_form("f1", &FormAnswer::Decide { q: "q1".into() })
-        .unwrap();
+    s.answer_form(
+        "f1",
+        &FormAnswer::Decide {
+            q: "q1".into(),
+            version: 1,
+        },
+    )
+    .unwrap();
     ev.wait_n(
         "form_message en file",
         1,
