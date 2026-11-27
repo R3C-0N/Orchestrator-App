@@ -12,7 +12,7 @@ type Call = { cmd: string; args: { form_id: string; answer: Record<string, unkno
 type W = Window & {
   __orch: {
     calls: Call[];
-    mock: { formUpdate(id?: string, qid?: string): void; formCancel(id?: string): void; formScenario(s: string): string[] };
+    mock: { formUpdate(id?: string, qid?: string): void; formRequeue(id?: string): void; formCancel(id?: string): void; formScenario(s: string): string[] };
     store: { forms: { list: { id: string; messages: { text: string }[] }[] } };
   };
 };
@@ -54,7 +54,7 @@ test("fil principal : encart à la place de l'appel, réponse au clavier, accus�
   await page.keyboard.press("1");
   await expect.poll(() => answers(page)).toEqual([{ form_id: "f1", answer: { mode: "choix", q: "disposition", version: 1, cle: "A" } }]);
   await expect(page.locator('[data-testid="prompt"] textarea')).toHaveValue("");
-  expect(await texts(page)).toEqual(["[CHOIX] disposition : A (Encart dans le fil (recommandé)) ·m:m1"]);
+  await expect.poll(() => texts(page)).toEqual(["[CHOIX] disposition : A (Encart dans le fil (recommandé)) ·m:m1"]);
   await expect(page.locator(Q)).toHaveAttribute("data-q", "fonctions", { timeout: 5000 });
   await expect(page.locator('[data-testid="form-progress"]')).toHaveText("1 / 4 réponses");
   // Retour : réponse actuelle, accusé de lecture et réponse de Claude dans le fil de la question.
@@ -353,4 +353,72 @@ test("isolation des visuels : ni IPC, ni réseau, ni navigation du parent", asyn
   expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__evil ?? null)).toBeNull();
   expect(responses.filter((u) => u.includes("/evil"))).toEqual([]);
   for (const b of blocked.filter((u) => u.includes("/evil"))) expect(b).toMatch(/^csp /);
+});
+
+test("réponses du fil principal : message d'origine Form replié en une ligne dépliable", async ({ page }) => {
+  await open(page, "main");
+  await page.locator(ENC).focus();
+  await page.keyboard.press("1");
+  const m = page.getByTestId("form-user-message");
+  await expect(m).toHaveCount(1, { timeout: 5000 });
+  await expect(m).toContainText("Formulaire f1 « Interface de l'encart »");
+  await expect(m).toContainText("1 réponse envoyée à Claude");
+  await expect(page.getByTestId("form-user-lines")).toHaveCount(0);
+  await page.getByTestId("form-user-toggle").click();
+  await expect(page.getByTestId("form-user-lines")).toHaveText("[CHOIX] disposition : A (Encart dans le fil (recommandé))");
+  // Remise annulée par le CLI : le message repasse « en file ».
+  await page.getByTestId("form-prev").click();
+  await expect(page.getByTestId("form-read")).toContainText("✓ pris en compte");
+  await page.evaluate(() => (window as unknown as W).__orch.mock.formRequeue("f1"));
+  await expect
+    .poll(() =>
+      page.evaluate(() => (window as unknown as W).__orch.store.forms.list[0].messages.map((m) => (m as unknown as { delivered: boolean }).delivered)),
+    )
+    .toEqual([false]);
+});
+
+test("formulaire interrompu (reprise) : lecture seule à la place de son appel, renvoi des réponses à Claude", async ({ page }) => {
+  await open(page, "restored");
+  const enc = page.locator(ENC);
+  await expect(enc).toHaveAttribute("data-interrupted", "true");
+  // L'encart prend la place de l'appel repris dans l'historique, après le message d'origine.
+  await expect(page.locator('[data-row-kind="tool"]')).toHaveCount(0);
+  const kinds = await page.locator("[data-row-kind]").evaluateAll((els) => els.map((e) => e.getAttribute("data-row-kind")));
+  expect(kinds.indexOf("user")).toBeLessThan(kinds.indexOf("form"));
+  await expect(page.getByTestId("form-interrupted")).toContainText("Formulaire interrompu");
+  await expect(page.getByTestId("form-interrupted")).toContainText("2 réponses enregistrées, 1 remise");
+  await expect(page.locator('[data-testid="form-synth-row"][data-q="disposition"]')).toContainText("A (Encart dans le fil (recommandé))");
+  await expect(page.getByTestId("form-question")).toHaveCount(0);
+  await expect(page.getByTestId("form-choose")).toHaveCount(0);
+  // Pas de rappel au-dessus de la saisie : rien n'attend de réponse.
+  await expect(page.locator('[data-testid="form-reminder-item"]')).toHaveCount(0);
+  await page.getByTestId("form-resend").click();
+  await expect(page.getByTestId("form-status")).toContainText("partiront à Claude");
+  await expect(page.getByTestId("form-user-message")).toContainText("Formulaire f1 « Interface de l'encart » (interrompu : session précédente), réponses renvoyées");
+  await expect(page.getByTestId("form-user-message")).toContainText("2 réponses envoyées à Claude");
+  expect(await page.evaluate(() => (window as unknown as { __orch: { calls: { cmd: string }[] } }).__orch.calls.filter((c) => c.cmd === "form_resend").length)).toBe(1);
+  await expect(page.getByTestId("form-interrupted")).toContainText("2 remises");
+});
+
+test("formulaire interrompu : refus du renvoi lisible", async ({ page }) => {
+  await open(page, "restored");
+  // Formulaire inconnu du cœur simulé : le refus s'affiche sous le bouton.
+  await page.evaluate(() => {
+    const m = (window as unknown as { __orch: { mock: { resendForm(id: string): void } } }).__orch.mock;
+    m.resendForm = () => {
+      throw { kind: "invalid_argument", message: "formulaire f1 : aucune réponse à renvoyer" };
+    };
+  });
+  await page.getByTestId("form-resend").click();
+  await expect(page.getByTestId("form-status")).toHaveAttribute("data-kind", "err");
+  await expect(page.getByTestId("form-status")).toContainText("Renvoi impossible : formulaire f1 : aucune réponse à renvoyer");
+});
+
+test("sous-agent prévenu que l'utilisateur n'est pas devant l'app (away)", async ({ page }) => {
+  await open(page, "away");
+  await expect(page.getByTestId("form-call")).toHaveAttribute("data-state", "away", { timeout: 5000 });
+  await expect(page.getByTestId("form-call")).toContainText("pas devant l'app");
+  await expect(page.locator('[data-waiting="true"]')).toHaveCount(0);
+  // Toujours sans réponse : le rappel reste au-dessus de la saisie.
+  await expect(page.locator('[data-testid="form-reminder-item"]')).toHaveCount(1);
 });

@@ -12,7 +12,6 @@ import type { CoreUpdateStatus } from "./bindings/CoreUpdateStatus";
 import type { Diagnostics } from "./bindings/Diagnostics";
 import type { ExitInfo } from "./bindings/ExitInfo";
 import type { FormAnswer } from "./bindings/FormAnswer";
-import type { FormReply } from "../forms/model";
 import type { HistoryLoaded } from "./bindings/HistoryLoaded";
 import type { ImproveStatus } from "./bindings/ImproveStatus";
 import type { ImproveWaiting } from "./bindings/ImproveWaiting";
@@ -121,7 +120,7 @@ export const skipQuestion = (session: SessionKey, request_id: string, reason: Sk
  * `Form`). Refusée (`invalid_argument`, rien n'est changé) si la question a
  * changé de version, est masquée, ou si le formulaire est interrompu.
  */
-export const answerForm = (session: SessionKey, form_id: string, answer: FormReply) =>
+export const answerForm = (session: SessionKey, form_id: string, answer: FormAnswer) =>
   invoke<void>("form_answer", { session, form_id, answer });
 
 /**

@@ -10,6 +10,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import type { FormAnswer } from "../../src/lib/core/bindings/FormAnswer";
 import type { FormMessageView } from "../../src/lib/core/bindings/FormMessageView";
 import type { FormQuestion } from "../../src/lib/core/bindings/FormQuestion";
 import {
@@ -21,13 +22,13 @@ import {
   isObsolete,
   isValid,
   looksAnimated,
+  formMessageParts,
   messageBody,
   messageFor,
   nextQuestion,
   readFrameMessage,
   synthesisMarkdown,
   withValue,
-  type FormReply,
 } from "../../src/lib/forms/model";
 import { FormEntry, FormsStore, initialState } from "../../src/lib/state/forms.svelte";
 import { SessionStore } from "../../src/lib/state/session.svelte";
@@ -52,7 +53,7 @@ const CORE_QS: FormQuestion[] = [
 ];
 
 /** Applique les réponses comme le cœur : message, puis réponses relues dans les messages. */
-function play(qs: FormQuestion[], replies: FormReply[]): FormMessageView[] {
+function play(qs: FormQuestion[], replies: FormAnswer[]): FormMessageView[] {
   const msgs: FormMessageView[] = [];
   for (const r of replies) {
     const b = messageFor(qs, answersFrom(qs, msgs), r);
@@ -94,7 +95,7 @@ describe("messages au format du cœur", () => {
 
   it("refuse comme le cœur : version remplacée, bornes, pas, combinaison, message vide", () => {
     const none = new Map();
-    const err = (r: FormReply) => () => messageFor(CORE_QS, none, r);
+    const err = (r: FormAnswer) => () => messageFor(CORE_QS, none, r);
     expect(err({ mode: "choix", q: "persistance", version: 1, cle: "A" })).toThrow(/modifiée par l'agent \(version 2 ; réponse faite sur la version 1\) : réponse à redonner/);
     expect(err({ mode: "multiple", q: "fonctions", version: 1, cles: [] })).toThrow(/hors des bornes/);
     expect(err({ mode: "echelle", q: "taille", version: 1, valeur: 60 })).toThrow(/hors de l'échelle/);
@@ -397,5 +398,85 @@ describe("magasin", () => {
     expect(f.current).toBe("fonctions");
     store.apply({ kind: "form_changed", form_id: "f1", questions: [], removed: ["fonctions"], acks: [], notes: [] }, 3);
     expect(f.current).not.toBe("fonctions");
+  });
+});
+
+describe("contrat de l'étape B : reprise, remise annulée, pas devant l'app, messages Form", () => {
+  let seq = 0;
+  const ev = (body: Record<string, unknown>): CoreEvent => ({ seq: seq++, t: 1000 + seq, session: "s", ...body }) as unknown as CoreEvent;
+  const form = (thread = "main", tool = "toolu_f1") => ({ id: "f1", titre: "Essai", thread, tool_use_id: tool, opened_at: 1, questions: CORE_QS.slice(0, 2) });
+  const restored = (thread = "main", tool = "toolu_f1") =>
+    ev({
+      kind: "form_restored",
+      form: form(thread, tool),
+      messages: [{ mid: "m1", q: "barre", tag: "CHOIX", text: "[CHOIX] barre : A (Discrète) ·m:m1", at: 5, delivered: true }],
+      acks: [{ mid: "m1", texte: "Noté" }],
+      notes: [{ q: "barre", texte: "merci" }],
+      finished: true,
+    });
+  const toolDone = (id: string, name = "mcp__orchestrator__formulaire_ouvrir") =>
+    ev({ kind: "block_done", thread: "main", msg: `msg_${id}`, index: 0, block: { type: "ToolUse", tool_use_id: id, name, input: {} } });
+  const user = (text: string, origin = "History") => ev({ kind: "user_message", thread: "main", uuid: null, text, origin });
+
+  it("form_restored avant l'historique : l'encart rejoint la place de son appel", () => {
+    seq = 0;
+    const s = new SessionStore((cb) => cb());
+    s.apply([ev({ kind: "status", state: "Idle" }), restored()]);
+    expect(s.rows.map((r) => r.kind)).toEqual(["form"]);
+    s.apply([user("avant"), toolDone("toolu_f1"), user("après")]);
+    expect(s.rows.map((r) => r.kind)).toEqual(["user", "form", "user"]);
+    // L'appel n'a pas de ligne à lui ; son résultat ne crée rien.
+    s.apply([ev({ kind: "tool_result", thread: "main", tool_use_id: "toolu_f1", content: [], is_error: false, meta: null })]);
+    expect(s.rows.map((r) => r.kind)).toEqual(["user", "form", "user"]);
+    const f = s.forms.get("f1")!;
+    expect(f.interrupted).toBe(true);
+    expect(f.finished).toBe(true);
+    expect(f.needsAnswer).toBe(false);
+    expect(f.answers.get("barre")?.cles).toEqual(["A"]);
+    expect(f.acks.m1.texte).toBe("Noté");
+    expect(f.notes.map((n) => n.texte)).toEqual(["merci"]);
+    expect(s.forms.open).toEqual([]);
+  });
+
+  it("form_restored après l'historique : remplace la ligne de l'appel ; sous-agent : sous l'appel Agent", () => {
+    seq = 0;
+    const s = new SessionStore((cb) => cb());
+    s.apply([user("avant"), toolDone("toolu_f1"), user("après"), restored()]);
+    expect(s.rows.map((r) => r.kind)).toEqual(["user", "form", "user"]);
+
+    const t = new SessionStore((cb) => cb());
+    t.apply([restored("toolu_agent", "toolu_f9"), user("avant"), toolDone("toolu_agent", "Agent"), user("après")]);
+    expect(t.rows.map((r) => r.kind)).toEqual(["user", "tool", "form", "user"]);
+    const u = new SessionStore((cb) => cb());
+    u.apply([user("avant"), toolDone("toolu_agent", "Agent"), user("après"), restored("toolu_agent", "toolu_f9")]);
+    expect(u.rows.map((r) => r.kind)).toEqual(["user", "tool", "form", "user"]);
+  });
+
+  it("form_requeued, état away, message d'origine Form", () => {
+    seq = 0;
+    const s = new SessionStore((cb) => cb());
+    const msg = { mid: "m1", q: "barre", tag: "CHOIX", text: "[CHOIX] barre : A (Discrète) ·m:m1", at: 5, delivered: true };
+    s.apply([
+      ev({ kind: "form_opened", form: form("toolu_agent", "toolu_f9") }),
+      ev({ kind: "form_message", form_id: "f1", message: msg }),
+      ev({ kind: "form_requeued", form_id: "f1", mids: ["m1"] }),
+      ev({ kind: "form_call", form_id: "f1", tool_use_id: "toolu_w1", thread: "toolu_agent", state: "away" }),
+    ]);
+    const f = s.forms.get("f1")!;
+    expect(f.messages[0].delivered).toBe(false);
+    expect(f.waiting).toBe(false);
+    expect(f.callEnded).toBe("away");
+    s.apply([user("Formulaire f1 « Essai » :\n[CHOIX] barre : A (Discrète) ·m:m1", "Form")]);
+    expect(s.rows.at(-1)).toMatchObject({ kind: "user", origin: "Form" });
+  });
+
+  it("message Form : en-tête et lignes sans mid ; plusieurs formulaires", () => {
+    expect(formMessageParts("Formulaire f1 « Essai » :\n[CHOIX] barre : A (Discrète) ·m:m1\n[NOTE] barre : n ·m:m2")).toEqual({
+      header: "Formulaire f1 « Essai »",
+      lines: ["[CHOIX] barre : A (Discrète)", "[NOTE] barre : n"],
+    });
+    const two = formMessageParts("Formulaire f1 « A » :\n[CHOIX] x : A (a) ·m:m1\n\nFormulaire f2 « B » (interrompu : session précédente), réponses renvoyées :\n[FIN] 1/1 décisions validées ·m:m1");
+    expect(two.header).toBe("2 formulaires");
+    expect(two.lines).toEqual(["[CHOIX] x : A (a)", "[FIN] 1/1 décisions validées"]);
   });
 });

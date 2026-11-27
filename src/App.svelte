@@ -48,7 +48,7 @@
   import Conversation from "./lib/components/Conversation.svelte";
   import FormReminder from "./lib/components/forms/FormReminder.svelte";
   import { setFormsApi } from "./lib/forms/context";
-  import type { FormReply } from "./lib/forms/model";
+  import type { FormAnswer } from "./lib/core/bindings/FormAnswer";
   import ImproveControls from "./lib/components/ImproveControls.svelte";
   import RemoteAccess from "./lib/components/RemoteAccess.svelte";
   import { entriesFrom, filterEntries, nameColumn } from "./lib/components/Palette.svelte";
@@ -66,6 +66,7 @@
   import "./lib/state/theme.svelte";
   import {
     answerForm,
+    resendForm,
     answerQuestion,
     describeError,
     getLaunchInfo,
@@ -282,7 +283,9 @@
     answer(requestId: string, answers: Record<string, Answer>): Promise<void>;
     skip(requestId: string, reason: SkipReason): Promise<void>;
     /** J19 : réponse à un formulaire dynamique (décision 27). */
-    answerForm(formId: string, answer: FormReply): Promise<void>;
+    answerForm(formId: string, answer: FormAnswer): Promise<void>;
+    /** J19 : renvoie au fil principal les réponses d'un formulaire interrompu (`form_resend`). */
+    resendForm(formId: string): Promise<void>;
   };
 
   const tauriBackend: Backend = {
@@ -306,10 +309,17 @@
       if (!session) throw new Error("session non démarrée");
       await answerForm(session, formId, answer);
     },
+    resendForm: async (formId) => {
+      if (!session) throw new Error("session non démarrée");
+      await resendForm(session, formId);
+    },
   };
   let backend: Backend = tauriBackend;
   // J19 : les encarts de formulaire de la conversation répondent par le backend courant.
-  setFormsApi({ answer: (formId, answer) => backend.answerForm(formId, answer) });
+  setFormsApi({
+    answer: (formId, answer) => backend.answerForm(formId, answer),
+    resend: (formId) => backend.resendForm(formId),
+  });
 
   // --- Raccourcis (décision 13) ------------------------------------------------
 
@@ -853,6 +863,7 @@
         answer: async (requestId, answers) => m.answerQuestion(requestId, answers),
         skip: async (requestId, reason) => m.skipQuestion(requestId, reason),
         answerForm: async (formId, answer) => m.answerForm(formId, answer),
+        resendForm: async (formId) => m.resendForm(formId),
       },
     };
   }
@@ -885,6 +896,7 @@
       answerForm: (id, answer) => (
         mockCalls.push({ cmd: "answer_form", args: { form_id: id, answer } }), mb.backend.answerForm(id, answer)
       ),
+      resendForm: (id) => (mockCalls.push({ cmd: "form_resend", args: { form_id: id } }), mb.backend.resendForm(id)),
     };
     if (attached) mock.attach(mb.filter);
     else mock.start(mb.filter);
@@ -1421,6 +1433,7 @@
       skip: refused,
       // Pas de formulaire dans la session d'amélioration (décision 27, choix 9).
       answerForm: refused,
+      resendForm: refused,
     };
   }
 

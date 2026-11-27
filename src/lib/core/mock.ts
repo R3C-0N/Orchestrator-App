@@ -32,9 +32,10 @@ import type { RestartState } from "./bindings/RestartState";
 import type { RepoStatus } from "./bindings/RepoStatus";
 import type { SessionResync } from "./bindings/SessionResync";
 import type { UiInfo } from "./bindings/UiInfo";
+import type { FormAnswer } from "./bindings/FormAnswer";
 import type { FormMessageView } from "./bindings/FormMessageView";
 import type { FormQuestion } from "./bindings/FormQuestion";
-import { FORM_OPEN_TOOL, FORM_TOOL_PREFIX, answersFrom, messageFor, type FormReply } from "../forms/model";
+import { FORM_OPEN_TOOL, FORM_TOOL_PREFIX, answersFrom, messageFor } from "../forms/model";
 import { DEMO_ADDED, MOCK_FORM_SCENARIOS, demoQuestions, demoUpdate, evilQuestions, type MockFormScenario } from "./mockForms";
 
 const SESSION = "mock-1";
@@ -696,7 +697,16 @@ export class MockCore {
 
   #forms = new Map<
     string,
-    { thread: string; questions: FormQuestion[]; messages: FormMessageView[]; waitCall: string | null; live: boolean }
+    {
+      titre: string;
+      thread: string;
+      questions: FormQuestion[];
+      messages: FormMessageView[];
+      waitCall: string | null;
+      live: boolean;
+      /** `form_restored` : plus de réponse, `form_resend` seulement. */
+      interrupted?: boolean;
+    }
   >();
   #formN = 0;
   #formMid = 0;
@@ -727,7 +737,102 @@ export class MockCore {
           this.formOpen("Interface de l'encart", demoQuestions()),
           this.formOpen("Choix d'un sous-agent", demoQuestions(), this.formAgent()),
         ];
+      case "restored":
+        return [this.formRestored()];
+      case "away": {
+        const id = this.formOpen("Choix d'un sous-agent", demoQuestions(), this.formAgent());
+        setTimeout(() => this.formAway(id), this.opts.formMs * 2);
+        return [id];
+      }
     }
+  }
+
+  /**
+   * Reprise d'une conversation (`--resume`) : `form_restored` d'abord (le
+   * cœur le relit sur disque au démarrage), puis l'historique repris, dont
+   * l'appel `formulaire_ouvrir` d'origine ; le formulaire est interrompu.
+   */
+  formRestored(titre = "Interface de l'encart"): string {
+    const id = `f${this.#forms.size + 1}`;
+    const n = ++this.#formN;
+    const toolUseId = `toolu_mock_form_${n}`;
+    const questions = demoQuestions();
+    const at = Date.now() - 3_600_000;
+    const texts = [
+      "[CHOIX] disposition : A (Encart dans le fil (recommandé)) ·m:m1",
+      "[CHOIX] fonctions : A (Superposition), C (Ralenti ×4) ·m:m2",
+    ];
+    const messages: FormMessageView[] = texts.map((text, i) => ({
+      mid: `m${i + 1}`,
+      q: i === 0 ? "disposition" : "fonctions",
+      tag: "CHOIX",
+      text,
+      at: at + i * 1000,
+      delivered: i === 0,
+    }));
+    this.#forms.set(id, { titre, thread: "main", questions, messages: structuredClone(messages), waitCall: null, live: false, interrupted: true });
+    this.#emit({
+      kind: "form_restored",
+      form: { id, titre, thread: "main", tool_use_id: toolUseId, opened_at: at, questions },
+      messages,
+      acks: [{ mid: "m1", texte: "Noté : encart dans le fil." }],
+      notes: [],
+      finished: false,
+    });
+    // Historique repris : message de l'utilisateur, puis l'appel d'origine.
+    this.#emit({ kind: "user_message", thread: "main", uuid: null, text: "Aide-moi à choisir la forme de l'encart.", origin: "History" } as EventBody);
+    this.#emit({
+      kind: "block_done",
+      thread: "main",
+      msg: `msg_form_${n}`,
+      index: 0,
+      block: { type: "ToolUse", tool_use_id: toolUseId, name: FORM_OPEN_TOOL, input: { titre, questions } as never },
+    });
+    this.#emit({
+      kind: "tool_result",
+      thread: "main",
+      tool_use_id: toolUseId,
+      content: [{ type: "Text", text: `Formulaire ${id} ouvert.` }],
+      is_error: false,
+      meta: null,
+    });
+    return id;
+  }
+
+  /** Pont `connected` + délai : l'appel qui attend reçoit « pas devant l'app » (`form_call` `away`). */
+  formAway(formId = "f1"): void {
+    const f = this.#forms.get(formId);
+    if (!f || !f.waitCall) return;
+    const call = f.waitCall;
+    f.waitCall = null;
+    const text =
+      `L'utilisateur n'est pas devant l'app (session suivie sur mobile) : aucune réponse au formulaire ${formId} depuis 5 min. ` +
+      "Pose ta question en texte dans la conversation, ou rappelle formulaire_attendre plus tard (le formulaire reste ouvert).";
+    this.#emit({ kind: "tool_result", thread: f.thread, tool_use_id: call, content: [{ type: "Text", text }], is_error: false, meta: null });
+    this.#emit({ kind: "form_call", form_id: formId, tool_use_id: call, thread: f.thread, state: "away" });
+  }
+
+  /** Remise annulée par le CLI (`notifications/cancelled` après la réponse) : `form_requeued`. */
+  formRequeue(formId = "f1"): void {
+    const f = this.#forms.get(formId);
+    if (!f) return;
+    const mids = f.messages.filter((m) => m.delivered).map((m) => m.mid);
+    for (const m of f.messages) m.delivered = false;
+    if (mids.length) this.#emit({ kind: "form_requeued", form_id: formId, mids });
+  }
+
+  /** Comme la commande `form_resend` : réponses d'un formulaire interrompu au fil principal (`user_message` `Form`). */
+  resendForm(formId: string): void {
+    const f = this.#forms.get(formId);
+    if (!f) throw { kind: "invalid_argument", message: `formulaire inconnu : ${formId}` };
+    if (!f.interrupted) throw { kind: "invalid_argument", message: `formulaire ${formId} en cours : ses réponses partent déjà à l'agent` };
+    if (!f.messages.length) throw { kind: "invalid_argument", message: `formulaire ${formId} : aucune réponse à renvoyer` };
+    setTimeout(() => {
+      const text = `Formulaire ${formId} « ${f.titre} » (interrompu : session précédente), réponses renvoyées :\n${f.messages.map((m) => m.text).join("\n")}`;
+      this.#emit({ kind: "user_message", thread: "main", uuid: null, text, origin: "Form" } as EventBody);
+      for (const m of f.messages) m.delivered = true;
+      this.#emit({ kind: "form_delivered", form_id: formId, mids: f.messages.map((m) => m.mid) });
+    }, this.opts.formMs);
   }
 
   /** Sous-agent d'avant-plan (appel `Agent`, `agent` `Running`) ; rend son `tool_use_id`. */
@@ -779,7 +884,7 @@ export class MockCore {
       index: 0,
       block: { type: "ToolUse", tool_use_id: toolUseId, name: FORM_OPEN_TOOL, input: { titre, questions } as never },
     });
-    this.#forms.set(id, { thread, questions: structuredClone(questions), messages: [], waitCall: null, live });
+    this.#forms.set(id, { titre, thread, questions: structuredClone(questions), messages: [], waitCall: null, live });
     this.#emit({ kind: "form_opened", form: { id, titre, thread, tool_use_id: toolUseId, opened_at: Date.now(), questions } });
     const text =
       thread === "main" ? `Formulaire ${id} ouvert. Les réponses arriveront plus tard comme message utilisateur.` : `Formulaire ${id} ouvert.`;
@@ -789,9 +894,14 @@ export class MockCore {
   }
 
   /** Comme la commande `answer_form` : message fabriqué, remis puis accusé après `formMs`. */
-  answerForm(formId: string, answer: FormReply): void {
+  answerForm(formId: string, answer: FormAnswer): void {
     const f = this.#forms.get(formId);
     if (!f) throw { kind: "unknown_form", message: formId };
+    if (f.interrupted)
+      throw {
+        kind: "invalid_argument",
+        message: `formulaire ${formId} interrompu (session précédente) : plus de réponse ; renvoyer ses réponses au fil principal (form_resend)`,
+      };
     let built;
     try {
       built = messageFor(f.questions, answersFrom(f.questions, f.messages), answer);
@@ -865,6 +975,15 @@ export class MockCore {
     // Sous-agent : la file attend son prochain `formulaire_attendre`.
     if (!pending.length || (f.thread !== "main" && !f.waitCall)) return;
     for (const m of pending) m.delivered = true;
+    // Fil principal : un message utilisateur d'origine `Form` au repos (en-tête du formulaire).
+    if (f.thread === "main")
+      this.#emit({
+        kind: "user_message",
+        thread: "main",
+        uuid: null,
+        text: `Formulaire ${formId} « ${f.titre} » :\n${pending.map((m) => m.text).join("\n")}`,
+        origin: "Form",
+      } as EventBody);
     this.#emit({ kind: "form_delivered", form_id: formId, mids: pending.map((m) => m.mid) });
     if (f.thread !== "main" && f.waitCall) {
       const call = f.waitCall;

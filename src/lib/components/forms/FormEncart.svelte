@@ -15,8 +15,10 @@
   // L'état (brouillons compris) est dans `FormEntry` : la ligne peut être
   // démontée par la liste virtualisée sans rien perdre.
   import type { AgentEvent } from "../../core/bindings/AgentEvent";
+  import type { FormAnswer } from "../../core/bindings/FormAnswer";
   import type { FormOption } from "../../core/bindings/FormOption";
   import type { FormQuestion } from "../../core/bindings/FormQuestion";
+  import { untrack } from "svelte";
   import { getFormsApi } from "../../forms/context";
   import {
     exportName,
@@ -28,7 +30,6 @@
     synthesisMarkdown,
     versionOf,
     withValue,
-    type FormReply,
   } from "../../forms/model";
   import { FormEntry, type Panel } from "../../state/forms.svelte";
   import FormOverlay from "./FormOverlay.svelte";
@@ -86,7 +87,7 @@
    * la suivante) ; sinon message sans réponse (demande, aucune, remarque,
    * fin) dont l'accusé est attendu sous la question.
    */
-  async function send(a: FormReply, qid: string | null, reply: boolean): Promise<boolean> {
+  async function send(a: FormAnswer, qid: string | null, reply: boolean): Promise<boolean> {
     entry.status = { kind: "wait", q: qid, text: "Envoi…", since: Date.now() };
     const before = entry.messages.length;
     try {
@@ -208,6 +209,26 @@
     void send({ mode: "fin", ...(r ? { remarque: r } : {}) }, null, false);
   }
 
+  /** Formulaire interrompu : ses réponses repartent au fil principal (`form_resend`). */
+  let resending = $state(false);
+  async function resend() {
+    resending = true;
+    entry.status = { kind: "wait", q: null, text: "Envoi…", since: Date.now() };
+    try {
+      await api.resend(entry.id);
+      entry.status = {
+        kind: "ok",
+        q: null,
+        text: "✓ Réponses confiées à la session : elles partiront à Claude en un message dès qu'elle sera au repos.",
+        since: Date.now(),
+      };
+    } catch (err) {
+      entry.status = { kind: "err", q: null, text: `Renvoi impossible : ${describe(err)}`, since: Date.now() };
+    } finally {
+      resending = false;
+    }
+  }
+
   // --- Panneaux, brouillons, classement -------------------------------------------
 
   function openPanel(p: Panel) {
@@ -295,6 +316,8 @@
 
   function onkeydown(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    // Interrompu : lecture seule, pas de raccourci de réponse.
+    if (entry.interrupted) return;
     const t = e.target instanceof Element ? e.target : null;
     if (t?.closest("textarea, input, select")) {
       // Saisie dans l'encart : ni défilement de la conversation (Début, Fin),
@@ -337,11 +360,30 @@
   function focusin(e: FocusEvent) {
     const t = e.target instanceof Element ? e.target : null;
     entry.focusQ = t?.closest("textarea, input[type=text]") ? (entry.current ?? null) : null;
+    entry.hasFocus = true;
   }
 
-  function focusout() {
+  function focusout(e: FocusEvent) {
     entry.focusQ = null;
+    const to = e.relatedTarget;
+    if (to instanceof Node) {
+      if (!section?.contains(to)) entry.hasFocus = false;
+    } else {
+      // Focus rendu au document : clic ailleurs (encart toujours là), ou
+      // ligne démontée par la liste virtualisée (focus à reprendre).
+      queueMicrotask(() => {
+        if (section?.isConnected) entry.hasFocus = false;
+      });
+    }
   }
+
+  let section: HTMLElement | undefined = $state();
+  // Ligne remontée (liste virtualisée) : l'encart reprend le focus qu'il avait.
+  $effect(() => {
+    if (!section) return;
+    const a = document.activeElement;
+    if (untrack(() => entry.hasFocus) && (!a || a === document.body)) section.focus({ preventScroll: true });
+  });
 
   const since = (t: number) => {
     const d = new Date(t);
@@ -352,10 +394,12 @@
 <!-- Région focalisable : ses raccourcis (chiffres, flèches, Échap) ne valent que dedans. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
+  bind:this={section}
   class="form-encart"
   data-testid="form-encart"
   data-form-encart={entry.id}
   data-thread={entry.thread}
+  data-interrupted={entry.interrupted || undefined}
   tabindex="-1"
   aria-label={`Formulaire ${entry.titre}`}
   {onkeydown}
@@ -368,15 +412,19 @@
     <b class="title">{entry.titre}</b>
     <span class="dim">({entry.id}{entry.thread === "main" ? "" : ` · ${who}`})</span>
     <span class="prog" data-testid="form-progress">{prog.done} / {prog.total} réponses</span>
-    <nav class="nav">
+    {#if !entry.interrupted}<nav class="nav">
       <button data-testid="form-prev" title="Question précédente (←)" disabled={entry.current === null ? list.length === 0 : index <= 0} onclick={() => entry.neighbor(-1)}>← Précédente</button>
       <button data-testid="form-next" title="Question suivante (→)" disabled={entry.current === null} onclick={() => entry.neighbor(1)}>Suivante →</button>
       <button data-testid="form-synth" class:sel={entry.current === null} title="Toutes les réponses, modifiables, et la validation finale" onclick={() => entry.goTo(null)}>Synthèse</button>
-    </nav>
+    </nav>{/if}
   </header>
 
   {#if entry.waiting}
     <div class="call wait" data-testid="form-call" data-state="waiting">⏳ {who} attend ta réponse.</div>
+  {:else if entry.callEnded === "away"}
+    <div class="call ended" data-testid="form-call" data-state="away">
+      ↗ {who} a été prévenu que tu n'étais pas devant l'app (session suivie sur mobile) et a repris sans réponse. Tes réponses restent dans le formulaire ; elles lui parviendront s'il rappelle le formulaire.
+    </div>
   {:else if entry.callEnded}
     <div class="call ended" data-testid="form-call" data-state={entry.callEnded}>
       ■ {who} a cessé d'attendre ({entry.callEnded === "cancelled" ? "appel annulé" : "agent terminé"}) ; tes réponses restent dans le formulaire.
@@ -399,7 +447,49 @@
     </div>
   {/each}
 
-  {#if q && st}
+  {#if entry.interrupted}
+    {@const sent = entry.messages.filter((m) => m.delivered).length}
+    <div class="interrupted" data-testid="form-interrupted">
+      <div class="banner warn">
+        <b>Formulaire interrompu</b> : ouvert avant la reprise de la session, l'agent qui le posait n'existe plus. Lecture seule ;
+        {entry.messages.length
+          ? `${entry.messages.length} réponse${entry.messages.length > 1 ? "s" : ""} enregistrée${entry.messages.length > 1 ? "s" : ""}, ${sent} remise${sent > 1 ? "s" : ""} avant l'interruption.`
+          : "aucune réponse enregistrée."}
+        {#if entry.finished} Synthèse validée avant l'interruption.{/if}
+      </div>
+      <table>
+        <thead><tr><th>Question</th><th>Réponse</th><th>Remarque</th></tr></thead>
+        <tbody>
+          {#each list as x (x.id)}
+            {@const ok = isValid(x, answers)}
+            {@const r = answers.get(x.id)}
+            <tr data-testid="form-synth-row" data-q={x.id}>
+              <td>{x.titre}</td>
+              <td>{#if ok && r}{r.resume}{:else}<span class="missing">sans réponse</span>{/if}</td>
+              <td>{ok && r?.note ? r.note : ""}</td>
+            </tr>
+          {/each}
+        </tbody>
+      </table>
+      <div class="row">
+        <button
+          class="choose"
+          data-testid="form-resend"
+          disabled={resending || !entry.messages.length}
+          title="Les réponses partent au fil principal, en un message, quand la session est au repos"
+          onclick={resend}>Envoyer les réponses à Claude</button
+        >
+        <button data-testid="form-copy" onclick={copyMarkdown}>Copier en Markdown</button>
+        {#if copied}<span class="dim">{copied}</span>{/if}
+      </div>
+      {#if mdFallback}<pre class="md" data-testid="form-md">{mdFallback}</pre>{/if}
+      {#if entry.status && entry.status.q === null}
+        <div class="status {entry.status.kind}" data-testid="form-status" data-kind={entry.status.kind}>
+          <span>{entry.status.text}</span>
+        </div>
+      {/if}
+    </div>
+  {:else if q && st}
     <div class="question" data-testid="form-question" data-q={q.id} data-version={versionOf(q)}>
       {#if entry.pendingUpdate}
         <div class="banner warn" data-testid="form-update">
@@ -702,9 +792,9 @@
       {/if}
     </div>
   {/if}
-  <footer class="help dim">
+  {#if !entry.interrupted}<footer class="help dim">
     <kbd>1</kbd>–<kbd>4</kbd> choisir (ou cocher) · <kbd>←</kbd> <kbd>→</kbd> naviguer · <kbd>Échap</kbd> fermer
-  </footer>
+  </footer>{/if}
 </section>
 
 {#if entry.overlay}

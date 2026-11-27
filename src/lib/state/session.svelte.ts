@@ -259,6 +259,12 @@ export class SessionStore {
   #schedule: FrameScheduler;
   /** Lignes du bloc vivant : index dans `rows`, par clé de bloc. */
   #blockIndex = new Map<string, number>();
+  /**
+   * J19 : encarts de formulaires restaurés (`form_restored`) ajoutés en fin
+   * de fil faute de l'appel dans l'historique : `tool_use_id` d'ancrage →
+   * `id` de la ligne.
+   */
+  #floating = new Map<string, string>();
   /** Copie de travail de `rows` pendant une application (copie paresseuse). */
   #next: Row[] | null = null;
   #idn = 0;
@@ -366,6 +372,55 @@ export class SessionStore {
     return this.#next ?? this.rows;
   }
 
+  /** Insère une ligne à l'index `i` ; les index mémorisés au-delà avancent d'un cran. */
+  #insertAt(i: number, row: Row): void {
+    const w = this.#work();
+    w.splice(i, 0, row);
+    for (const m of [this.byToolUse, this.#blockIndex]) for (const [k, v] of m) if (v >= i) m.set(k, v + 1);
+  }
+
+  /** Retire la ligne `i` ; les index mémorisés au-delà reculent d'un cran. */
+  #removeAt(i: number): Row {
+    const w = this.#work();
+    const [row] = w.splice(i, 1);
+    for (const m of [this.byToolUse, this.#blockIndex]) for (const [k, v] of m) if (v > i) m.set(k, v - 1);
+    return row;
+  }
+
+  /**
+   * J19 : l'historique repris apporte l'appel (`tool_use_id`) d'un
+   * formulaire restauré ajouté en attente : l'encart quitte la fin du fil
+   * et prend sa place (fil principal : à la place de l'appel ; sous-agent :
+   * sous l'appel `Agent`). Rend `true` si l'appel est celui d'un encart du
+   * fil principal (il n'a alors pas de ligne à lui).
+   */
+  #anchorRestored(toolUseId: string): boolean {
+    const id = this.#floating.get(toolUseId);
+    if (id === undefined) return false;
+    this.#floating.delete(toolUseId);
+    const w = this.#current();
+    const k = w.findIndex((r) => r.id === id);
+    if (k < 0) return false;
+    const row = this.#removeAt(k);
+    if (row.kind === "form" && row.thread === "main") {
+      if (this.byToolUse.get(toolUseId) === k) this.byToolUse.delete(toolUseId);
+      this.byToolUse.set(toolUseId, this.#append(row));
+      return true;
+    }
+    // Sous-agent : sous la ligne de l'appel `Agent`, déjà là ou ajoutée par l'appelant.
+    const j = this.byToolUse.get(toolUseId);
+    if (j !== undefined) this.#insertAt(j + 1, row);
+    else this.#afterAnchor.push(row);
+    return false;
+  }
+
+  /** Encarts de sous-agent à replacer juste après la ligne de leur appel `Agent`. */
+  #afterAnchor: Row[] = [];
+
+  #flushAfterAnchor(): void {
+    for (const r of this.#afterAnchor.splice(0)) this.#append(r);
+  }
+
   #id(prefix: string, seq: number): string {
     return `${prefix}${seq}-${this.#idn++}`;
   }
@@ -420,8 +475,8 @@ export class SessionStore {
         // fil d'un sous-agent, c'est sa consigne (jamais affichée ailleurs) :
         // on la garde pour le fil déroulé de la colonne des agents (J9).
         if (ev.origin === "Replay" && ev.thread === "main") break;
-        // Nouveau tour (tapé dans l'app ou sur le téléphone) : la durée de réflexion repart de zéro.
-        if ((ev.origin === "Typed" || ev.origin === "Remote") && ev.thread === "main") this.thinkingMs = 0;
+        // Nouveau tour (tapé dans l'app, sur le téléphone, ou réponses d'un formulaire) : la durée de réflexion repart de zéro.
+        if ((ev.origin === "Typed" || ev.origin === "Remote" || ev.origin === "Form") && ev.thread === "main") this.thinkingMs = 0;
         // Premier message d'une amélioration : le prompt complet du pipeline,
         // replié en une ligne (« Consigne d'amélioration · <demande> »).
         if (this.role === "improve" && ev.thread === "main" && !this.#promptSeen && ev.origin !== "Interrupted") {
@@ -479,9 +534,11 @@ export class SessionStore {
             this.#threadRows(ev.thread).push(row);
             break;
           }
+          // J19 : appel d'un formulaire restauré (historique repris) : l'encart prend sa place.
+          if (this.#anchorRestored(row.toolUseId)) break;
           // L'appel Agent est une seule ligne, mise à jour par les `agent`.
-          if (this.byToolUse.has(row.toolUseId)) break;
-          this.byToolUse.set(row.toolUseId, this.#append(row));
+          if (!this.byToolUse.has(row.toolUseId)) this.byToolUse.set(row.toolUseId, this.#append(row));
+          this.#flushAfterAnchor();
         }
         // Thinking : rien dans le fil (plan 1.7) ; seule sa durée est gardée.
         else if (ev.block.type === "Thinking" && ev.thread === "main") this.#thinkStart = ev.t;
@@ -530,6 +587,7 @@ export class SessionStore {
           if (this.live?.block === key) this.live = null;
         } else if (ev.block.type === "ToolUse") {
           const id = ev.block.tool_use_id;
+          this.#anchorRestored(id);
           const i = this.byToolUse.get(id);
           const prev = i === undefined ? undefined : this.#current()[i];
           if (i !== undefined && prev && prev.kind === "tool" && prev.toolUseId === id) {
@@ -548,6 +606,7 @@ export class SessionStore {
               }),
             );
           }
+          this.#flushAfterAnchor();
         }
         break;
       }
@@ -573,6 +632,7 @@ export class SessionStore {
         const wasOver = k >= 0 && AGENT_OVER.has(this.agents[k].status);
         if (k >= 0) this.agents[k] = a;
         else this.agents.push(a);
+        this.#anchorRestored(a.tool_use_id);
         const i = this.byToolUse.get(a.tool_use_id);
         const prev = i === undefined ? undefined : this.#current()[i];
         // L'appel Agent (ligne `tool` puis `agent`) devient une ligne `agent` ;
@@ -585,6 +645,7 @@ export class SessionStore {
             this.#append({ kind: "agent", id: this.#id("g", ev.seq), toolUseId: a.tool_use_id, agent: a }),
           );
         }
+        this.#flushAfterAnchor();
         // Agent d'arrière-plan qui finit : sa propre ligne, à la suite du fil (`06`).
         if (a.background && AGENT_OVER.has(a.status) && !wasOver) {
           this.#append({ kind: "agentDone", id: this.#id("d", ev.seq), toolUseId: a.tool_use_id, agent: a, at: ev.t });
@@ -666,25 +727,41 @@ export class SessionStore {
         }
         break;
       }
+      case "form_restored": {
+        // Formulaire d'un processus précédent (reprise) : interrompu, lecture
+        // seule. Ancré sur la ligne de son appel si l'historique repris l'a
+        // déjà (appel `formulaire_ouvrir`, ou appel `Agent` pour un
+        // sous-agent) ; sinon ajouté en attente de cet appel, déplacé à sa
+        // place quand l'historique arrive (`#anchorRestored`).
+        const f = this.forms.apply(ev, ev.t);
+        if (!f) break;
+        const anchor = f.thread === "main" ? f.toolUseId : f.thread;
+        const i = anchor === null ? undefined : this.byToolUse.get(anchor);
+        const prev = i === undefined ? undefined : this.#current()[i];
+        const row: FormRow = { kind: "form", id: this.#id("f", ev.seq), formId: f.id, toolUseId: f.toolUseId, thread: f.thread };
+        if (f.thread === "main" && i !== undefined && prev?.kind === "tool" && prev.toolUseId === anchor) {
+          this.#replace(i, { ...row, id: prev.id });
+        } else if (f.thread !== "main" && i !== undefined) {
+          this.#insertAt(i + 1, row);
+        } else {
+          const at = this.#append(row);
+          if (anchor !== null) {
+            this.#floating.set(anchor, row.id);
+            if (f.thread === "main") this.byToolUse.set(anchor, at);
+          }
+        }
+        break;
+      }
       case "form_changed":
       case "form_message":
       case "form_delivered":
+      case "form_requeued":
       case "form_call":
         this.forms.apply(ev, ev.t);
         break;
       case "rate_limit":
       case "stderr":
         break;
-      default: {
-        // J19 (étape B, contrat en cours) : `form_requeued`, messages remis à
-        // un appel que le CLI a annulé dans la même fenêtre : ils repassent
-        // « non remis ». Lu sans le type tant que les bindings n'ont pas
-        // été régénérés.
-        const x = ev as { kind: string; form_id?: unknown; mids?: unknown };
-        if (x.kind === "form_requeued" && typeof x.form_id === "string" && Array.isArray(x.mids))
-          this.forms.get(x.form_id)?.delivered(x.mids.filter((m): m is string => typeof m === "string"), false);
-        break;
-      }
       case "exited":
         this.#closeLive();
         this.status = "Exited";

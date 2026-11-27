@@ -21,14 +21,6 @@ export const FORM_OPEN_TOOL = "mcp__orchestrator__formulaire_ouvrir";
 /** Outils du serveur de l'app (`orchestrator`). */
 export const FORM_TOOL_PREFIX = "mcp__orchestrator__formulaire_";
 
-/**
- * Réponse envoyée au cœur : `FormAnswer` avec la `version` de la question
- * **affichée** (contrat de l'étape B : une réponse faite sur une version
- * remplacée entre-temps est refusée, « réponse à redonner »). Écrit ainsi
- * pour rester juste avant et après la régénération des bindings.
- */
-export type FormReply = FormAnswer extends infer A ? (A extends { q: string } ? A & { version: number } : A) : never;
-
 /** Réponse retenue pour une question, déduite d'un message. */
 export type StoredAnswer = {
   q: string;
@@ -291,6 +283,26 @@ export function messageBody(text: string): string {
   return stripMid(text).replace(/^\[[^\]]+\]\s*[^:]*?:\s*/, "");
 }
 
+/**
+ * Message utilisateur d'origine `Form` (réponses remises au fil principal
+ * par le cœur, un bloc par formulaire : « Formulaire fN « titre » : » puis
+ * une ligne par message) : en-tête affiché replié et lignes, sans `·m:`.
+ */
+export function formMessageParts(text: string): { header: string; lines: string[] } {
+  const heads: string[] = [];
+  const lines: string[] = [];
+  for (const block of text.replace(/\r\n/g, "\n").split(/\n{2,}/)) {
+    const [first, ...rest] = block.split("\n");
+    if (/^Formulaire \S+ « /.test(first)) {
+      heads.push(first.replace(/\s*:\s*$/, ""));
+      lines.push(...rest);
+    } else lines.push(first, ...rest);
+  }
+  const kept = lines.map(stripMid).filter((l) => l.trim() !== "");
+  const header = heads.length === 1 ? heads[0] : heads.length ? `${heads.length} formulaires` : "Réponses de formulaire";
+  return { header, lines: kept };
+}
+
 // --- Réponse -> message (comme le cœur) ---------------------------------------
 
 /** Message fabriqué par le cœur pour une réponse, sans `·m:<mid>`. */
@@ -307,7 +319,7 @@ const distinct = (xs: readonly string[]) => new Set(xs).size === xs.length;
  * `build_message`) ; lève une `Error` (même message que le cœur) pour une
  * réponse invalide.
  */
-export function messageFor(questions: readonly FormQuestion[], answers: Answers, a: FormReply): Built {
+export function messageFor(questions: readonly FormQuestion[], answers: Answers, a: FormAnswer): Built {
   const qref = (id: string) => {
     const q = questions.find((x) => x.id === id);
     if (!q) throw new Error(`question inconnue : ${id}`);

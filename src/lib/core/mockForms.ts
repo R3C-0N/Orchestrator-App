@@ -5,8 +5,10 @@
 import type { FormQuestion } from "./bindings/FormQuestion";
 
 /** Scénarios de `?form=` (voir `MockCore.formScenario`). */
-export type MockFormScenario = "main" | "agent" | "live" | "cancel" | "evil" | "both";
-export const MOCK_FORM_SCENARIOS: readonly MockFormScenario[] = ["main", "agent", "live", "cancel", "evil", "both"];
+// `restored` : formulaire interrompu relu à la reprise (`form_restored`) ;
+// `away` : sous-agent prévenu que l'utilisateur n'est pas devant l'app.
+export type MockFormScenario = "main" | "agent" | "live" | "cancel" | "evil" | "both" | "restored" | "away";
+export const MOCK_FORM_SCENARIOS: readonly MockFormScenario[] = ["main", "agent", "live", "cancel", "evil", "both", "restored", "away"];
 
 const maquette = (corps: string, titre = "Conversation") =>
   `<div class="maquette"><div class="barre-titre">${titre}</div><div class="corps">${corps}</div></div>`;

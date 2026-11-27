@@ -11,7 +11,10 @@
 //   question affichée pendant que l'utilisateur écrit, l'ancienne reste
 //   affichée avec un bandeau « Afficher la nouvelle version » ;
 // - « plus tard » : la question est passée pour cette visite, rien n'est
-//   envoyé.
+//   envoyé ;
+// - formulaire **interrompu** (`form_restored`, processus précédent de la
+//   conversation reprise) : lecture seule, ses réponses peuvent repartir au
+//   fil principal (`form_resend`).
 
 import type { EventBody } from "../core/bindings/EventBody";
 import type { FormAck } from "../core/bindings/FormAck";
@@ -149,8 +152,20 @@ export class FormEntry {
   overlay: Overlay | null = $state(null);
   /** Encart replié (formulaire terminé ou mis de côté). */
   collapsed = $state(false);
+  /**
+   * Formulaire interrompu (`form_restored`) : l'agent qui l'a ouvert
+   * n'existe plus ; lecture seule, le cœur refuse toute réponse.
+   */
+  interrupted = $state(false);
+  /** `[FIN]` envoyé avant l'interruption (`form_restored.finished`). */
+  finishedBefore = $state(false);
   /** Question dont un champ a le focus (posé par l'encart). */
   focusQ: string | null = null;
+  /**
+   * L'encart avait le focus quand sa ligne virtualisée a été démontée : il
+   * le reprend à son remontage (réponse au clavier sans perdre la main).
+   */
+  hasFocus = false;
   /**
    * Hauteur des visuels déjà rendus (clé posée par l'encart) : une ligne
    * virtualisée remontée recrée ses iframes à la bonne hauteur, sans saut.
@@ -204,17 +219,17 @@ export class FormEntry {
     if (this.waiting) return null;
     const v = Object.values(this.calls);
     const last = v[v.length - 1];
-    return last === "cancelled" || last === "abandoned" ? last : null;
+    return last === "cancelled" || last === "abandoned" || last === "away" ? last : null;
   }
 
   /** `[FIN]` envoyé. */
   get finished(): boolean {
-    return this.messages.some((m) => m.tag === "FIN");
+    return this.finishedBefore || this.messages.some((m) => m.tag === "FIN");
   }
 
   /** Reste au moins une question sans réponse ni « plus tard » (rappel au-dessus de la saisie). */
   get needsAnswer(): boolean {
-    if (this.finished && !this.waiting) return false;
+    if (this.interrupted || (this.finished && !this.waiting)) return false;
     return this.waiting || this.list.some((q) => !isValid(q, this.answers) && !this.later.includes(q.id));
   }
 
@@ -395,6 +410,19 @@ export class FormEntry {
         this.notify(`L'agent a ajouté une question : « ${q.titre} »`, undefined, q.id);
   }
 
+  /** Formulaire relu à la reprise (`form_restored`) : messages, accusés, notes ; interrompu. */
+  restore(ev: Ev<"form_restored">, at: number): void {
+    this.messages = ev.messages;
+    const acks: Record<string, FormAck & { at: number }> = {};
+    for (const a of ev.acks) acks[a.mid] = { ...a, at };
+    this.acks = acks;
+    this.notes = ev.notes.map((n) => ({ id: this.#ids++, q: n.q, texte: n.texte, at }));
+    this.interrupted = true;
+    this.finishedBefore = ev.finished;
+    this.current = null;
+    this.synthAuto = false;
+  }
+
   #acked(a: FormAck): void {
     const m = this.messages.find((x) => x.mid === a.mid);
     if (this.status?.mid === a.mid) {
@@ -461,7 +489,10 @@ export class FormsStore {
   }
 
   /** Applique un événement `form_*` ; rend le formulaire ouvert (`form_opened`). */
-  apply(ev: Ev<"form_opened" | "form_changed" | "form_message" | "form_delivered" | "form_call">, at: number): FormEntry | null {
+  apply(
+    ev: Ev<"form_opened" | "form_changed" | "form_message" | "form_delivered" | "form_requeued" | "form_call" | "form_restored">,
+    at: number,
+  ): FormEntry | null {
     switch (ev.kind) {
       case "form_opened": {
         const known = this.get(ev.form.id);
@@ -479,6 +510,18 @@ export class FormsStore {
       case "form_delivered":
         this.get(ev.form_id)?.delivered(ev.mids);
         return null;
+      case "form_requeued":
+        // Remis à un appel que le CLI a annulé : repassent « non remis ».
+        this.get(ev.form_id)?.delivered(ev.mids, false);
+        return null;
+      case "form_restored": {
+        // Formulaire d'un processus précédent : état complet, interrompu.
+        if (this.get(ev.form.id)) return null;
+        const f = new FormEntry(ev.form);
+        f.restore(ev, at);
+        this.list = [...this.list, f];
+        return f;
+      }
       case "form_call":
         this.get(ev.form_id)?.call(ev.tool_use_id, ev.state);
         return null;
