@@ -10,6 +10,8 @@ Outils du jalon J1 du plan (`docs/plan-prototype-1.md`, section 1.7 et jalon J1)
 | `fixture-driver.mjs` | pilote stream-json qui produit les captures brutes `t13` et `t14` |
 | `anonymize.mjs` | anonymise une capture brute avant de la copier dans `fixtures/stream-json/` |
 | `gen-t15.mjs` | génère `fixtures/stream-json/t15.jsonl` (session longue) à partir des autres fixtures |
+| `mcp-driver.mjs` | pilote stream-json qui sert un serveur MCP « sdk » `orchestrator` par `mcp_message` (J19 étape 0) : captures `t20`, `t21` et essais d'attente longue ; à relancer à chaque version du CLI (décision 12) |
+| `reduce-config.mjs` | retire d'une capture anonymisée la configuration de la machine (serveurs MCP, skills, plugins, commandes, agents, sorties des hooks), comme pour `t19` |
 
 ## Captures d'écran (`capture.ps1`)
 
