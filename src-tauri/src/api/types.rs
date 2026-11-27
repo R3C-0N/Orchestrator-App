@@ -603,3 +603,69 @@ pub enum BridgeState {
     /// Activation refusée ou en échec (`error` de l'événement).
     Failed,
 }
+
+// --- J19 : formulaire dynamique natif (spec, décision 27) ---------------------
+
+/// Réponse de l'utilisateur à une question d'un formulaire (étape A :
+/// `Session::answer_form` ; commande de l'interface à l'étape B). Chaque
+/// réponse devient un message pour l'agent au format du skill
+/// `formulaire-dynamique` (`[CHOIX] id : … ·m:<mid>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+#[ts(export)]
+pub enum FormAnswer {
+    /// Réponse unique : `[CHOIX] q : A (titre). Détail : note`.
+    Choix {
+        q: String,
+        cle: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
+    },
+    /// Réponse multiple : `[CHOIX] q : A (…), C (…)`.
+    Multiple {
+        q: String,
+        cles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
+    },
+    /// Classement : `[CHOIX] q : classement C (…) > A (…) > B (…)`.
+    Classement {
+        q: String,
+        ordre: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
+    },
+    /// Échelle : `[CHOIX] q : 36 px`.
+    Echelle {
+        q: String,
+        valeur: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
+    },
+    /// `[COMBINAISON] q : A + C. Détail : A → … ; C → …`.
+    Combinaison {
+        q: String,
+        cles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        detail: Option<String>,
+    },
+    /// « Choisis pour moi » : `[DÉCIDE] q : choisis pour moi`.
+    Decide { q: String },
+    /// Aucune option ne convient (pas une réponse).
+    Aucune { q: String, texte: String },
+    /// Question ou demande de modification (pas une réponse).
+    Demande { q: String, texte: String },
+    /// Note libre sur une question (pas une réponse).
+    Note { q: String, texte: String },
+    /// Synthèse validée : `[FIN] n/m décisions validées. Remarque finale : …`.
+    Fin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        remarque: Option<String>,
+    },
+}

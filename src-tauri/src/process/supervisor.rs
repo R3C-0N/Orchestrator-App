@@ -30,8 +30,8 @@ use tokio::task::JoinHandle;
 
 use crate::api::events::{CoreEvent, EventBody, QuestionCloseReason, SessionState};
 use crate::api::types::{
-    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
-    SessionKey, SessionResync, SessionRole, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, FormAnswer, HistoryLoaded, InterruptAck,
+    RemoteControlRequest, SessionKey, SessionResync, SessionRole, SkipReason,
 };
 use crate::errors::{self, NoticeLimiter};
 use crate::logging::{self, RawLog};
@@ -45,7 +45,7 @@ use crate::protocol::control::{
     InControlRequest, InControlRequestBody, OutControlRequest, RemoteControlResponse,
 };
 use crate::protocol::inbound::{Inbound, SystemMessage};
-use crate::protocol::outbound;
+use crate::protocol::{mcp, outbound};
 use crate::state::batcher::{run_batcher, Sink};
 use crate::state::reducer::{bridge_state_of, Action, Reducer, CAP_UNANSWERED};
 
@@ -858,12 +858,26 @@ impl Session {
             next_id: AtomicU64::new(1),
         });
 
-        // initialize (spec 4.7bis) : la réponse produit `ready`.
+        // initialize (spec 4.7bis) : la réponse produit `ready`. J19 : il
+        // déclare le serveur MCP `orchestrator` (formulaires), sauf pour la
+        // session d'amélioration (décision 27, choix 9). Le CLI fait la
+        // poignée de main MCP avant de répondre : les `mcp_message` sont
+        // servis par la tâche de supervision (réducteur) pendant l'attente
+        // ci-dessous, qui ne bloque pas la lecture de stdout.
         let init_id = session.new_request_id("init");
-        session.reducer.lock().unwrap().expect_initialize(&init_id);
+        let init_extra = {
+            let mut r = session.reducer.lock().unwrap();
+            r.expect_initialize(&init_id);
+            if role == SessionRole::Improve {
+                Map::new()
+            } else {
+                r.enable_forms();
+                mcp::initialize_extra()
+            }
+        };
         let timeout = session.config.initialize_timeout;
         match session
-            .control_with_id(&init_id, "initialize", Map::new(), timeout)
+            .control_with_id(&init_id, "initialize", init_extra, timeout)
             .await
         {
             Ok(_) => Ok(session),
@@ -1358,6 +1372,31 @@ impl Session {
             |input| self.write(outbound::skip_question(request_id, input, reason)),
             |out| self.emitter.emit_actions(out, now_ms()),
         )
+    }
+
+    /// J19 : réponse de l'utilisateur à un formulaire ouvert par un agent.
+    /// Le message est gardé dans la file du formulaire (`form_message`) ; si
+    /// un sous-agent attend sur ce formulaire, sa réponse MCP part tout de
+    /// suite. Réponse refusée (question ou option inconnue, formulaire
+    /// inconnu) : `InvalidArgument`, rien n'est changé.
+    pub fn answer_form(&self, form_id: &str, answer: &FormAnswer) -> Result<(), CoreError> {
+        if !self.is_running() {
+            return Err(CoreError::NotRunning);
+        }
+        let t = now_ms();
+        // Sous le verrou du réducteur : écriture et événements dans l'ordre.
+        let mut r = self.reducer.lock().unwrap();
+        let actions = r
+            .form_answer(form_id, answer, t)
+            .map_err(CoreError::InvalidArgument)?;
+        for a in actions {
+            match a {
+                Action::Emit(b) => self.emitter.emit(b, t),
+                Action::Write(line) => self.write(line)?,
+                Action::Resolve { .. } => {}
+            }
+        }
+        Ok(())
     }
 
     /// Ferme stdin, attend 3 s, puis tue l'arbre par le Job Object.

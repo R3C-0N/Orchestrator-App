@@ -112,6 +112,26 @@ pub fn control_error(request_id: &str, error: &str) -> String {
     .to_line()
 }
 
+/// J19 : réponse à un `mcp_message` du CLI : `{"mcp_response": message}`
+/// (`message` : réponse JSON-RPC, `protocol::mcp`).
+pub fn mcp_response(request_id: &str, message: Value) -> String {
+    let mut m = Map::new();
+    m.insert("mcp_response".into(), message);
+    control_success(request_id, Value::Object(m))
+}
+
+/// J19 : message JSON-RPC de l'app vers le CLI (notification d'un de nos
+/// serveurs MCP).
+pub fn mcp_message(request_id: &str, server_name: &str, message: Value) -> String {
+    control_request_typed(
+        request_id,
+        OutControlRequest::McpMessage {
+            server_name: server_name.to_string(),
+            message,
+        },
+    )
+}
+
 /// Retire une requête que nous avons émise.
 pub fn control_cancel(request_id: &str) -> String {
     Outbound::ControlCancelRequest {
@@ -236,6 +256,26 @@ mod tests {
         assert_eq!(
             user_message_with_uuid("a", "1111"),
             r#"{"type":"user","message":{"role":"user","content":"a"},"uuid":"1111"}"#
+        );
+    }
+
+    #[test]
+    fn mcp_lines_like_t20() {
+        // `t20` l. 12 : réponse du pilote à `notifications/initialized`.
+        assert_eq!(
+            mcp_response(
+                "3473268c-9495-44b1-8ffc-1e578ec519e6",
+                crate::protocol::mcp::notification_ack()
+            ),
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"3473268c-9495-44b1-8ffc-1e578ec519e6","response":{"mcp_response":{"jsonrpc":"2.0","result":{},"id":0}}}}"#
+        );
+        assert_eq!(
+            mcp_message(
+                "p1",
+                "orchestrator",
+                serde_json::json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2,"progress":1}})
+            ),
+            r#"{"type":"control_request","request_id":"p1","request":{"subtype":"mcp_message","server_name":"orchestrator","message":{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2,"progress":1}}}}"#
         );
     }
 

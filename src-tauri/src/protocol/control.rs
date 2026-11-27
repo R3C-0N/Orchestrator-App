@@ -17,8 +17,8 @@ use serde_json::{Map, Value};
 use super::lenient::{from_value, opt, raw, str_field, strings, vec_or_default};
 
 /// Requêtes que le CLI peut nous adresser d'après `sdk.d.ts` (hors
-/// `can_use_tool`, seule décodée) ; reconnues, elles reçoivent une réponse
-/// d'erreur (« non gérée »).
+/// `can_use_tool` et `mcp_message`, décodées) ; reconnues, elles reçoivent
+/// une réponse d'erreur (« non gérée »).
 pub const KNOWN_CLI_REQUEST_SUBTYPES: &[&str] = &[
     "can_use_tool",
     "hook_callback",
@@ -51,6 +51,9 @@ impl InControlRequest {
 pub enum InControlRequestBody {
     /// Permission d'outil, ou question `AskUserQuestion` (`t4`).
     CanUseTool(Box<CanUseTool>),
+    /// J19 : message JSON-RPC pour un serveur MCP « sdk » de l'app (`t20`,
+    /// spec 4.7ter).
+    McpMessage(McpMessage),
     /// Toute autre requête : sous-type et corps bruts (`Null` si absent).
     Other { subtype: Option<String>, raw: Value },
 }
@@ -69,6 +72,10 @@ impl InControlRequestBody {
         let raw = req.cloned().unwrap_or(Value::Null);
         match str_field(&raw, "subtype") {
             Some("can_use_tool") => InControlRequestBody::CanUseTool(Box::new(from_value(&raw))),
+            Some("mcp_message") => InControlRequestBody::McpMessage(McpMessage {
+                server_name: str_field(&raw, "server_name").map(str::to_string),
+                message: raw.get("message").cloned().unwrap_or(Value::Null),
+            }),
             sub => InControlRequestBody::Other {
                 subtype: sub.map(str::to_string),
                 raw,
@@ -83,9 +90,17 @@ impl InControlRequestBody {
                 Some(s) if KNOWN_CLI_REQUEST_SUBTYPES.contains(&s) => None,
                 s => Some(s.unwrap_or("?").to_string()),
             },
-            InControlRequestBody::CanUseTool(_) => None,
+            InControlRequestBody::CanUseTool(_) | InControlRequestBody::McpMessage(_) => None,
         }
     }
+}
+
+/// `mcp_message` (`SDKControlMcpMessageRequest`) : `{server_name, message}`,
+/// `message` étant la requête ou notification JSON-RPC brute.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct McpMessage {
+    pub server_name: Option<String>,
+    pub message: Value,
 }
 
 /// `can_use_tool` (spec 4.5, `t4`, `t8`, `t9`, `t10`).
@@ -312,6 +327,12 @@ pub enum OutControlRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         reattach_session_id: Option<String>,
     },
+    /// J19 : message JSON-RPC de l'app vers le CLI pour l'un de nos serveurs
+    /// MCP « sdk » (notification, `t20` essai `long_progress`).
+    McpMessage {
+        server_name: String,
+        message: Value,
+    },
     /// Sous-type quelconque avec ses champs (ordre conservé).
     #[serde(untagged)]
     Raw(Map<String, Value>),
@@ -503,6 +524,19 @@ mod tests {
         let err: InControlResponse =
             from_value(&json!({"response":{"subtype":"error","error":"non"}}));
         assert_eq!(err.response.unwrap().result(), Err("non".into()));
+    }
+
+    #[test]
+    fn mcp_message_is_decoded() {
+        let r = InControlRequest::from_value(&json!({"type":"control_request","request_id":"c1",
+            "request":{"subtype":"mcp_message","server_name":"orchestrator",
+                       "message":{"method":"tools/list","jsonrpc":"2.0","id":1}}}));
+        let InControlRequestBody::McpMessage(m) = &r.request else {
+            panic!("{r:?}")
+        };
+        assert_eq!(m.server_name.as_deref(), Some("orchestrator"));
+        assert_eq!(m.message["method"], "tools/list");
+        assert_eq!(r.request.unknown_subtype(), None);
     }
 
     #[test]

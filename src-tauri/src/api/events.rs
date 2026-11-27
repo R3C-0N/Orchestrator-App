@@ -172,6 +172,259 @@ pub enum EventBody {
         during_turn: bool,
         stderr_tail: Vec<String>,
     },
+    /// J19 : formulaire ouvert par un agent (`formulaire_ouvrir`), état
+    /// complet. L'interface le rend à la place du bloc de l'appel
+    /// (`form.tool_use_id`).
+    FormOpened {
+        form: FormView,
+    },
+    /// J19 : `formulaire_modifier` : questions ajoutées ou remplacées
+    /// entières (même `id`), questions retirées, accusés de lecture et notes
+    /// de l'agent, titre changé.
+    FormChanged {
+        form_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        titre: Option<String>,
+        questions: Vec<FormQuestion>,
+        removed: Vec<String>,
+        acks: Vec<FormAck>,
+        notes: Vec<FormNote>,
+    },
+    /// J19 : message de l'utilisateur pour l'agent (`[CHOIX] … ·m:<mid>`),
+    /// encore à remettre (`delivered: false`) ou remis tout de suite.
+    FormMessage {
+        form_id: String,
+        message: FormMessageView,
+    },
+    /// J19 : messages remis à l'agent (réponse à `formulaire_attendre`, ou
+    /// message utilisateur envoyé au repos, étape B).
+    FormDelivered {
+        form_id: String,
+        mids: Vec<String>,
+    },
+    /// J19 : appel `formulaire_attendre` d'un sous-agent : en attente, puis
+    /// répondu, annulé par le CLI ou abandonné (fin de l'agent ou du
+    /// processus).
+    FormCall {
+        form_id: String,
+        tool_use_id: Option<String>,
+        thread: ThreadId,
+        state: FormCallState,
+    },
+}
+
+// --- J19 : formulaire dynamique natif (spec, décision 27) ---------------------
+
+/// Formulaire complet (`form_opened`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormView {
+    /// `f1`, `f2`… dans l'ordre d'ouverture de la session.
+    pub id: String,
+    pub titre: String,
+    /// Fil de l'agent qui l'a ouvert (`"main"` ou l'appel `Agent`).
+    pub thread: ThreadId,
+    /// `tool_use` de l'appel `formulaire_ouvrir` (`_meta`
+    /// `claudecode/toolUseId`).
+    pub tool_use_id: Option<String>,
+    #[ts(type = "number")]
+    pub opened_at: u64,
+    pub questions: Vec<FormQuestion>,
+}
+
+/// Type d'une question (`type` du skill, `unique` par défaut).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum FormQuestionKind {
+    #[default]
+    Unique,
+    Multiple,
+    Classement,
+    Echelle,
+}
+
+/// Question, forme du skill `formulaire-dynamique` (`questions.js`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormQuestion {
+    pub id: String,
+    pub titre: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub contexte: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: FormQuestionKind,
+    #[serde(default)]
+    pub options: Vec<FormOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub si: Option<FormCondition>,
+    /// 1 par défaut ; incrémentée quand les options d'une question déjà
+    /// répondue changent (la réponse est redemandée).
+    #[serde(default = "version_one")]
+    pub version: u32,
+    /// HTML de la question (échelle : `{{v}}` remplacé par la valeur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub visuel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub echelle: Option<FormScale>,
+    /// Réponse multiple : nombre d'options à retenir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max: Option<u32>,
+    /// Position (les questions sans `ordre` vont à la fin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ordre: Option<f64>,
+}
+
+fn version_one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormOption {
+    /// `A`, `B`, `C`, `D`.
+    pub cle: String,
+    pub titre: String,
+    #[serde(default)]
+    pub points: Vec<String>,
+    /// HTML rendu en grand, isolé (décision 27, choix 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub visuel: Option<String>,
+    /// Force les boutons « Rejouer » et « Ralenti ».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub anime: Option<bool>,
+}
+
+/// `si` : la question n'apparaît que si la question `q` a reçu l'une des
+/// clés `cle` (lettre ou liste ; un classement vise la première place), ou
+/// une valeur d'échelle entre `min` et `max`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormCondition {
+    pub q: String,
+    #[serde(
+        default,
+        deserialize_with = "one_or_many",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub cle: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max: Option<f64>,
+}
+
+/// Lettre seule ou liste de lettres.
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<OneOrMany>::deserialize(d)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(s)) => vec![s],
+        Some(OneOrMany::Many(v)) => v,
+    })
+}
+
+/// Curseur d'une question `echelle`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormScale {
+    pub min: f64,
+    pub max: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pas: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub defaut: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub libelles: Option<FormScaleLabels>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormScaleLabels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub min: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max: Option<String>,
+}
+
+/// Message de l'utilisateur pour l'agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormMessageView {
+    /// `m1`, `m2`… : identifiant de l'accusé de lecture.
+    pub mid: String,
+    /// Question visée ; `None` pour `[FIN]`.
+    pub q: Option<String>,
+    /// `CHOIX`, `CHOIX-MODIFIÉ`, `COMBINAISON`, `DÉCIDE`, `AUCUNE`,
+    /// `DEMANDE`, `NOTE`, `FIN`…
+    pub tag: String,
+    /// Texte complet tel que l'agent le reçoit, `·m:<mid>` compris.
+    pub text: String,
+    #[ts(type = "number")]
+    pub at: u64,
+    pub delivered: bool,
+}
+
+/// Accusé de lecture de l'agent, avec sa réponse facultative.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormAck {
+    pub mid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub texte: Option<String>,
+}
+
+/// Note spontanée de l'agent, liée à une question ou générale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FormNote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub q: Option<String>,
+    pub texte: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum FormCallState {
+    /// Le sous-agent attend une réponse.
+    Waiting,
+    /// Réponse envoyée.
+    Answered,
+    /// `notifications/cancelled` du CLI (`stop_task`, `interrupt`).
+    Cancelled,
+    /// Fin de l'agent ou du processus sans réponse.
+    Abandoned,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

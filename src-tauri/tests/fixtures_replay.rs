@@ -17,10 +17,10 @@ use orchestrator_lib::protocol::outbound;
 use orchestrator_lib::state::reducer::{Action, Reducer};
 use serde_json::{Map, Value};
 
-/// Captures attendues : t1, t3 à t19 (il n'y a pas de t2).
+/// Captures attendues : t1, t3 à t21 (il n'y a pas de t2).
 const FIXTURES: &[&str] = &[
     "t1", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15",
-    "t16", "t17", "t18", "t19",
+    "t16", "t17", "t18", "t19", "t20", "t21",
 ];
 
 /// Types inconnus tolérés au rejeu : aucun. Tout ce que les captures

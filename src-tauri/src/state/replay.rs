@@ -8,6 +8,9 @@
 //!   `status` `Requesting`), comme `send_message` ; son `uuid` de premier
 //!   niveau (J18) est gardé pour reconnaître l'écho `isReplay` ;
 //! - `>>> control_request` `initialize` : réponse attendue (produit `ready`) ;
+//!   s'il déclare le serveur MCP `orchestrator` (J19, `t20`, `t21`), le
+//!   réducteur le sert (les réponses du pilote, `>>> control_response` à un
+//!   `mcp_message`, ne produisent rien : l'app répond elle-même) ;
 //!   `interrupt` : passage en `Interrupting` pendant un tour ;
 //! - `>>> control_response` à une question en attente : `question_closed`
 //!   (`Answered`, ou `Skipped` pour un « ignorer », `t10`) ;
@@ -30,16 +33,17 @@ use crate::api::events::{CoreEvent, EventBody, NoticeLevel};
 use crate::api::types::SessionKey;
 use crate::protocol::fixture::{classify, FixtureLine};
 use crate::protocol::inbound::Inbound;
+use crate::protocol::mcp;
 
 use super::pending::close_reason_of_response;
 use super::reducer::{Action, Reducer};
 
-/// Captures rejouées en `fixtures/ui-events/` : les 17 captures réelles
+/// Captures rejouées en `fixtures/ui-events/` : les 19 captures réelles
 /// (`t2` n'existe pas). `t15`, générée (10 505 lignes), n'en fait pas partie :
 /// le mode simulé a sa propre session longue (`?mock=long`).
 pub const UI_EVENT_FIXTURES: &[&str] = &[
     "t1", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t16",
-    "t17", "t18", "t19",
+    "t17", "t18", "t19", "t20", "t21",
 ];
 
 /// 2026-11-16 10:00:00 UTC, jour des captures.
@@ -141,7 +145,16 @@ fn sent(r: &mut Reducer, v: &Value) -> Vec<Action> {
         Some("control_request") => {
             let mut out = Vec::new();
             match (str_at("/request/subtype"), str_at("/request_id")) {
-                (Some("initialize"), Some(id)) => r.expect_initialize(id),
+                (Some("initialize"), Some(id)) => {
+                    r.expect_initialize(id);
+                    let declared = v
+                        .pointer("/request/sdkMcpServers")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.iter().any(|x| x == mcp::SERVER_NAME));
+                    if declared {
+                        r.enable_forms();
+                    }
+                }
                 (Some("interrupt"), _) => {
                     r.begin_interrupt(&mut out);
                 }

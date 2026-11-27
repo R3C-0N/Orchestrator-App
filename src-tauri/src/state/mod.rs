@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod batcher;
+pub mod forms;
 pub mod pending;
 pub mod reducer;
 pub mod replay;

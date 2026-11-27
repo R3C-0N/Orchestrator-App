@@ -5,6 +5,12 @@ import type { BlockDoneKind } from "./BlockDoneKind";
 import type { BlockStartKind } from "./BlockStartKind";
 import type { BridgeState } from "./BridgeState";
 import type { CommandInfo } from "./CommandInfo";
+import type { FormAck } from "./FormAck";
+import type { FormCallState } from "./FormCallState";
+import type { FormMessageView } from "./FormMessageView";
+import type { FormNote } from "./FormNote";
+import type { FormQuestion } from "./FormQuestion";
+import type { FormView } from "./FormView";
 import type { McpServer } from "./McpServer";
 import type { ModelInfo } from "./ModelInfo";
 import type { MsgKey } from "./MsgKey";
@@ -41,4 +47,4 @@ bridge_session_id: string | null, epoch: number | null,
 /**
  * Raison d'un refus ou d'un échec (`Failed`), texte du CLI.
  */
-error: string | null, } | { "kind": "exited", code: number | null, during_turn: boolean, stderr_tail: Array<string>, };
+error: string | null, } | { "kind": "exited", code: number | null, during_turn: boolean, stderr_tail: Array<string>, } | { "kind": "form_opened", form: FormView, } | { "kind": "form_changed", form_id: string, titre?: string, questions: Array<FormQuestion>, removed: Array<string>, acks: Array<FormAck>, notes: Array<FormNote>, } | { "kind": "form_message", form_id: string, message: FormMessageView, } | { "kind": "form_delivered", form_id: string, mids: Array<string>, } | { "kind": "form_call", form_id: string, tool_use_id: string | null, thread: ThreadId, state: FormCallState, };
