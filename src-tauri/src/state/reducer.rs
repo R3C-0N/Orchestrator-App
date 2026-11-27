@@ -230,7 +230,11 @@ impl Reducer {
         if self.state == Some(SessionState::Exited) {
             return Err("session arrêtée".into());
         }
-        let message = self.forms.answer(form_id, answer, t)?;
+        // Réponse identique à la précédente (commande relancée) : déjà
+        // comptée, rien de neuf.
+        let Some(message) = self.forms.answer(form_id, answer, t)? else {
+            return Ok(vec![]);
+        };
         let mut out = vec![Action::Emit(EventBody::FormMessage {
             form_id: form_id.to_string(),
             message,
@@ -397,6 +401,13 @@ impl Reducer {
     /// [`Reducer::form_messages_sent_to_main`]. `None` si rien n'attend.
     pub fn take_form_messages_for_main(&self) -> Option<MainBatch> {
         self.forms.take_for_main()
+    }
+
+    /// J19 : des messages attendent le fil principal (pas encore partis,
+    /// par exemple écriture sur stdin impossible) : pas au repos
+    /// (`Session::is_idle`). Faux une fois la session arrêtée.
+    pub fn has_form_messages_for_main(&self) -> bool {
+        self.state != Some(SessionState::Exited) && self.forms.has_for_main()
     }
 
     /// J19 : message utilisateur de `batch` écrit : messages marqués remis,
@@ -845,6 +856,18 @@ impl Reducer {
             SystemMessage::Init(i) => {
                 self.capabilities = i.capabilities.clone();
                 if let Some(id) = i.session_id.as_deref().filter(|s| !s.is_empty()) {
+                    // Reprise : le CLI 2.1.332 garde l'id repris (vérifié le
+                    // 2026-11-27). S'il en changeait, les formulaires relus
+                    // suivent la nouvelle conversation (réécrits dans son
+                    // dossier).
+                    if let Some(old) = self.cli_session.as_deref().filter(|o| *o != id) {
+                        tracing::warn!(
+                            resumed = %old,
+                            init = %id,
+                            "system/init d'une autre conversation que celle reprise : formulaires déplacés"
+                        );
+                        self.forms.move_to_session(id);
+                    }
                     self.cli_session = Some(id.to_string());
                     self.forms.set_cli_session(id);
                 }

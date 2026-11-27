@@ -1078,16 +1078,25 @@ impl AppState {
         let mut n = 0;
         for s in older {
             if s.is_running() && !s.is_idle() && !s.wait_idle(MAIN_REPLACE_WAIT).await {
+                // Ce qui est abandonné : un tour, une question ou (J19) un
+                // formulaire qui attend une réponse.
+                use crate::process::supervisor::Busy;
+                let what = match s.busy_reason() {
+                    Some(Busy::Question) => "question en attente abandonnée",
+                    Some(Busy::Form) => "formulaire en attente abandonné",
+                    Some(Busy::Turn) | None => "tour en cours abandonné",
+                };
                 tracing::warn!(
                     session = %s.key.0,
-                    "session principale remplacée en plein tour : tour abandonné"
+                    "session principale remplacée avant le repos : {what}"
                 );
                 s.outlet().emit(
                     crate::api::events::EventBody::Notice {
                         level: crate::api::events::NoticeLevel::Warn,
                         code: "turn_abandoned".into(),
-                        message: "session remplacée par une nouvelle session principale : tour en cours abandonné"
-                            .into(),
+                        message: format!(
+                            "session remplacée par une nouvelle session principale : {what}"
+                        ),
                         detail: None,
                     },
                     crate::process::supervisor::now_ms(),

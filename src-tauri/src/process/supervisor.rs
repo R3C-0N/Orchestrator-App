@@ -589,24 +589,32 @@ impl Supervision {
     }
 
     /// J19 : battement : délai « pas devant l'app » (pont `connected`),
-    /// envoi au repos, écriture sur disque.
+    /// envoi au repos, écriture sur disque ; hors du verrou : écritures
+    /// échouées retentées, purge des fichiers de plus de 30 jours (une fois
+    /// par jour).
     fn on_tick(&self) {
         let t = now_ms();
-        let mut r = self.reducer.lock().unwrap();
-        if r.state == Some(SessionState::Exited) {
-            return;
+        {
+            let mut r = self.reducer.lock().unwrap();
+            if r.state == Some(SessionState::Exited) {
+                return;
+            }
+            let away = r.forms_tick(t, self.form_away_after.as_millis() as u64);
+            apply_actions(
+                &mut r,
+                away,
+                &self.em,
+                &self.writer,
+                &self.pending,
+                &self.raw,
+                t,
+            );
+            self.forms_after(&mut r, t);
         }
-        let away = r.forms_tick(t, self.form_away_after.as_millis() as u64);
-        apply_actions(
-            &mut r,
-            away,
-            &self.em,
-            &self.writer,
-            &self.pending,
-            &self.raw,
-            t,
-        );
-        self.forms_after(&mut r, t);
+        if let Some(store) = &self.forms_store {
+            store.retry();
+            forms_store::purge_if_due(store.dir());
+        }
     }
 
     fn on_line(&self, raw: RawLine, limiter: &mut NoticeLimiter) {
@@ -901,7 +909,7 @@ impl Session {
         // J19 : formulaires sur disque ; à la reprise, ceux de la
         // conversation reprise sont relus, interrompus (`form_restored`).
         let forms_store = config.forms_dir.clone().map(|dir| {
-            forms_store::purge_once(&dir);
+            forms_store::purge_if_due(&dir);
             Arc::new(FormsStore::spawn(dir))
         });
         if let (Some(id), true) = (resumed_from.clone(), role != SessionRole::Improve) {
@@ -1155,10 +1163,29 @@ impl Session {
         // J19 : un formulaire en attente (`formulaire_attendre` d'un
         // sous-agent) compte comme une question (repli de mise à jour,
         // décision 27 choix 10).
+        // Des réponses de formulaire en file pour le fil principal (pas
+        // encore parties, écriture impossible) comptent aussi : un
+        // redémarrage les ferait attendre une reprise.
         !r.in_turn()
             && r.questions.is_empty()
             && !r.has_foreign_pending()
             && r.forms().waiting().is_empty()
+            && !r.has_form_messages_for_main()
+    }
+
+    /// Pourquoi la session n'est pas au repos ([`Session::is_idle`]) ;
+    /// `None` au repos.
+    pub fn busy_reason(&self) -> Option<Busy> {
+        let r = self.reducer.lock().unwrap();
+        if r.in_turn() || r.has_foreign_pending() {
+            Some(Busy::Turn)
+        } else if !r.questions.is_empty() {
+            Some(Busy::Question)
+        } else if !r.forms().waiting().is_empty() || r.has_form_messages_for_main() {
+            Some(Busy::Form)
+        } else {
+            None
+        }
     }
 
     /// Attend le repos (ou la fin du processus) ; faux au-delà du délai.
@@ -1522,7 +1549,13 @@ impl Session {
         for a in actions {
             match a {
                 Action::Emit(b) => self.emitter.emit(b, t),
-                Action::Write(line) => self.write(line)?,
+                // La réponse est déjà enregistrée : une ligne qui ne part
+                // pas n'empêche pas les actions suivantes (événements).
+                Action::Write(line) => {
+                    if let Err(e) = self.write(line) {
+                        tracing::warn!(session = %self.key.0, form = %form_id, "ligne non écrite après une réponse au formulaire : {e}");
+                    }
+                }
                 // Marqués remis seulement si la réponse est partie ; sinon
                 // ils restent en file (appel suivant, ou fil principal).
                 Action::Deliver {
@@ -1607,6 +1640,18 @@ impl Session {
     }
 }
 
+/// Ce qui empêche une session d'être au repos ([`Session::busy_reason`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// Tour en cours (ou commande du mobile en file).
+    Turn,
+    /// Question (`AskUserQuestion`, permission) en attente.
+    Question,
+    /// J19 : appel `formulaire_attendre` en attente, ou réponses de
+    /// formulaire pas encore parties au fil principal.
+    Form,
+}
+
 /// Répond à une question en attente : la réponse est écrite sur stdin sous le
 /// verrou du réducteur (deux réponses simultanées sont impossibles), et la
 /// question n'est retirée de la table qu'après un envoi réussi. En cas d'échec,
@@ -1665,7 +1710,7 @@ fn save_forms(r: &mut Reducer, store: Option<&FormsStore>, t: u64) {
         return;
     };
     for rec in r.take_form_records(t) {
-        store.save(&rec);
+        store.save(rec);
     }
 }
 
@@ -1874,5 +1919,71 @@ mod tests {
         assert!(r
             .close_question("q", QuestionCloseReason::Answered)
             .is_empty());
+    }
+
+    /// J19 (N3, N13) : stdin qui refuse le message des formulaires : les
+    /// réponses restent en file pour le fil principal, et la session ne
+    /// passe pas pour « au repos » (`has_form_messages_for_main`, lu par
+    /// `Session::is_idle`) ; elles partent à l'essai suivant.
+    #[tokio::test]
+    async fn form_messages_kept_when_stdin_refuses() {
+        use crate::api::types::FormAnswer;
+        let mut r = Reducer::new();
+        r.enable_forms();
+        r.set_state(SessionState::Idle, &mut Vec::new());
+        let out = r.handle(&serde_json::json!({
+            "type": "control_request", "request_id": "open-1",
+            "request": {"subtype": "mcp_message", "server_name": "orchestrator", "message": {
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "formulaire_ouvrir", "arguments": {"titre": "Essai", "questions": [
+                        {"id": "q1", "titre": "Q", "options": [
+                            {"cle": "A", "titre": "Option A"}, {"cle": "B", "titre": "Option B"}]}]}}}}
+        }));
+        assert!(out
+            .iter()
+            .any(|a| matches!(a, Action::Emit(EventBody::FormOpened { .. }))));
+        let answer = FormAnswer::Choix {
+            q: "q1".into(),
+            version: 1,
+            cle: "A".into(),
+            note: None,
+        };
+        r.form_answer("f1", &answer, 1).unwrap();
+        assert!(r.has_form_messages_for_main());
+        let em = Emitter(Outlet::spawn(SessionKey("t".into()), None));
+        let tried = std::cell::Cell::new(0);
+        forms_after(
+            &mut r,
+            &em,
+            &|_| {
+                tried.set(tried.get() + 1);
+                false
+            },
+            None,
+            2,
+        );
+        assert_eq!(tried.get(), 1);
+        assert!(r.has_form_messages_for_main(), "gardées en file");
+        assert_eq!(r.state, Some(SessionState::Idle));
+        let sent = std::cell::RefCell::new(Vec::new());
+        forms_after(
+            &mut r,
+            &em,
+            &|l| {
+                sent.borrow_mut().push(l);
+                true
+            },
+            None,
+            3,
+        );
+        assert_eq!(sent.borrow().len(), 1);
+        assert!(sent.borrow()[0].contains("[CHOIX] q1 : A (Option A) ·m:m1"));
+        assert!(!r.has_form_messages_for_main());
+        // Session arrêtée : plus rien ne compte.
+        r.form_answer("f1", &FormAnswer::Fin { remarque: None }, 4)
+            .unwrap();
+        assert!(r.has_form_messages_for_main());
+        r.exited_at(Some(0), vec![], 5);
+        assert!(!r.has_form_messages_for_main());
     }
 }

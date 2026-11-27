@@ -495,6 +495,10 @@ async fn away_answer_when_bridge_is_connected() {
         "{got}"
     );
     assert!(ev.calls().iter().any(|c| c.2 == FormCallState::Away));
+    // Après « pas devant l'app », plus aucun appel n'attend : le
+    // formulaire resté ouvert ne bloque plus le repos (repli de mise à
+    // jour permis, décision 27 choix 10).
+    assert!(s.is_idle(), "Away rendu : au repos");
     // Le formulaire reste ouvert : une réponse tardive est gardée.
     s.answer_form("f1", &choix("q1", "B")).unwrap();
     s.stop().await;
@@ -559,9 +563,90 @@ async fn forms_are_saved_and_restored_interrupted_on_resume() {
     ev.wait_n("turn_result du renvoi", 1, is_turn_result).await;
     assert_eq!(
         ev.form_user_messages(),
-        ["Formulaire f1 « Essai » (interrompu : session précédente), réponses renvoyées :\n[CHOIX] q1 : A (Option A) ·m:m1"]
+        ["Formulaire f1 « Essai » (interrompu : session précédente), réponses déjà reçues, renvoyées à la demande de l'utilisateur :\n[CHOIX] q1 : A (Option A) ·m:m1"]
     );
     // Nouveau formulaire : `f2`, pas un second `f1`.
+    s.send_message("mcp:ouvrir").unwrap();
+    ev.wait_n(
+        "form_opened",
+        1,
+        |b| matches!(b, EventBody::FormOpened { form } if form.id == "f2"),
+    )
+    .await;
+    s.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N13 : reprises successives sans modification (mêmes formulaires relus,
+/// numérotation continuée) et isolation entre conversations (un formulaire
+/// d'une autre conversation n'est pas relu).
+#[tokio::test]
+async fn second_resume_and_isolation_between_conversations() {
+    let dir = temp_dir("resume2");
+    let cfg = SessionConfig {
+        forms_dir: Some(dir.clone()),
+        ..config()
+    };
+    let (s, ev) = start_with(None, &[], cfg.clone()).await;
+    open_f1(&s, &ev).await;
+    s.answer_form("f1", &choix("q1", "A")).unwrap();
+    ev.wait_n("turn_result", 2, is_turn_result).await;
+    let file = dir.join(FAKE_SESSION).join("f1.json");
+    let start = Instant::now();
+    let mut rec = loop {
+        let v: Option<serde_json::Value> = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        if let Some(v) = v.filter(|v| v["messages"][0]["delivered"] == true) {
+            break v;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{file:?} non écrit"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    s.stop().await;
+    // Formulaire `f9` d'une autre conversation, dans son propre dossier.
+    let other = "11111111-2222-4333-8444-555555555555";
+    rec["cli_session"] = other.into();
+    rec["form"]["id"] = "f9".into();
+    std::fs::create_dir_all(dir.join(other)).unwrap();
+    std::fs::write(
+        dir.join(other).join("f9.json"),
+        serde_json::to_vec(&rec).unwrap(),
+    )
+    .unwrap();
+
+    let restored = |ev: &Events| -> Vec<(String, Vec<String>, bool)> {
+        ev.bodies()
+            .into_iter()
+            .filter_map(|b| match b {
+                EventBody::FormRestored { form, messages, .. } => Some((
+                    form.id,
+                    messages.iter().map(|m| m.text.clone()).collect(),
+                    messages.iter().all(|m| m.delivered),
+                )),
+                _ => None,
+            })
+            .collect()
+    };
+    // Deux reprises de suite, sans rien changer entre elles.
+    let (s, ev) = start_with(Some(FAKE_SESSION), &[], cfg.clone()).await;
+    let first = restored(&ev);
+    s.stop().await;
+    let (s, ev) = start_with(Some(FAKE_SESSION), &[], cfg).await;
+    let second = restored(&ev);
+    assert_eq!(
+        first,
+        [(
+            "f1".to_string(),
+            vec!["[CHOIX] q1 : A (Option A) ·m:m1".to_string()],
+            true
+        )]
+    );
+    assert_eq!(second, first, "seconde reprise identique, sans f9");
+    // Numérotation : après `f1` de cette conversation (pas après `f9`).
     s.send_message("mcp:ouvrir").unwrap();
     ev.wait_n(
         "form_opened",

@@ -55,11 +55,23 @@ pub const MAX_VISUAL_BYTES: usize = 256 * 1024;
 pub const MAX_FORM_BYTES: usize = 4 * 1024 * 1024;
 /// Longueur d'un id de question.
 pub const MAX_ID_CHARS: usize = 64;
-/// Formulaires ouverts (sans `[FIN]`) par session.
+/// Formulaires ouverts (sans `[FIN]`, hors formulaires interrompus) par
+/// session.
 pub const MAX_OPEN_FORMS: usize = 20;
-/// Mémoire de tous les formulaires d'une session (questions, messages,
-/// accusés, notes).
+/// Mémoire des formulaires d'une session (questions, messages, accusés,
+/// notes), hors formulaires interrompus (plafonds à part ci-dessous).
 pub const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Formulaires interrompus relus à la reprise : les plus récents, au plus.
+pub const MAX_RESTORED_FORMS: usize = 100;
+/// Mémoire des formulaires interrompus relus à la reprise, au plus.
+pub const MAX_RESTORED_BYTES: usize = 32 * 1024 * 1024;
+/// Texte libre d'une réponse de l'utilisateur (`note`, `detail`, `texte`,
+/// `remarque`), en octets.
+pub const MAX_FREE_TEXT: usize = 64 * 1024;
+/// Réponse strictement identique à la précédente du même formulaire dans
+/// ce délai : tenue pour la même (commande relancée par l'hôte après un
+/// envoi incertain), pas de second message.
+pub const SAME_ANSWER_WITHIN_MS: u64 = 10_000;
 /// Messages de l'utilisateur par formulaire.
 pub const MAX_MESSAGES: usize = 500;
 /// Notes de l'agent par formulaire.
@@ -211,11 +223,14 @@ pub struct Form {
     /// Conversation (`session_id` du CLI) où il a été ouvert ; `None` tant
     /// que `system/init` n'est pas lu (fixé à l'écriture).
     pub cli_session: Option<String>,
-    /// `form_resend` demandé : toutes ses réponses partent au fil principal
-    /// au prochain repos.
+    /// `form_resend` demandé : ses réponses partent au fil principal au
+    /// prochain repos.
     resend: bool,
     /// Taille des questions sérialisées.
     q_bytes: usize,
+    /// Dernière réponse acceptée (réponse, heure) : une réponse identique
+    /// dans [`SAME_ANSWER_WITHIN_MS`] n'est pas comptée deux fois.
+    last_answer: Option<(FormAnswer, u64)>,
 }
 
 /// Une réponse retenue, telle qu'écrite sur disque.
@@ -461,15 +476,36 @@ impl Forms {
     /// Reprise (`--resume`) : formulaires d'un processus précédent, relus
     /// sur disque, ajoutés **interrompus** (ids déjà connus ignorés). Les
     /// numéros `f…` et `m…` continuent après les leurs. Rend ceux ajoutés.
+    ///
+    /// Les formulaires interrompus ne comptent ni dans [`MAX_OPEN_FORMS`]
+    /// ni dans [`MAX_TOTAL_BYTES`] (ils ne peuvent plus changer, sauf un
+    /// renvoi) ; seuls les plus récents sont relus, [`MAX_RESTORED_FORMS`]
+    /// et [`MAX_RESTORED_BYTES`] au plus (les autres restent sur disque).
     pub fn restore(&mut self, records: Vec<FormRecord>) -> Vec<&Form> {
-        let mut added = Vec::new();
-        for r in records {
-            if r.format != RECORD_FORMAT || self.get(&r.form.id).is_some() {
-                continue;
-            }
+        let mut records: Vec<FormRecord> = records
+            .into_iter()
+            .filter(|r| r.format == RECORD_FORMAT)
+            .collect();
+        // Numérotation après **tous** les formulaires relus, même ceux
+        // écartés : un nouveau `f…` n'écrase jamais un fichier existant.
+        for r in &records {
             self.next_form = self.next_form.max(number_of(&r.form.id, 'f'));
             for m in &r.messages {
                 self.next_mid = self.next_mid.max(number_of(&m.mid, 'm'));
+            }
+        }
+        records.sort_by_key(|r| std::cmp::Reverse(number_of(&r.form.id, 'f')));
+        let mut kept_bytes: usize = self
+            .forms
+            .iter()
+            .filter(|f| f.interrupted)
+            .map(Form::bytes)
+            .sum();
+        let mut kept = self.forms.iter().filter(|f| f.interrupted).count();
+        let mut added = Vec::new();
+        for r in records {
+            if self.get(&r.form.id).is_some() {
+                continue;
             }
             let q_bytes = r
                 .form
@@ -477,8 +513,7 @@ impl Forms {
                 .iter()
                 .map(|q| serde_json::to_string(q).map_or(0, |s| s.len()))
                 .sum();
-            added.push(r.form.id.clone());
-            self.forms.push(Form {
+            let form = Form {
                 view: r.form,
                 answers: r.answers.into_iter().map(|a| (a.q, a.stored)).collect(),
                 messages: r.messages,
@@ -490,7 +525,20 @@ impl Forms {
                 cli_session: Some(r.cli_session),
                 resend: false,
                 q_bytes,
-            });
+                last_answer: None,
+            };
+            let size = form.bytes();
+            if kept >= MAX_RESTORED_FORMS || kept_bytes + size > MAX_RESTORED_BYTES {
+                tracing::info!(
+                    form = %form.view.id,
+                    "formulaire interrompu non relu : plafond des formulaires relus atteint"
+                );
+                continue;
+            }
+            kept += 1;
+            kept_bytes += size;
+            added.push(form.view.id.clone());
+            self.forms.push(form);
         }
         self.forms.sort_by_key(|f| number_of(&f.view.id, 'f'));
         self.forms
@@ -525,9 +573,14 @@ impl Forms {
         gone
     }
 
-    /// Mémoire de tous les formulaires.
+    /// Mémoire des formulaires, hors formulaires interrompus (plafonnés à
+    /// la reprise, [`MAX_RESTORED_BYTES`]).
     pub fn total_bytes(&self) -> usize {
-        self.forms.iter().map(Form::bytes).sum()
+        self.forms
+            .iter()
+            .filter(|f| !f.interrupted)
+            .map(Form::bytes)
+            .sum()
     }
 
     fn check_room(&self, add: usize, minus: usize) -> Result<(), String> {
@@ -597,7 +650,13 @@ impl Forms {
             Some(v) => parse_questions(v)?,
         };
         let q_bytes = check_form(&questions)?;
-        let open = self.forms.iter().filter(|f| !f.finished).count();
+        // Les formulaires interrompus (reprise) ne deviennent jamais
+        // `finished` : ils ne comptent pas.
+        let open = self
+            .forms
+            .iter()
+            .filter(|f| !f.finished && !f.interrupted)
+            .count();
         if open >= MAX_OPEN_FORMS {
             return Err(format!(
                 "{open} formulaires ouverts dans la session, {MAX_OPEN_FORMS} au plus : terminer ([FIN]) ou réutiliser un formulaire ouvert"
@@ -625,6 +684,7 @@ impl Forms {
             cli_session: None,
             resend: false,
             q_bytes,
+            last_answer: None,
         });
         self.dirty.insert(view.id.clone());
         Ok(view)
@@ -776,12 +836,15 @@ impl Forms {
     }
 
     /// Réponse de l'utilisateur : message ajouté à la file du formulaire.
+    /// `Ok(None)` : réponse strictement identique à la précédente du même
+    /// formulaire, reçue dans [`SAME_ANSWER_WITHIN_MS`] (commande relancée
+    /// après un envoi incertain) : déjà comptée, rien n'est ajouté.
     pub fn answer(
         &mut self,
         form_id: &str,
         answer: &FormAnswer,
         now: u64,
-    ) -> Result<FormMessageView, String> {
+    ) -> Result<Option<FormMessageView>, String> {
         let form = self
             .forms
             .iter()
@@ -792,6 +855,20 @@ impl Forms {
                 "formulaire {form_id} interrompu (session précédente) : plus de réponse ; renvoyer ses réponses au fil principal (form_resend)"
             ));
         }
+        if let Some(t) = free_text(answer) {
+            if t.len() > MAX_FREE_TEXT {
+                return Err(format!(
+                    "texte libre de {} Ko : {} Ko au plus",
+                    t.len().div_ceil(1024),
+                    MAX_FREE_TEXT / 1024
+                ));
+            }
+        }
+        if let Some((last, at)) = &form.last_answer {
+            if last == answer && now.saturating_sub(*at) <= SAME_ANSWER_WITHIN_MS {
+                return Ok(None);
+            }
+        }
         let built = build_message(form, answer)?;
         if form.messages.len() >= MAX_MESSAGES {
             return Err(format!("{MAX_MESSAGES} messages au plus par formulaire"));
@@ -799,7 +876,13 @@ impl Forms {
         self.check_room(built.text.len() + 16, 0)?;
         let mid = format!("m{}", self.next_mid + 1);
         self.next_mid += 1;
+        // L'utilisateur est là : le délai « pas devant l'app » repart pour
+        // les appels qui attendent sur ce formulaire (choix 6).
+        for w in self.waits.iter_mut().filter(|w| w.form_id == form_id) {
+            w.since = now;
+        }
         let form = self.get_mut(form_id)?;
+        form.last_answer = Some((answer.clone(), now));
         if let Some((qid, stored)) = built.store {
             form.answers.insert(qid, stored);
         }
@@ -815,7 +898,7 @@ impl Forms {
             delivered: false,
         };
         form.messages.push(msg.clone());
-        Ok(msg)
+        Ok(Some(msg))
     }
 
     /// Après une réponse : le plus ancien appel en attente sur ce formulaire
@@ -930,18 +1013,29 @@ impl Forms {
         let mut texts = Vec::new();
         let mut per_form = Vec::new();
         for f in &self.forms {
-            // `form_resend` : toutes ses réponses, remises ou non.
+            // `form_resend` : ses réponses non remises s'il y en a ; sinon
+            // toutes, signalées comme déjà reçues.
             if f.resend {
-                let lines: Vec<&str> = f.messages.iter().map(|m| m.text.as_str()).collect();
+                let undelivered: Vec<&FormMessageView> =
+                    f.messages.iter().filter(|m| !m.delivered).collect();
+                let (sent, what) = if undelivered.is_empty() {
+                    (
+                        f.messages.iter().collect::<Vec<_>>(),
+                        "réponses déjà reçues, renvoyées à la demande de l'utilisateur",
+                    )
+                } else {
+                    (undelivered, "réponses non reçues, renvoyées")
+                };
+                let lines: Vec<&str> = sent.iter().map(|m| m.text.as_str()).collect();
                 texts.push(format!(
-                    "Formulaire {} « {} » (interrompu : session précédente), réponses renvoyées :\n{}",
+                    "Formulaire {} « {} » (interrompu : session précédente), {what} :\n{}",
                     f.view.id,
                     f.view.titre,
                     lines.join("\n")
                 ));
                 per_form.push((
                     f.view.id.clone(),
-                    f.messages.iter().map(|m| m.mid.clone()).collect(),
+                    sent.iter().map(|m| m.mid.clone()).collect(),
                 ));
                 continue;
             }
@@ -961,6 +1055,38 @@ impl Forms {
             text: texts.join("\n\n"),
             per_form,
         })
+    }
+
+    /// Des messages attendent le fil principal (même test que
+    /// [`Forms::take_for_main`], sans construire le texte) : la session
+    /// n'est pas au repos tant qu'ils ne sont pas partis.
+    pub fn has_for_main(&self) -> bool {
+        self.forms.iter().any(|f| {
+            if f.resend {
+                return !f.messages.is_empty();
+            }
+            f.for_main()
+                && !self.waits.iter().any(|w| w.form_id == f.view.id)
+                && f.messages.iter().any(|m| !m.delivered)
+        })
+    }
+
+    /// `system/init` d'une autre conversation que celle reprise (le CLI
+    /// aurait changé d'id) : tous les formulaires de ce processus, relus
+    /// compris, passent dans la nouvelle conversation (réécrits dans son
+    /// dossier, pour une reprise suivante). Rend le nombre déplacé.
+    pub fn move_to_session(&mut self, cli_session: &str) -> usize {
+        let mut n = 0;
+        for f in self
+            .forms
+            .iter_mut()
+            .filter(|f| f.cli_session.as_deref() != Some(cli_session))
+        {
+            f.cli_session = Some(cli_session.to_string());
+            self.dirty.insert(f.view.id.clone());
+            n += 1;
+        }
+        n
     }
 
     /// Message du fil principal envoyé : ses messages sont marqués remis.
@@ -992,6 +1118,22 @@ struct Built {
     tag: String,
     text: String,
     store: Option<(String, Stored)>,
+}
+
+/// Texte libre d'une réponse (`note`, `detail`, `texte`, `remarque`).
+fn free_text(a: &FormAnswer) -> Option<&str> {
+    match a {
+        FormAnswer::Choix { note, .. }
+        | FormAnswer::Multiple { note, .. }
+        | FormAnswer::Classement { note, .. }
+        | FormAnswer::Echelle { note, .. } => note.as_deref(),
+        FormAnswer::Combinaison { detail, .. } => detail.as_deref(),
+        FormAnswer::Aucune { texte, .. }
+        | FormAnswer::Demande { texte, .. }
+        | FormAnswer::Note { texte, .. } => Some(texte),
+        FormAnswer::Fin { remarque } => remarque.as_deref(),
+        FormAnswer::Decide { .. } => None,
+    }
 }
 
 fn clean(s: &Option<String>) -> Option<&str> {
@@ -1596,7 +1738,7 @@ mod tests {
         assert!(f.answer("f9", &decide("q1"), 1).is_err());
         assert!(texts(&f).is_empty());
         // Le compteur de `mid` n'a pas bougé.
-        let m = f.answer("f1", &decide("q1"), 1).unwrap();
+        let m = f.answer("f1", &decide("q1"), 1).unwrap().unwrap();
         assert_eq!(m.mid, "m1");
     }
 
@@ -1622,6 +1764,7 @@ mod tests {
                 },
                 1,
             )
+            .unwrap()
             .unwrap();
         assert_eq!(ok.text, "[CHOIX] q1 (v2) : A (Discrète) ·m:m1");
     }
@@ -1645,7 +1788,7 @@ mod tests {
             .answer("f1", &empty("m"), 1)
             .unwrap_err()
             .contains("bornes"));
-        let m = f.answer("f1", &empty("z"), 1).unwrap();
+        let m = f.answer("f1", &empty("z"), 1).unwrap().unwrap();
         assert_eq!(m.text, "[CHOIX] z : aucune ·m:m1");
     }
 
@@ -1677,6 +1820,7 @@ mod tests {
                 },
                 1,
             )
+            .unwrap()
             .unwrap();
         assert_eq!(m.text, "[CHOIX] base (v2) : A (Discrète) ·m:m2");
     }
@@ -1965,7 +2109,10 @@ mod tests {
         };
         assert!(f.answer("f1", &rank(&["D", "C", "B"]), 1).is_err());
         assert!(f.answer("f1", &rank(&["D", "C", "B", "B"]), 1).is_err());
-        let m = f.answer("f1", &rank(&["D", "B", "A", "C"]), 1).unwrap();
+        let m = f
+            .answer("f1", &rank(&["D", "B", "A", "C"]), 1)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             m.text,
             "[CHOIX] p : classement D (d) > B (b) > A (a) > C (c) ·m:m1"
@@ -2025,14 +2172,214 @@ mod tests {
             .modify(&json!({"id": "f1", "notes": [{"texte": "une de trop"}]}))
             .unwrap_err()
             .contains("notes au plus"));
-        // Messages : MAX_MESSAGES au plus.
-        for _ in 0..MAX_MESSAGES {
-            h.answer("f1", &decide("q1"), 0).unwrap();
+        // Messages : MAX_MESSAGES au plus (réponses espacées : une réponse
+        // identique dans les 10 s n'est pas comptée deux fois).
+        let step = SAME_ANSWER_WITHIN_MS + 1;
+        for i in 0..MAX_MESSAGES as u64 {
+            assert!(h.answer("f1", &decide("q1"), i * step).unwrap().is_some());
         }
         assert!(h
-            .answer("f1", &decide("q1"), 0)
+            .answer("f1", &decide("q1"), MAX_MESSAGES as u64 * step)
             .unwrap_err()
             .contains("messages au plus"));
+    }
+
+    /// B1 : les formulaires interrompus (reprise) ne comptent ni dans les
+    /// 20 ouverts ni dans les 16 Mo ; leur relecture est plafonnée.
+    #[test]
+    fn open_after_resume_with_20_interrupted() {
+        let mut old = Forms::new();
+        for i in 0..MAX_OPEN_FORMS {
+            old.open(
+                &json!({"titre": format!("F{i}")}),
+                ThreadId::main(),
+                None,
+                0,
+            )
+            .unwrap();
+        }
+        let records: Vec<FormRecord> = old.all().iter().map(|f| f.record("s", 1)).collect();
+        let mut f = Forms::new();
+        assert_eq!(f.restore(records.clone()).len(), MAX_OPEN_FORMS);
+        assert_eq!(f.total_bytes(), 0, "interrompus hors des 16 Mo");
+        let v = f
+            .open(
+                &json!({"titre": "après la reprise"}),
+                ThreadId::main(),
+                None,
+                0,
+            )
+            .unwrap();
+        assert_eq!(v.id, "f21");
+        // Une seconde reprise, sans modification, relit les mêmes, sans
+        // doublon, et la numérotation continue.
+        let mut again = records.clone();
+        again.push(f.get("f21").unwrap().record("s", 2));
+        let mut g = Forms::new();
+        let ids: Vec<String> = g
+            .restore(again.clone())
+            .iter()
+            .map(|f| f.view.id.clone())
+            .collect();
+        assert_eq!(ids.len(), MAX_OPEN_FORMS + 1);
+        assert!(g.restore(again).is_empty(), "ids déjà connus ignorés");
+        for _ in 0..MAX_OPEN_FORMS {
+            g.open(&json!({"titre": "x"}), ThreadId::main(), None, 0)
+                .unwrap();
+        }
+        assert_eq!(g.all().last().unwrap().view.id, "f41");
+
+        // Relecture plafonnée : les plus récents, la numérotation après tous.
+        let mut many = Forms::new();
+        let mut recs = Vec::new();
+        for i in 0..(MAX_RESTORED_FORMS + 5) {
+            let v = many
+                .open(
+                    &json!({"titre": format!("F{i}")}),
+                    ThreadId::main(),
+                    None,
+                    0,
+                )
+                .unwrap();
+            many.answer(&v.id, &FormAnswer::Fin { remarque: None }, 0)
+                .unwrap();
+            recs.push(many.get(&v.id).unwrap().record("s", 1));
+        }
+        let mut h = Forms::new();
+        let kept: Vec<String> = h.restore(recs).iter().map(|f| f.view.id.clone()).collect();
+        assert_eq!(kept.len(), MAX_RESTORED_FORMS);
+        assert_eq!(kept[0], "f6", "les 5 plus anciens écartés");
+        let v = h
+            .open(&json!({"titre": "n"}), ThreadId::main(), None, 0)
+            .unwrap();
+        assert_eq!(v.id, format!("f{}", MAX_RESTORED_FORMS + 6));
+    }
+
+    /// N4 : `form_resend` renvoie les réponses non remises ; s'il n'y en a
+    /// pas, toutes, signalées comme déjà reçues.
+    #[test]
+    fn resend_sends_undelivered_first() {
+        let mut old = opened(json!([q_unique("q1"), q_unique("q2")]));
+        old.answer("f1", &choix("q1", "A"), 0).unwrap();
+        old.answer("f1", &choix("q2", "B"), 0).unwrap();
+        old.delivered("f1", &["m1".to_string()], None);
+        let rec = old.get("f1").unwrap().record("s", 1);
+
+        let mut f = Forms::new();
+        f.restore(vec![rec.clone()]);
+        assert!(!f.has_for_main(), "interrompu : rien sans renvoi");
+        f.resend("f1").unwrap();
+        assert!(f.has_for_main());
+        let b = f.take_for_main().unwrap();
+        assert_eq!(
+            b.text,
+            "Formulaire f1 « Essai » (interrompu : session précédente), réponses non reçues, renvoyées :\n[CHOIX] q2 : B (Colorée) ·m:m2"
+        );
+        assert_eq!(b.per_form, vec![("f1".to_string(), vec!["m2".to_string()])]);
+        assert_eq!(f.main_delivered(&b.per_form), b.per_form);
+        assert!(!f.has_for_main());
+
+        // Tout est remis : nouveau renvoi = toutes, « déjà reçues ».
+        f.resend("f1").unwrap();
+        let b = f.take_for_main().unwrap();
+        assert!(
+            b.text.starts_with("Formulaire f1 « Essai » (interrompu : session précédente), réponses déjà reçues, renvoyées à la demande de l'utilisateur :\n[CHOIX] q1 : A (Discrète) ·m:m1\n[CHOIX] q2"),
+            "{}",
+            b.text
+        );
+        assert_eq!(b.per_form[0].1, ["m1", "m2"]);
+    }
+
+    /// N7, N8, N9 : délai « absent » réarmé par une réponse ; réponse
+    /// identique relancée dans les 10 s comptée une fois ; texte libre
+    /// plafonné.
+    #[test]
+    fn answers_rearm_away_dedupe_and_cap_free_text() {
+        let mut f = opened(json!([q_unique("q1"), q_unique("q2")]));
+        let mut w = call("toolu_agent", 3);
+        w.since = 100;
+        f.wait(&json!({"id": "f1"}), w.clone()).unwrap();
+        f.wait(
+            &json!({"id": "f1"}),
+            WaitingCall {
+                rpc_id: json!(4),
+                ..w
+            },
+        )
+        .unwrap();
+        // Une réponse : la première attente est servie, l'autre repart de 5000.
+        f.answer("f1", &choix("q1", "A"), 5_000).unwrap();
+        let (served, _) = f.resolve_wait("f1").unwrap();
+        assert_eq!(served.rpc_id, json!(3));
+        assert_eq!(f.waiting()[0].since, 5_000);
+        assert!(f.take_away(5_000 + 999, 1_000).is_empty());
+        assert_eq!(f.take_away(5_000 + 1_000, 1_000).len(), 1);
+
+        // Même réponse relancée (hôte) : pas de second message.
+        assert!(f.answer("f1", &choix("q2", "B"), 6_000).unwrap().is_some());
+        assert!(f.answer("f1", &choix("q2", "B"), 6_500).unwrap().is_none());
+        assert_eq!(f.get("f1").unwrap().messages.len(), 2);
+        // Au-delà de la fenêtre, ou une autre réponse entre les deux : comptée.
+        let later = 6_000 + SAME_ANSWER_WITHIN_MS + 1;
+        assert!(f.answer("f1", &choix("q2", "B"), later).unwrap().is_some());
+        f.answer("f1", &choix("q2", "A"), later).unwrap();
+        assert!(f.answer("f1", &choix("q2", "B"), later).unwrap().is_some());
+
+        // Texte libre : 64 Ko au plus, refusé sans rien changer.
+        let n = f.get("f1").unwrap().messages.len();
+        let big = "x".repeat(MAX_FREE_TEXT + 1);
+        for a in [
+            FormAnswer::Note {
+                q: "q1".into(),
+                version: 1,
+                texte: big.clone(),
+            },
+            FormAnswer::Choix {
+                q: "q1".into(),
+                version: 1,
+                cle: "A".into(),
+                note: Some(big.clone()),
+            },
+            FormAnswer::Combinaison {
+                q: "q1".into(),
+                version: 1,
+                cles: vec!["A".into(), "B".into()],
+                detail: Some(big.clone()),
+            },
+            FormAnswer::Fin {
+                remarque: Some(big.clone()),
+            },
+        ] {
+            assert!(f
+                .answer("f1", &a, later)
+                .unwrap_err()
+                .contains("64 Ko au plus"));
+        }
+        assert_eq!(f.get("f1").unwrap().messages.len(), n);
+        let ok = FormAnswer::Note {
+            q: "q1".into(),
+            version: 1,
+            texte: "x".repeat(MAX_FREE_TEXT),
+        };
+        assert!(f.answer("f1", &ok, later).unwrap().is_some());
+    }
+
+    /// N6 : `system/init` d'une autre conversation : les formulaires (relus
+    /// compris) y passent et sont à réécrire.
+    #[test]
+    fn forms_follow_a_changed_cli_session() {
+        let old = opened(json!([q_unique("q1")]));
+        let rec = old.get("f1").unwrap().record("ancienne", 1);
+        let mut f = Forms::new();
+        f.restore(vec![rec]);
+        f.take_dirty();
+        assert_eq!(f.move_to_session("ancienne"), 0);
+        assert_eq!(f.move_to_session("nouvelle"), 1);
+        assert_eq!(
+            f.get("f1").unwrap().cli_session.as_deref(),
+            Some("nouvelle")
+        );
+        assert_eq!(f.take_dirty(), ["f1"]);
     }
 
     #[test]
