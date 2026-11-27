@@ -30,7 +30,8 @@ export type Item =
   | { kind: "turn"; key: string; row: Extract<Row, { kind: "turn" }> }
   | { kind: "interrupted"; key: string; row: Extract<Row, { kind: "interrupted" }>; attached: boolean }
   | { kind: "notice"; key: string; row: Extract<Row, { kind: "notice" }> }
-  | { kind: "plain"; key: string; row: Extract<Row, { kind: "plain" }> };
+  | { kind: "plain"; key: string; row: Extract<Row, { kind: "plain" }> }
+  | { kind: "form"; key: string; row: Extract<Row, { kind: "form" }> };
 
 /** Catégories regroupables, dans l'ordre où le TUI les nomme. */
 type Cat = "search" | "read" | "bash" | "fetch" | "web" | "list";
@@ -211,6 +212,12 @@ export class ItemCache {
           break;
         case "plain":
           keep({ kind: "plain", key: v + r.id, row: r }, (o) => o.row === r);
+          i++;
+          break;
+        case "form":
+          // J19 : encart du formulaire, dans les deux vues (clé sans préfixe
+          // de vue : ses brouillons sont dans le magasin, pas dans la ligne).
+          keep({ kind: "form", key: v + r.id, row: r }, (o) => o.row === r);
           i++;
           break;
       }

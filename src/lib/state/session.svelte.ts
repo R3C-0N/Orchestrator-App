@@ -25,6 +25,7 @@ import type { QuestionItem } from "../core/bindings/QuestionItem";
 import type { ResultPart } from "../core/bindings/ResultPart";
 import type { SessionState } from "../core/bindings/SessionState";
 import type { UserOrigin } from "../core/bindings/UserOrigin";
+import { FormsStore } from "./forms.svelte";
 import { IMPROVE_TURN_END, IMPROVE_UNMERGED, improvePromptLine, isImproveNotice } from "./improve";
 import { forgetRemote, migrateRemote, rememberRemote, remoteEntry, type BridgeView } from "./remoteControl";
 
@@ -71,6 +72,12 @@ export type InterruptedRow = { kind: "interrupted"; id: string; text: string };
  * le reste du fil.
  */
 export type PlainTextRow = { kind: "plain"; id: string; text: string };
+/**
+ * J19 : encart d'un formulaire dynamique (décision 27). Fil principal : il
+ * remplace la ligne de l'appel `formulaire_ouvrir` (même `id`) ; sous-agent :
+ * ajouté à la suite du fil à l'ouverture.
+ */
+export type FormRow = { kind: "form"; id: string; formId: string; toolUseId: string | null; thread: string };
 
 export type Row =
   | UserRow
@@ -81,7 +88,8 @@ export type Row =
   | TurnResultRow
   | NoticeRow
   | InterruptedRow
-  | PlainTextRow;
+  | PlainTextRow
+  | FormRow;
 
 /** `id` : unique dans la session (clé d'affichage), `seq` : événement source ou -1. */
 export type Notice = { id: number; level: NoticeLevel; code: string; message: string; seq: number; detail?: unknown };
@@ -238,6 +246,8 @@ export class SessionStore {
   threadsRev = $state(0);
   /** Notices Info (auto-allow…) : hors du fil, gardées pour les diagnostics. */
   readonly infos: Notice[] = [];
+  /** J19 : formulaires dynamiques de la session (encarts, rappel, agents en attente). */
+  readonly forms = new FormsStore();
   /** `tool_use_id` → index dans `rows` (outil ou appel Agent). */
   readonly byToolUse = new Map<string, number>();
 
@@ -642,9 +652,39 @@ export class SessionStore {
         };
         this.#syncRemote();
         break;
+      case "form_opened": {
+        const f = this.forms.apply(ev, ev.t);
+        if (!f) break;
+        // Fil principal : l'encart prend la place de l'appel `formulaire_ouvrir`.
+        const i = f.toolUseId === null ? undefined : this.byToolUse.get(f.toolUseId);
+        const prev = i === undefined ? undefined : this.#current()[i];
+        if (f.thread === "main" && i !== undefined && prev?.kind === "tool" && prev.toolUseId === f.toolUseId) {
+          this.#replace(i, { kind: "form", id: prev.id, formId: f.id, toolUseId: f.toolUseId, thread: f.thread });
+        } else {
+          const at = this.#append({ kind: "form", id: this.#id("f", ev.seq), formId: f.id, toolUseId: f.toolUseId, thread: f.thread });
+          if (f.thread === "main" && f.toolUseId !== null && i === undefined) this.byToolUse.set(f.toolUseId, at);
+        }
+        break;
+      }
+      case "form_changed":
+      case "form_message":
+      case "form_delivered":
+      case "form_call":
+        this.forms.apply(ev, ev.t);
+        break;
       case "rate_limit":
       case "stderr":
         break;
+      default: {
+        // J19 (étape B, contrat en cours) : `form_requeued`, messages remis à
+        // un appel que le CLI a annulé dans la même fenêtre : ils repassent
+        // « non remis ». Lu sans le type tant que les bindings n'ont pas
+        // été régénérés.
+        const x = ev as { kind: string; form_id?: unknown; mids?: unknown };
+        if (x.kind === "form_requeued" && typeof x.form_id === "string" && Array.isArray(x.mids))
+          this.forms.get(x.form_id)?.delivered(x.mids.filter((m): m is string => typeof m === "string"), false);
+        break;
+      }
       case "exited":
         this.#closeLive();
         this.status = "Exited";

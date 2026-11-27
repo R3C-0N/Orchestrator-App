@@ -46,6 +46,9 @@
   import { onMount, tick } from "svelte";
   import AgentColumn from "./lib/components/agents/AgentColumn.svelte";
   import Conversation from "./lib/components/Conversation.svelte";
+  import FormReminder from "./lib/components/forms/FormReminder.svelte";
+  import { setFormsApi } from "./lib/forms/context";
+  import type { FormReply } from "./lib/forms/model";
   import ImproveControls from "./lib/components/ImproveControls.svelte";
   import RemoteAccess from "./lib/components/RemoteAccess.svelte";
   import { entriesFrom, filterEntries, nameColumn } from "./lib/components/Palette.svelte";
@@ -62,6 +65,7 @@
   // Applique le thème mémorisé dès le démarrage.
   import "./lib/state/theme.svelte";
   import {
+    answerForm,
     answerQuestion,
     describeError,
     getLaunchInfo,
@@ -277,6 +281,8 @@
     setModel(model: string): Promise<string>;
     answer(requestId: string, answers: Record<string, Answer>): Promise<void>;
     skip(requestId: string, reason: SkipReason): Promise<void>;
+    /** J19 : réponse à un formulaire dynamique (décision 27). */
+    answerForm(formId: string, answer: FormReply): Promise<void>;
   };
 
   const tauriBackend: Backend = {
@@ -296,8 +302,14 @@
     skip: async (requestId, reason) => {
       if (session) await skipQuestionCmd(session, requestId, reason);
     },
+    answerForm: async (formId, answer) => {
+      if (!session) throw new Error("session non démarrée");
+      await answerForm(session, formId, answer);
+    },
   };
   let backend: Backend = tauriBackend;
+  // J19 : les encarts de formulaire de la conversation répondent par le backend courant.
+  setFormsApi({ answer: (formId, answer) => backend.answerForm(formId, answer) });
 
   // --- Raccourcis (décision 13) ------------------------------------------------
 
@@ -577,6 +589,10 @@
   }
 
   function onWindowKey(e: KeyboardEvent) {
+    // J19 : touches d'un encart de formulaire ou de son agrandissement : à eux
+    // (chiffres, flèches, saisie), sans raccourci de l'app ni saut vers la saisie.
+    if (!e.ctrlKey && !e.altKey && !e.metaKey && e.target instanceof Element && e.target.closest("[data-form-encart], [data-testid='form-overlay']"))
+      return;
     // J16 : confirmation de fermeture affichée : Échap vaut « Continuer »,
     // jamais une interruption de la session.
     if (tabKind === "improve" && confirmKey(e.key, closeConfirm) === "continue") {
@@ -836,6 +852,7 @@
         },
         answer: async (requestId, answers) => m.answerQuestion(requestId, answers),
         skip: async (requestId, reason) => m.skipQuestion(requestId, reason),
+        answerForm: async (formId, answer) => m.answerForm(formId, answer),
       },
     };
   }
@@ -864,6 +881,9 @@
       ),
       skip: (id, reason) => (
         mockCalls.push({ cmd: "skip_question", args: { request_id: id, reason } }), mb.backend.skip(id, reason)
+      ),
+      answerForm: (id, answer) => (
+        mockCalls.push({ cmd: "answer_form", args: { form_id: id, answer } }), mb.backend.answerForm(id, answer)
       ),
     };
     if (attached) mock.attach(mb.filter);
@@ -1399,6 +1419,8 @@
       setModel: refused,
       answer: refused,
       skip: refused,
+      // Pas de formulaire dans la session d'amélioration (décision 27, choix 9).
+      answerForm: refused,
     };
   }
 
@@ -2689,6 +2711,10 @@
                 prompt?.focus();
               }}
             />
+          {/if}
+          {#if tabKind === "conversation"}
+            <!-- J19 : formulaires qui attendent une réponse, rappelés au-dessus de la saisie. -->
+            <FormReminder forms={store.forms.open} agents={store.agents} onreveal={(id) => conversation?.revealForm(id)} />
           {/if}
           <Prompt
             bind:this={prompt}

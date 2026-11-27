@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="fr" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; script-src 'sha256-rfyiUjNy3DoCRFLz0IWJmSIfBXpRwZoqLEkE/XT3RCg='; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>visuel</title>
+<style>
+html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+#root { display: flow-root; }
+</style>
+<style id="kit"></style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><marker id="fd-fleche" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z"/></marker></defs></svg>
+<div id="root"></div>
+<script>
+(() => {
+  "use strict";
+  // Visuel d'un formulaire (J19, décision 27 choix 5) : HTML de l'agent,
+  // reçu de l'encart par postMessage. Seul ce script s'exécute (CSP).
+  const root = document.getElementById("root");
+  const kit = document.getElementById("kit");
+  const up = window.parent;
+  let html = "";
+  let slow = false;
+  let lastH = -1;
+  const post = (m) => up.postMessage(Object.assign({ src: "orch-visual", v: 1 }, m), "*");
+  const scale = (v, k) =>
+    String(v).replace(/(-?\d*\.?\d+)(ms|s|min|h)?(?=\s*(;|$))/g, (_m, n, u) => Number(n) * k + (u || "s"));
+  const animations = () => (typeof document.getAnimations === "function" ? document.getAnimations() : []);
+  const smil = () => root.querySelectorAll("animate, animateTransform, animateMotion, set");
+  function report() {
+    const h = Math.ceil(root.getBoundingClientRect().height);
+    if (h !== lastH) {
+      lastH = h;
+      post({ type: "height", h });
+    }
+  }
+  // Éléments qui chargeraient ou navigueraient hors de la CSP (une balise
+  // `meta refresh` agit dès son insertion) : retirés dans un fragment inerte.
+  const DROP = "script, meta, base, link, iframe, frame, frameset, object, embed, portal";
+  function render() {
+    const t = document.createElement("template");
+    t.innerHTML = html;
+    t.content.querySelectorAll(DROP).forEach((n) => n.remove());
+    root.replaceChildren(t.content);
+    if (slow)
+      smil().forEach((a) => {
+        for (const at of ["dur", "begin"]) {
+          const v = a.getAttribute(at);
+          if (v && /\d/.test(v) && !/[a-z]+\./i.test(v)) a.setAttribute(at, scale(v, 4));
+        }
+      });
+    root.querySelectorAll("svg").forEach((s) => {
+      try {
+        s.setCurrentTime(0);
+      } catch (_e) {}
+    });
+    animations().forEach((a) => {
+      a.playbackRate = slow ? 0.25 : 1;
+      a.currentTime = 0;
+      a.play();
+    });
+    post({ type: "anim", on: animations().length > 0 || smil().length > 0 });
+    report();
+  }
+  // Aucun lien ne fait naviguer l'iframe (ni le parent, déjà interdit par le sandbox).
+  document.addEventListener("click", (e) => {
+    if (e.target instanceof Element && e.target.closest("a, area")) e.preventDefault();
+  }, true);
+  window.addEventListener("message", (e) => {
+    if (e.source !== up) return;
+    const d = e.data;
+    if (!d || typeof d !== "object" || d.src !== "orch-form" || d.v !== 1) return;
+    if (d.type === "render" && typeof d.html === "string") {
+      if (typeof d.css === "string") kit.textContent = d.css;
+      document.documentElement.dataset.theme = d.theme === "light" ? "light" : "dark";
+      const z = Number(d.zoom);
+      root.style.zoom = Number.isFinite(z) && z >= 0.25 && z <= 4 ? String(z) : "";
+      html = d.html;
+      slow = d.slow === true;
+      render();
+    } else if (d.type === "replay") {
+      slow = d.slow === true;
+      render();
+    }
+  });
+  new ResizeObserver(report).observe(root);
+  post({ type: "ready" });
+})();
+</script>
+</body>
+</html>

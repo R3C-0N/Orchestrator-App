@@ -64,7 +64,8 @@
   const anyLive = $derived(agents.some(isLive));
   // `seconds.now` abonne à l'horloge ; `Date.now()` seul ne relance rien.
   const now = $derived(anyLive ? seconds.now : Date.now());
-  const waiting = $derived(waitingIds(store.questions));
+  // J19 : un sous-agent qui attend dans `formulaire_attendre` est « en attente » comme pour une question.
+  const waiting = $derived(waitingIds([...store.questions, ...store.forms.waitingThreads]));
   const groups = $derived(groupAgents(agents, waiting));
   // « Terminés » : le plus récent en haut, comme la maquette.
   const over = $derived(groups.over.slice().reverse());

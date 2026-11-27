@@ -32,6 +32,10 @@ import type { RestartState } from "./bindings/RestartState";
 import type { RepoStatus } from "./bindings/RepoStatus";
 import type { SessionResync } from "./bindings/SessionResync";
 import type { UiInfo } from "./bindings/UiInfo";
+import type { FormMessageView } from "./bindings/FormMessageView";
+import type { FormQuestion } from "./bindings/FormQuestion";
+import { FORM_OPEN_TOOL, FORM_TOOL_PREFIX, answersFrom, messageFor, type FormReply } from "../forms/model";
+import { DEMO_ADDED, MOCK_FORM_SCENARIOS, demoQuestions, demoUpdate, evilQuestions, type MockFormScenario } from "./mockForms";
 
 const SESSION = "mock-1";
 
@@ -321,6 +325,10 @@ export type MockOptions = {
   rc?: MockRcScenario | null;
   /** J18 : délai (ms) de la réponse à `remote_control` (`rcMs=`) ; `slow` : 6000 par défaut, sinon 60. */
   rcMs?: number;
+  /** J19 : formulaire ouvert au démarrage (`?form=`, `MockFormScenario`). */
+  form?: MockFormScenario | null;
+  /** J19 : délai (ms) des remises et accusés simulés (`formMs=`, 300 par défaut). */
+  formMs?: number;
 };
 
 /** Faux cœur : même forme d'API que `client.ts` côté événements. */
@@ -358,6 +366,8 @@ export class MockCore {
       seed: opts.seed ?? 15,
       rc,
       rcMs: opts.rcMs ?? (rc === "slow" ? 6000 : 60),
+      form: opts.form ?? null,
+      formMs: opts.formMs ?? 300,
     };
     this.#r = rng(this.opts.seed + 1);
   }
@@ -405,6 +415,7 @@ export class MockCore {
       for (let i = 0; i < events.length; i += 256) onEvents(events.slice(i, i + 256));
     }
     onEvents([f.make({ kind: "status", state: "Idle" })]);
+    if (this.opts.form) this.formScenario(this.opts.form);
   }
 
   /**
@@ -672,6 +683,226 @@ export class MockCore {
     this.streamReply(replyChars);
   }
 
+  // --- J19 : formulaires dynamiques (décision 27) ------------------------------
+  //
+  // Imite le cœur (étape A, `state/forms.rs`) : `formulaire_ouvrir` dans le
+  // fil de l'agent, `form_opened`, puis à chaque réponse `form_message` (texte
+  // fabriqué par `messageFor`, comme le cœur). Remise hybride : un
+  // sous-agent attend dans `formulaire_attendre` (`form_call` `waiting`),
+  // reçoit les messages (`tool_result`, `form_delivered`, `answered`) et
+  // rappelle l'outil ; le fil principal ne bloque pas (remise simulée tout
+  // de suite, l'envoi au repos est l'étape B). Puis accusé de lecture
+  // (`form_changed.acks`).
+
+  #forms = new Map<
+    string,
+    { thread: string; questions: FormQuestion[]; messages: FormMessageView[]; waitCall: string | null; live: boolean }
+  >();
+  #formN = 0;
+  #formMid = 0;
+  #formCallN = 0;
+
+  /** Lance un scénario de `?form=` (aussi appelé par les e2e) ; rend les ids ouverts. */
+  formScenario(sc: MockFormScenario): string[] {
+    const origin = typeof location !== "undefined" ? location.origin : "http://localhost";
+    switch (sc) {
+      case "main":
+        return [this.formOpen("Interface de l'encart", demoQuestions())];
+      case "live": {
+        const id = this.formOpen("Interface de l'encart", demoQuestions(), "main", true);
+        setTimeout(() => this.formUpdate(id), 4000);
+        return [id];
+      }
+      case "agent":
+        return [this.formOpen("Choix d'un sous-agent", demoQuestions(), this.formAgent())];
+      case "cancel": {
+        const id = this.formOpen("Choix d'un sous-agent", demoQuestions(), this.formAgent());
+        setTimeout(() => this.formCancel(id), this.opts.formMs * 10);
+        return [id];
+      }
+      case "evil":
+        return [this.formOpen("Isolation", evilQuestions(origin))];
+      case "both":
+        return [
+          this.formOpen("Interface de l'encart", demoQuestions()),
+          this.formOpen("Choix d'un sous-agent", demoQuestions(), this.formAgent()),
+        ];
+    }
+  }
+
+  /** Sous-agent d'avant-plan (appel `Agent`, `agent` `Running`) ; rend son `tool_use_id`. */
+  formAgent(description = "Choisir la forme de l'encart"): string {
+    const n = ++this.#formN;
+    const id = `toolu_mock_formagent_${n}`;
+    this.#emit({
+      kind: "block_done",
+      thread: "main",
+      msg: `msg_formagent_${n}`,
+      index: 0,
+      block: {
+        type: "ToolUse",
+        tool_use_id: id,
+        name: "Agent",
+        input: { description, subagent_type: "general-purpose", prompt: description },
+      },
+    });
+    this.#emit({
+      kind: "agent",
+      tool_use_id: id,
+      task_id: `task_${n}`,
+      agent_type: "general-purpose",
+      color: "green",
+      description,
+      status: "Running",
+      background: false,
+      started_at: Date.now(),
+      ended_at: null,
+      last_tool: FORM_OPEN_TOOL,
+      tokens: null,
+      tool_uses: 1,
+      summary: null,
+    });
+    return id;
+  }
+
+  /** `formulaire_ouvrir` dans le fil `thread` ; rend l'id du formulaire (`f1`…). */
+  formOpen(titre: string, questions: FormQuestion[], thread = "main", live = false): string {
+    const id = `f${this.#forms.size + 1}`;
+    const n = ++this.#formN;
+    const toolUseId = `toolu_mock_form_${n}`;
+    const msg = `msg_form_${n}`;
+    this.#emit({ kind: "block_start", thread, msg, index: 0, block: { type: "ToolUse", tool_use_id: toolUseId, name: FORM_OPEN_TOOL } });
+    this.#emit({
+      kind: "block_done",
+      thread,
+      msg,
+      index: 0,
+      block: { type: "ToolUse", tool_use_id: toolUseId, name: FORM_OPEN_TOOL, input: { titre, questions } as never },
+    });
+    this.#forms.set(id, { thread, questions: structuredClone(questions), messages: [], waitCall: null, live });
+    this.#emit({ kind: "form_opened", form: { id, titre, thread, tool_use_id: toolUseId, opened_at: Date.now(), questions } });
+    const text =
+      thread === "main" ? `Formulaire ${id} ouvert. Les réponses arriveront plus tard comme message utilisateur.` : `Formulaire ${id} ouvert.`;
+    this.#emit({ kind: "tool_result", thread, tool_use_id: toolUseId, content: [{ type: "Text", text }], is_error: false, meta: null });
+    if (thread !== "main") this.#formWait(id);
+    return id;
+  }
+
+  /** Comme la commande `answer_form` : message fabriqué, remis puis accusé après `formMs`. */
+  answerForm(formId: string, answer: FormReply): void {
+    const f = this.#forms.get(formId);
+    if (!f) throw { kind: "unknown_form", message: formId };
+    let built;
+    try {
+      built = messageFor(f.questions, answersFrom(f.questions, f.messages), answer);
+    } catch (e) {
+      throw { kind: "invalid_argument", message: e instanceof Error ? e.message : String(e) };
+    }
+    const mid = `m${++this.#formMid}`;
+    const m: FormMessageView = { mid, q: built.q, tag: built.tag, text: `${built.text} ·m:${mid}`, at: Date.now(), delivered: false };
+    f.messages.push(m);
+    this.#emit({ kind: "form_message", form_id: formId, message: { ...m } });
+    setTimeout(() => this.#formDeliver(formId), this.opts.formMs);
+  }
+
+  /** Mise à jour en direct : `disposition` passe à la version suivante (option D), une question et une note s'ajoutent. */
+  formUpdate(formId = "f1"): void {
+    const f = this.#forms.get(formId);
+    if (!f) return;
+    const q = f.questions.find((x) => x.id === "disposition");
+    const changed = q ? [demoUpdate(q)] : [];
+    if (!f.questions.some((x) => x.id === DEMO_ADDED.id)) changed.push(DEMO_ADDED);
+    f.questions = [...f.questions.filter((x) => !changed.some((c) => c.id === x.id)), ...changed];
+    this.#emit({
+      kind: "form_changed",
+      form_id: formId,
+      questions: changed,
+      removed: [],
+      acks: [],
+      notes: [{ texte: "J'ai ajouté une option D et une question sur le thème." }],
+    });
+  }
+
+  /** Arrêt du sous-agent pendant son attente (`notifications/cancelled`, `t21`). */
+  formCancel(formId = "f1"): void {
+    const f = this.#forms.get(formId);
+    if (!f || !f.waitCall) return;
+    const call = f.waitCall;
+    f.waitCall = null;
+    this.#emit({ kind: "form_call", form_id: formId, tool_use_id: call, thread: f.thread, state: "cancelled" });
+    this.#emit({
+      kind: "tool_result",
+      thread: f.thread,
+      tool_use_id: call,
+      content: [{ type: "Text", text: "[Request interrupted by user for tool use]" }],
+      is_error: true,
+      meta: null,
+    });
+  }
+
+  #formWait(formId: string): void {
+    const f = this.#forms.get(formId);
+    if (!f) return;
+    const call = `toolu_mock_formwait_${++this.#formCallN}`;
+    f.waitCall = call;
+    this.#emit({
+      kind: "block_done",
+      thread: f.thread,
+      msg: `msg_formwait_${this.#formCallN}`,
+      index: 0,
+      block: { type: "ToolUse", tool_use_id: call, name: `${FORM_TOOL_PREFIX}attendre`, input: { id: formId } },
+    });
+    this.#emit({ kind: "form_call", form_id: formId, tool_use_id: call, thread: f.thread, state: "waiting" });
+  }
+
+  #formDeliver(formId: string): void {
+    const f = this.#forms.get(formId);
+    if (!f) return;
+    const pending = f.messages.filter((m) => !m.delivered);
+    // Sous-agent : la file attend son prochain `formulaire_attendre`.
+    if (!pending.length || (f.thread !== "main" && !f.waitCall)) return;
+    for (const m of pending) m.delivered = true;
+    this.#emit({ kind: "form_delivered", form_id: formId, mids: pending.map((m) => m.mid) });
+    if (f.thread !== "main" && f.waitCall) {
+      const call = f.waitCall;
+      f.waitCall = null;
+      this.#emit({
+        kind: "tool_result",
+        thread: f.thread,
+        tool_use_id: call,
+        content: [{ type: "Text", text: pending.map((m) => m.text).join("\n") }],
+        is_error: false,
+        meta: null,
+      });
+      this.#emit({ kind: "form_call", form_id: formId, tool_use_id: call, thread: f.thread, state: "answered" });
+    }
+    setTimeout(() => {
+      const acks = pending.map((m) => ({ mid: m.mid, texte: this.#ackText(m) }));
+      // `live` : une demande sur `disposition` la fait reposer avec une option D.
+      const asked = f.live && pending.some((m) => m.tag === "DEMANDE" && m.q === "disposition");
+      const q = f.questions.find((x) => x.id === "disposition");
+      const questions = asked && q ? [demoUpdate(q)] : [];
+      if (questions.length) f.questions = f.questions.map((x) => (x.id === "disposition" ? questions[0] : x));
+      this.#emit({ kind: "form_changed", form_id: formId, questions, removed: [], acks, notes: [] });
+      if (f.thread !== "main" && !pending.some((m) => m.tag === "FIN")) this.#formWait(formId);
+    }, this.opts.formMs);
+  }
+
+  #ackText(m: FormMessageView): string {
+    switch (m.tag) {
+      case "DEMANDE":
+        return "Bonne question : j'ajoute une option D pour y répondre.";
+      case "AUCUNE":
+        return "D'accord, je prépare d'autres options.";
+      case "FIN":
+        return "Synthèse reçue ; je consigne les décisions dans la spec.";
+      case "NOTE":
+        return "Noté.";
+      default:
+        return `Noté : ${m.text.replace(/^\[[^\]]+\]\s*\S+(?: \(v\d+\))? : /, "").replace(/ ·m:\S+$/, "")}.`;
+    }
+  }
+
   /** Comme la commande `open_url` : journalisée, n'ouvre rien ; seules les adresses `https://claude.ai/` passent. */
   openUrl(url: string): Promise<void> {
     this.openedUrls.push(url);
@@ -756,6 +987,8 @@ export function mockOptionsFromUrl(search: string): (MockOptions & { name: strin
   };
   const rc = p.get("rc");
   const scenarios: readonly string[] = ["ok", "refuse", "unavailable", "slow", "failed", "drop", "mobile", "badurl"];
+  // J19 : `form=main|agent|live|cancel|evil|both`, `formMs=<ms>`.
+  const form = p.get("form");
   return {
     name: name || "long",
     rows: num("rows") ?? (name === "demo" ? 60 : 3000),
@@ -763,6 +996,8 @@ export function mockOptionsFromUrl(search: string): (MockOptions & { name: strin
     seed: num("seed"),
     rc: rc !== null && scenarios.includes(rc) ? (rc as MockRcScenario) : null,
     rcMs: num("rcMs"),
+    form: form !== null && (MOCK_FORM_SCENARIOS as readonly string[]).includes(form) ? (form as MockFormScenario) : null,
+    formMs: num("formMs"),
   };
 }
 

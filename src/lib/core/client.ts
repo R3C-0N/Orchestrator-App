@@ -11,6 +11,8 @@ import type { CoreEvent } from "./bindings/CoreEvent";
 import type { CoreUpdateStatus } from "./bindings/CoreUpdateStatus";
 import type { Diagnostics } from "./bindings/Diagnostics";
 import type { ExitInfo } from "./bindings/ExitInfo";
+import type { FormAnswer } from "./bindings/FormAnswer";
+import type { FormReply } from "../forms/model";
 import type { HistoryLoaded } from "./bindings/HistoryLoaded";
 import type { ImproveStatus } from "./bindings/ImproveStatus";
 import type { ImproveWaiting } from "./bindings/ImproveWaiting";
@@ -36,6 +38,7 @@ export type {
   CoreUpdateStatus,
   Diagnostics,
   ExitInfo,
+  FormAnswer,
   HistoryLoaded,
   ImproveStatus,
   ImproveWaiting,
@@ -109,6 +112,17 @@ export const answerQuestion = (
 
 export const skipQuestion = (session: SessionKey, request_id: string, reason: SkipReason) =>
   invoke<void>("skip_question", { session, request_id, reason });
+
+/**
+ * J19 : réponse de l'utilisateur à un formulaire dynamique (décision 27),
+ * avec la version de la question affichée. Le message fabriqué par le cœur
+ * revient par `form_message`. **Commande de l'étape B** (`form_answer`,
+ * nom pris du contrat en cours, permission `allow-form-answer`) : tant
+ * qu'elle n'est pas branchée, Tauri refuse l'appel et l'encart affiche
+ * l'erreur.
+ */
+export const answerForm = (session: SessionKey, form_id: string, answer: FormReply) =>
+  invoke<void>("form_answer", { session, form_id, answer });
 
 export const listSessions = (cwd: string) => invoke<SessionSummary[]>("list_sessions", { cwd });
 

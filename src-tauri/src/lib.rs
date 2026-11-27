@@ -69,6 +69,7 @@ pub fn run() {
         .manage(state)
         .manage(ui)
         .manage(selfupdate::SelfUpdate::default())
+        .register_uri_scheme_protocol(ui::visual::SCHEME, ui::visual::handler)
         .setup(|app| {
             // Clone de l'app en tâche de fond, cycle d'amélioration géré.
             self_update::setup(app.handle());

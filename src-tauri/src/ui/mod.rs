@@ -23,6 +23,7 @@
 
 pub mod assets;
 pub mod store;
+pub mod visual;
 pub mod watchdog;
 
 use std::path::{Path, PathBuf};

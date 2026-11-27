@@ -25,6 +25,7 @@
   import AgentFinished from "./rows/AgentFinished.svelte";
   import AgentLaunch from "./rows/AgentLaunch.svelte";
   import AssistantText from "./rows/AssistantText.svelte";
+  import FormEncart from "./forms/FormEncart.svelte";
   import Interrupted from "./rows/Interrupted.svelte";
   import PlainRow from "./rows/PlainRow.svelte";
   import ToolCall from "./rows/ToolCall.svelte";
@@ -168,6 +169,32 @@
 
   export function handle() {
     return list;
+  }
+
+  /**
+   * J19 : amène l'encart du formulaire `formId` en haut de la vue (rappel
+   * au-dessus de la saisie) et lui donne le focus. Faux s'il n'est pas dans
+   * le fil.
+   */
+  export function revealForm(formId: string): boolean {
+    const j = items.findIndex((it) => it.kind === "form" && it.row.formId === formId);
+    const el = root?.querySelector<HTMLElement>(".vlist");
+    if (j < 0 || !list || !el) return false;
+    sticky = false;
+    markIntent(400);
+    el.scrollTop = list.getItemOffset(j);
+    // Ligne montée à l'image suivante : alignement fin, puis focus.
+    requestAnimationFrame(() => {
+      const enc = root?.querySelector<HTMLElement>(`[data-form-encart="${CSS.escape(formId)}"]`);
+      if (!enc) return;
+      const d = enc.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      if (Math.abs(d) > 0.5) {
+        markIntent(200);
+        el.scrollTop += d;
+      }
+      enc.focus({ preventScroll: true });
+    });
+    return true;
   }
 
   /** Nombre de lignes affichées (après regroupement). */
@@ -414,6 +441,11 @@
               <TurnResult row={item.row} />
             {:else if item.kind === "interrupted"}
               <Interrupted row={item.row} />
+            {:else if item.kind === "form"}
+              {@const entry = store.forms.get(item.row.formId)}
+              {#if entry}
+                <FormEncart {entry} agent={store.agents.find((a) => a.tool_use_id === item.row.thread) ?? null} />
+              {/if}
             {:else}
               <PlainRow row={item.row} />
             {/if}
