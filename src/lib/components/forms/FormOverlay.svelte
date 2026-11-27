@@ -18,11 +18,51 @@
   let pile: HTMLElement | undefined = $state();
   let holding = false;
 
-  /** Rendu dans `<body>` : ni transformée ni rognée par la liste. */
+  /**
+   * Rendu dans `<body>` : ni transformée ni rognée par la liste. Dialogue
+   * modal (`aria-modal`) : le focus y entre, n'en sort pas (Tab, Maj+Tab,
+   * clic ailleurs) et revient à l'élément d'origine à la fermeture.
+   */
   function portal(el: HTMLElement) {
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     document.body.appendChild(el);
     el.querySelector<HTMLElement>("[data-autofocus]")?.focus();
-    return () => el.remove();
+    const keep = (e: FocusEvent) => {
+      if (e.target instanceof Node && !el.contains(e.target)) (focusables(el)[0] ?? el).focus();
+    };
+    document.addEventListener("focusin", keep);
+    return () => {
+      document.removeEventListener("focusin", keep);
+      el.remove();
+      if (before?.isConnected) before.focus();
+    };
+  }
+
+  /** Éléments atteignables au clavier dans l'agrandissement (iframes exclues : `tabindex="-1"`). */
+  function focusables(root: HTMLElement): HTMLElement[] {
+    const sel = 'button:not([disabled]), select:not([disabled]), input:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+    return [...root.querySelectorAll<HTMLElement>(sel)].filter((x) => x.getClientRects().length > 0);
+  }
+
+  /** Tab et Maj+Tab bouclent dans le dialogue. */
+  function trap(e: KeyboardEvent) {
+    const root = e.currentTarget as HTMLElement;
+    const all = focusables(root);
+    if (!all.length) {
+      e.preventDefault();
+      return;
+    }
+    const first = all[0];
+    const last = all[all.length - 1];
+    const at = document.activeElement;
+    const inside = at instanceof Node && root.contains(at) && at !== root;
+    if (e.shiftKey && (!inside || at === first)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (!inside || at === last)) {
+      e.preventDefault();
+      first.focus();
+    }
   }
 
   const close = () => (entry.overlay = null);
@@ -48,7 +88,8 @@
   function onkeydown(e: KeyboardEvent) {
     // L'agrandissement garde ses touches (Échap ne va pas à l'app).
     e.stopPropagation();
-    if (e.key === "Escape") {
+    if (e.key === "Tab") trap(e);
+    else if (e.key === "Escape") {
       e.preventDefault();
       close();
     } else if (c && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !(e.target instanceof Element && e.target.closest("select, input"))) {

@@ -67,6 +67,9 @@
     return items.sort((a, b) => a.at - b.at);
   });
 
+  /** Clé de la hauteur mémorisée d'un visuel (question, version, emplacement). */
+  const hkey = (q: FormQuestion, slot: string) => `${q.id}:v${versionOf(q)}:${slot}`;
+
   const finMessages = $derived(entry.messages.filter((m) => m.tag === "FIN"));
 
   // --- Envoi --------------------------------------------------------------------
@@ -89,7 +92,11 @@
     try {
       await api.answer(entry.id, a);
     } catch (err) {
-      entry.status = { kind: "err", q: qid, text: `Envoi impossible : ${describe(err)}`, since: Date.now() };
+      const why = describe(err);
+      // Réponse faite sur une version remplacée (contrat du cœur) : la
+      // nouvelle version s'affiche à la place de l'ancienne gardée à l'écran.
+      if (qid && /réponse à redonner/.test(why)) entry.versionRefused(qid, why);
+      else entry.status = { kind: "err", q: qid, text: `Envoi impossible : ${why}`, since: Date.now() };
       return false;
     }
     const mine = entry.messages.slice(before).find((m) => m.q === qid);
@@ -418,7 +425,7 @@
 
       {#if kindOf(q) === "unique" || kindOf(q) === "multiple"}
         {#if q.visuel}
-          <div class="qvisual"><VisualFrame html={q.visuel} label={`Visuel : ${q.titre}`} slow={st.slow.q} replay={st.replay.q ?? 0} /></div>
+          <div class="qvisual"><VisualFrame html={q.visuel} label={`Visuel : ${q.titre}`} slow={st.slow.q} replay={st.replay.q ?? 0} heights={entry.frameHeights} heightKey={hkey(q, "q")} /></div>
         {/if}
         <div class="opts">
           {#each q.options as o, i (o.cle)}
@@ -432,6 +439,8 @@
                     slow={st.slow[o.cle] ?? false}
                     replay={st.replay[o.cle] ?? 0}
                     minHeight={120}
+                    heights={entry.frameHeights}
+                    heightKey={hkey(q, o.cle)}
                     onanim={(on) => (animated = { ...animated, [o.cle]: on })}
                   />
                 </div>
@@ -508,7 +517,7 @@
                   {#if o.points.length}<ul>{#each o.points as p}<li>{p}</li>{/each}</ul>{/if}
                 </div>
                 {#if o.visuel}
-                  <div class="mini"><VisualFrame html={o.visuel} label={`Option ${c}`} zoom={0.55} slow={st.slow[c] ?? false} replay={st.replay[c] ?? 0} /></div>
+                  <div class="mini"><VisualFrame html={o.visuel} label={`Option ${c}`} zoom={0.55} slow={st.slow[c] ?? false} replay={st.replay[c] ?? 0} heights={entry.frameHeights} heightKey={hkey(q, `mini:${c}`)} /></div>
                 {:else}<span></span>{/if}
                 <div class="arrows">
                   <button data-testid="form-up" title="Monter" disabled={i === 0} onclick={() => move(i, i - 1)}>↑</button>
@@ -527,7 +536,7 @@
         {@const sc = FormEntry.scale(q)}
         <div class="scale">
           {#if q.visuel}
-            <VisualFrame html={withValue(q.visuel, st.valeur)} label={`Visuel : ${q.titre}`} slow={st.slow.q ?? false} replay={st.replay.q ?? 0} minHeight={80} />
+            <VisualFrame html={withValue(q.visuel, st.valeur)} label={`Visuel : ${q.titre}`} slow={st.slow.q ?? false} replay={st.replay.q ?? 0} minHeight={80} heights={entry.frameHeights} heightKey={hkey(q, "q")} />
           {/if}
           <div class="control">
             <div class="value"><span data-testid="form-scale-value">{st.valeur}</span> {q.echelle?.unite ?? ""}</div>

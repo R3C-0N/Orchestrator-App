@@ -29,7 +29,7 @@ import {
   withValue,
   type FormReply,
 } from "../../src/lib/forms/model";
-import { FormsStore, initialState } from "../../src/lib/state/forms.svelte";
+import { FormEntry, FormsStore, initialState } from "../../src/lib/state/forms.svelte";
 import { SessionStore } from "../../src/lib/state/session.svelte";
 import type { CoreEvent } from "../../src/lib/core/bindings/CoreEvent";
 
@@ -146,6 +146,37 @@ describe("réponses relues dans les messages", () => {
     const q: FormQuestion = { id: "x", titre: "X", type: "multiple", version: 1, options: [opt("A", "Rouge"), opt("B", "Rouge vif")] };
     const m = play([q], [{ mode: "multiple", q: "x", version: 1, cles: ["B", "A"] }]);
     expect(answerFromMessage(q, m[0])?.cles).toEqual(["B", "A"]);
+  });
+
+  it("titres et détails qui contiennent « . Détail : » ou « (au lieu de : » : lecture exacte", () => {
+    const q: FormQuestion = {
+      id: "piege",
+      titre: "Piège",
+      type: "unique",
+      version: 1,
+      options: [opt("A", "Voir. Détail : faux"), opt("B", "Ici (au lieu de : là)"), opt("C", "Simple")],
+    };
+    const m = play(
+      [q],
+      [
+        { mode: "choix", q: "piege", version: 1, cle: "A" },
+        { mode: "choix", q: "piege", version: 1, cle: "B", note: "vrai détail (au lieu de : rien). Détail : encore" },
+        { mode: "choix", q: "piege", version: 1, cle: "C" },
+        { mode: "combinaison", q: "piege", version: 1, cles: ["A", "B"], detail: "x). Détail : y" },
+        { mode: "decide", q: "piege", version: 1 },
+      ],
+    );
+    expect(m[1].text).toBe(
+      "[CHOIX-MODIFIÉ] piege : B (Ici (au lieu de : là)) (au lieu de : A (Voir. Détail : faux)). Détail : vrai détail (au lieu de : rien). Détail : encore ·m:m2",
+    );
+    const seq = m.map((_, i) => answersFrom([q], m.slice(0, i + 1)).get("piege"));
+    expect(seq[0]).toMatchObject({ mode: "choix", cles: ["A"], resume: "A (Voir. Détail : faux)", note: null });
+    expect(seq[1]).toMatchObject({ mode: "choix", cles: ["B"], note: "vrai détail (au lieu de : rien). Détail : encore" });
+    expect(seq[2]).toMatchObject({ mode: "choix", cles: ["C"], note: null });
+    expect(seq[3]).toMatchObject({ mode: "combinaison", cles: ["A", "B"], note: "x). Détail : y" });
+    expect(seq[4]).toMatchObject({ mode: "decide", note: null });
+    // Sans la réponse précédente : la tête se lit toujours avec les titres connus.
+    expect(answerFromMessage(q, m[2])).toMatchObject({ mode: "choix", cles: ["C"], note: null });
   });
 
   it("texte de la bulle sans étiquette ni mid", () => {
@@ -300,6 +331,53 @@ describe("magasin", () => {
     f.etats.barre.drafts.dem = "";
     store.apply({ kind: "form_changed", form_id: "f1", questions: [v3], removed: [], acks: [], notes: [] }, 3);
     expect(f.pendingUpdate).toBe(false);
+    expect(f.shownQuestion?.version).toBe(3);
+  });
+
+  it("mise à jour en direct : sélection, classement et valeur non validés comptent comme saisie", () => {
+    const qs: FormQuestion[] = [
+      CORE_QS[1],
+      CORE_QS[2],
+      { ...CORE_QS[3], echelle: { min: 10, max: 48, unite: "px", defaut: 12 } },
+    ];
+    const bump = (q: FormQuestion): FormQuestion => ({ ...q, version: 2, titre: `${q.titre} v2` });
+    for (const [i, touch] of [
+      (f: FormEntry) => (f.etat(qs[0]).selection = ["A"]),
+      (f: FormEntry) => (f.etat(qs[1]).ordre = ["B", "A"]),
+      (f: FormEntry) => (f.etat(qs[2]).valeur = 30),
+    ].entries()) {
+      const store = new FormsStore();
+      const f = store.apply({ kind: "form_opened", form: { ...view(), questions: qs } }, 1)!;
+      f.goTo(qs[i].id);
+      expect(f.typing(qs[i].id)).toBe(false);
+      touch(f);
+      expect(f.typing(qs[i].id)).toBe(true);
+      store.apply({ kind: "form_changed", form_id: "f1", questions: [bump(qs[i])], removed: [], acks: [], notes: [] }, 2);
+      expect(f.pendingUpdate).toBe(true);
+      expect(f.shownQuestion?.version).toBe(1);
+    }
+  });
+
+  it("réponse refusée pour version, ou question quittée : l'ancienne version n'est plus gardée", () => {
+    const store = new FormsStore();
+    const f = store.apply({ kind: "form_opened", form: view() }, 1)!;
+    const v2 = { ...CORE_QS[0], version: 2, options: [...CORE_QS[0].options, opt("C", "Neutre")] };
+    f.etat(f.question("barre")!).drafts.note = "en cours";
+    store.apply({ kind: "form_changed", form_id: "f1", questions: [v2], removed: [], acks: [], notes: [] }, 2);
+    expect(f.pendingUpdate).toBe(true);
+    f.versionRefused("barre", "question barre modifiée par l'agent (version 2 ; réponse faite sur la version 1) : réponse à redonner");
+    expect(f.pendingUpdate).toBe(false);
+    expect(f.shownQuestion?.version).toBe(2);
+    expect(f.status).toMatchObject({ kind: "err", q: "barre" });
+    expect(f.status?.text).toContain("nouvelle version");
+    expect(f.etats.barre.drafts.note).toBe("en cours");
+    // Quitter la question gardée dans son ancienne version : nouvelle version au retour.
+    const v3 = { ...v2, version: 3 };
+    store.apply({ kind: "form_changed", form_id: "f1", questions: [v3], removed: [], acks: [], notes: [] }, 3);
+    expect(f.shownQuestion?.version).toBe(2);
+    f.goTo("fonctions");
+    expect(f.shown).toEqual({});
+    f.goTo("barre");
     expect(f.shownQuestion?.version).toBe(3);
   });
 

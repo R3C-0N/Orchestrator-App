@@ -215,8 +215,10 @@ export class ItemCache {
           i++;
           break;
         case "form":
-          // J19 : encart du formulaire, dans les deux vues (clé sans préfixe
-          // de vue : ses brouillons sont dans le magasin, pas dans la ligne).
+          // J19 : encart du formulaire, dans les deux vues. Clé préfixée par
+          // la vue (`v:` en vue détaillée) comme les autres items : la
+          // bascule remonte l'encart, sans perte, car ses brouillons et
+          // hauteurs de visuels sont dans le magasin (`FormEntry`).
           keep({ kind: "form", key: v + r.id, row: r }, (o) => o.row === r);
           i++;
           break;

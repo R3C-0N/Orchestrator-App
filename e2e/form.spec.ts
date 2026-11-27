@@ -12,7 +12,7 @@ type Call = { cmd: string; args: { form_id: string; answer: Record<string, unkno
 type W = Window & {
   __orch: {
     calls: Call[];
-    mock: { formUpdate(id?: string): void; formCancel(id?: string): void; formScenario(s: string): string[] };
+    mock: { formUpdate(id?: string, qid?: string): void; formCancel(id?: string): void; formScenario(s: string): string[] };
     store: { forms: { list: { id: string; messages: { text: string }[] }[] } };
   };
 };
@@ -159,6 +159,40 @@ test("mise à jour en direct : la saisie reste, nouvelle version affichée à la
   await expect.poll(() => texts(page).then((t) => t[1])).toBe("[CHOIX] disposition (v2) : D (Encart replié) ·m:m2");
 });
 
+test("mise à jour en direct : une sélection multiple non validée compte comme saisie", async ({ page }) => {
+  await open(page, "main");
+  await page.locator(ENC).focus();
+  await page.keyboard.press("1");
+  await expect(page.locator(Q)).toHaveAttribute("data-q", "fonctions", { timeout: 5000 });
+  await page.locator('[data-testid="form-option"][data-cle="A"] [data-testid="form-toggle"]').click();
+  await expect(page.getByTestId("form-count")).toHaveText("1 retenue.");
+  await page.evaluate(() => (window as unknown as W).__orch.mock.formUpdate("f1", "fonctions"));
+  // Ancienne version gardée avec sa sélection, bandeau proposé.
+  await expect(page.getByTestId("form-update")).toBeVisible();
+  await expect(page.locator(Q)).toHaveAttribute("data-version", "1");
+  await expect(page.getByTestId("form-count")).toHaveText("1 retenue.");
+  await page.getByTestId("form-update-show").click();
+  await expect(page.locator(Q)).toHaveAttribute("data-version", "2");
+});
+
+test("réponse faite sur une version remplacée : refusée, nouvelle version affichée, brouillon gardé", async ({ page }) => {
+  await open(page, "main");
+  await page.getByTestId("form-ask").click();
+  await page.getByTestId("form-panel-text").fill("brouillon en cours");
+  await page.evaluate(() => (window as unknown as W).__orch.mock.formUpdate("f1"));
+  await expect(page.getByTestId("form-update")).toBeVisible();
+  await expect(page.locator(Q)).toHaveAttribute("data-version", "1");
+  // Choix sur la version 1 affichée : le cœur répond « réponse à redonner ».
+  await page.locator('[data-testid="form-option"][data-cle="A"] [data-testid="form-choose"]').click();
+  await expect(page.getByTestId("form-status")).toContainText("voici la nouvelle version");
+  await expect(page.getByTestId("form-status")).toContainText("réponse à redonner");
+  await expect(page.getByTestId("form-update")).toHaveCount(0);
+  await expect(page.locator(Q)).toHaveAttribute("data-version", "2");
+  await expect(page.locator('[data-testid="form-option"]')).toHaveCount(4);
+  await expect(page.getByTestId("form-panel-text")).toHaveValue("brouillon en cours");
+  expect(await texts(page)).toEqual([]);
+});
+
 test("sous-agent : en attente dans la colonne, réponse remise, annulation", async ({ page }) => {
   await open(page, "agent");
   await expect(page.getByTestId("form-call")).toHaveAttribute("data-state", "waiting");
@@ -200,10 +234,23 @@ test("agrandir, comparer en superposition, rejouer et ralenti", async ({ page })
   await expect(page.locator('[data-testid="form-overlay"] .pile')).toHaveAttribute("style", /--x: 30%/);
   const under = await frameOf(page, '[data-testid="form-ov-under"] iframe');
   await expect(under.locator(".maquette")).toBeVisible();
+  // Dialogue modal : Tab et Maj+Tab bouclent sans sortir de l'agrandissement.
+  const inOverlay = () => page.evaluate(() => !!document.activeElement?.closest('[data-testid="form-overlay"]'));
+  await page.getByTestId("form-ov-close").focus();
+  for (let i = 0; i < 20; i++) {
+    await page.keyboard.press("Tab");
+    expect(await inOverlay()).toBe(true);
+  }
+  await page.getByTestId("form-ov-prev").focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(page.getByTestId("form-ov-x")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByTestId("form-ov-prev")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(ov).toHaveCount(0);
-  // Échap a fermé l'agrandissement, pas interrompu la session.
+  // Échap a fermé l'agrandissement, pas interrompu la session ; le focus revient au bouton d'origine.
   await expect(page.locator(ENC)).toBeVisible();
+  await expect(b.getByTestId("form-zoom")).toBeFocused();
 });
 
 test("isolation des visuels : ni IPC, ni réseau, ni navigation du parent", async ({ page }) => {
@@ -246,12 +293,18 @@ test("isolation des visuels : ni IPC, ni réseau, ni navigation du parent", asyn
     } catch (e) {
       out.parentTauri = (e as Error).name;
     }
+    // Refus du réseau attribué à la CSP (et non à une autre cause) : la
+    // violation est signalée au document de l'iframe.
+    const violations: string[] = [];
+    document.addEventListener("securitypolicyviolation", (e) => violations.push(`${e.effectiveDirective} ${e.blockedURI}`));
     try {
       await fetch(`${location.protocol === "blob:" ? new URL(location.href.slice(5)).origin : ""}/evil-fetch`);
       out.fetch = "ok";
     } catch (e) {
       out.fetch = (e as Error).name;
     }
+    await new Promise((r) => setTimeout(r, 200));
+    out.fetchCsp = violations.filter((v) => v.includes("/evil-fetch"));
     try {
       window.top!.location.href = "about:blank#evil";
       out.topNav = "ok";
@@ -269,13 +322,31 @@ test("isolation des visuels : ni IPC, ni réseau, ni navigation du parent", asyn
     parent: "SecurityError",
     parentTauri: "SecurityError",
     fetch: "TypeError",
+    fetchCsp: [expect.stringMatching(/^connect-src \S*\/evil-fetch$/)],
     topNav: "SecurityError",
   });
+  // Gestionnaires `on*` et URL `javascript:` retirés par la coquille (la CSP les bloque déjà).
+  const leftovers = (f: Frame) =>
+    f.evaluate(() =>
+      [...document.querySelectorAll("#root *")]
+        .flatMap((el) => [...el.attributes].map((a) => `${a.name}=${a.value}`))
+        .filter((s) => /^on|script:/i.test(s.replace(/\s/g, ""))),
+    );
+  expect(await leftovers(fa)).toEqual([]);
+  expect(await leftovers(fb)).toEqual([]);
+  await expect(fb.locator("#evil-js")).not.toHaveAttribute("href");
+  await fb.locator("#evil-js").click();
+  await fb.locator("#evil-btn").click();
+  await fb.locator("svg a rect").click({ force: true });
+  // Clic du milieu (`auxclick`) sur un lien : rien ne s'ouvre ni ne navigue.
+  await fb.locator("#evil-link").click({ button: "middle" });
   // Lien vers le parent et `meta refresh` : ni la page ni l'iframe ne naviguent.
   await fb.locator("#evil-link").click();
   await page.waitForTimeout(300);
   expect(page.url()).toContain("form=evil");
   expect(fb.url()).toMatch(/^blob:/);
+  expect(await fb.evaluate(() => (window as unknown as Record<string, unknown>).__evil ?? null)).toBeNull();
+  expect(page.context().pages()).toHaveLength(1);
   // La hauteur demandée (99999) par un script injecté n'est jamais reçue.
   const h = await page.locator('[data-testid="form-option"][data-cle="A"] iframe').evaluate((el) => el.getBoundingClientRect().height);
   expect(h).toBeLessThan(1000);

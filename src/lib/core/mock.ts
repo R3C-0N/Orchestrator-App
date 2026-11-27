@@ -805,11 +805,14 @@ export class MockCore {
     setTimeout(() => this.#formDeliver(formId), this.opts.formMs);
   }
 
-  /** Mise à jour en direct : `disposition` passe à la version suivante (option D), une question et une note s'ajoutent. */
-  formUpdate(formId = "f1"): void {
+  /**
+   * Mise à jour en direct : la question `qid` (`disposition` par défaut)
+   * passe à la version suivante (option D), une question et une note s'ajoutent.
+   */
+  formUpdate(formId = "f1", qid = "disposition"): void {
     const f = this.#forms.get(formId);
     if (!f) return;
-    const q = f.questions.find((x) => x.id === "disposition");
+    const q = f.questions.find((x) => x.id === qid);
     const changed = q ? [demoUpdate(q)] : [];
     if (!f.questions.some((x) => x.id === DEMO_ADDED.id)) changed.push(DEMO_ADDED);
     f.questions = [...f.questions.filter((x) => !changed.some((c) => c.id === x.id)), ...changed];

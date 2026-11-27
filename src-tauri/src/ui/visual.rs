@@ -13,6 +13,13 @@
 //! (rendu, rejouer, ralenti, hauteur) s'exécute. Sa CSP est celle de sa
 //! balise `<meta>`, reprise en en-tête : aucun réseau (`default-src
 //! 'none'`, pas de `connect-src`), images et polices en `data:` seulement.
+//!
+//! Défense en profondeur : Tauri classe `http://orchvis.localhost` comme
+//! origine locale (`Webview::is_local_url`, schéma enregistré par l'app).
+//! L'en-tête ajoute donc `sandbox allow-scripts` (directive valable en
+//! en-tête seulement, ignorée dans une `<meta>`) : même chargée sans
+//! l'attribut `sandbox` de l'iframe, ou ouverte à part, la coquille a une
+//! origine opaque (`Origin: null`, refusée par l'IPC de Tauri).
 
 use std::borrow::Cow;
 
@@ -38,6 +45,14 @@ pub fn frame_csp() -> &'static str {
     &FRAME_HTML[start..start + len]
 }
 
+/// Directive ajoutée à l'en-tête (pas à la `<meta>`, où elle est ignorée).
+pub const SANDBOX_DIRECTIVE: &str = "sandbox allow-scripts";
+
+/// CSP servie en en-tête : celle de la coquille plus `sandbox allow-scripts`.
+pub fn header_csp() -> String {
+    format!("{}; {SANDBOX_DIRECTIVE}", frame_csp())
+}
+
 /// Réponse pour le chemin demandé : la coquille sur `/` et `/frame.html`,
 /// 404 ailleurs. Jamais de fichier du disque.
 pub fn respond(path: &str) -> Response<Cow<'static, [u8]>> {
@@ -46,7 +61,7 @@ pub fn respond(path: &str) -> Response<Cow<'static, [u8]>> {
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
-        .header(header::CONTENT_SECURITY_POLICY, frame_csp());
+        .header(header::CONTENT_SECURITY_POLICY, header_csp());
     let res = if ok {
         builder
             .status(StatusCode::OK)
@@ -98,8 +113,14 @@ mod tests {
             r.headers()[header::CONTENT_SECURITY_POLICY]
                 .to_str()
                 .unwrap(),
-            frame_csp()
+            header_csp()
         );
+        // Origine opaque imposée par l'en-tête, sans `allow-same-origin`.
+        let csp = header_csp();
+        assert!(csp.starts_with(frame_csp()), "{csp}");
+        assert!(csp.ends_with("; sandbox allow-scripts"), "{csp}");
+        assert!(!csp.contains("allow-same-origin"), "{csp}");
+        assert!(!frame_csp().contains("sandbox"), "meta : directive ignorée");
         assert_eq!(respond("/frame.html").status(), StatusCode::OK);
         for p in ["/../Cargo.toml", "/index.html", "/x", "//etc/passwd"] {
             let r = respond(p);

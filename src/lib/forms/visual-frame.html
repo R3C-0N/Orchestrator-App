@@ -2,7 +2,7 @@
 <html lang="fr" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; script-src 'sha256-rfyiUjNy3DoCRFLz0IWJmSIfBXpRwZoqLEkE/XT3RCg='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; script-src 'sha256-H9nQ+QuXSrexc9XBh6ZIrq9c47ApKiNsIBgqmohE8pE='; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <title>visuel</title>
 <style>
@@ -40,10 +40,23 @@ html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
   // Éléments qui chargeraient ou navigueraient hors de la CSP (une balise
   // `meta refresh` agit dès son insertion) : retirés dans un fragment inerte.
   const DROP = "script, meta, base, link, iframe, frame, frameset, object, embed, portal";
+  // Défense en profondeur (la CSP les bloque déjà) : gestionnaires `on*` et
+  // URL `javascript:` / `vbscript:` (href, xlink:href, src, action,
+  // formaction, to et values d'une animation SVG…) retirés de tout élément.
+  const SCRIPT_URL = /(?:java|vb)script:/i;
+  function scrub(frag) {
+    frag.querySelectorAll(DROP).forEach((n) => n.remove());
+    frag.querySelectorAll("*").forEach((el) => {
+      for (const a of Array.from(el.attributes)) {
+        const v = a.value.replace(/[\u0000-\u0020\u007f-\u00a0]+/g, "");
+        if (/^on/i.test(a.localName) || SCRIPT_URL.test(v)) el.removeAttributeNode(a);
+      }
+    });
+  }
   function render() {
     const t = document.createElement("template");
     t.innerHTML = html;
-    t.content.querySelectorAll(DROP).forEach((n) => n.remove());
+    scrub(t.content);
     root.replaceChildren(t.content);
     if (slow)
       smil().forEach((a) => {
@@ -65,10 +78,13 @@ html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
     post({ type: "anim", on: animations().length > 0 || smil().length > 0 });
     report();
   }
-  // Aucun lien ne fait naviguer l'iframe (ni le parent, déjà interdit par le sandbox).
-  document.addEventListener("click", (e) => {
+  // Aucun lien ne fait naviguer l'iframe (ni le parent, déjà interdit par le
+  // sandbox) : clic principal comme clic du milieu (`auxclick`).
+  const noLink = (e) => {
     if (e.target instanceof Element && e.target.closest("a, area")) e.preventDefault();
-  }, true);
+  };
+  document.addEventListener("click", noLink, true);
+  document.addEventListener("auxclick", noLink, true);
   window.addEventListener("message", (e) => {
     if (e.source !== up) return;
     const d = e.data;

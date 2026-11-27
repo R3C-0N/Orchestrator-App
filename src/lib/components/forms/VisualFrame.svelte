@@ -8,6 +8,7 @@
   // - le HTML lui est envoyé par `postMessage` ; elle ne renvoie que des
   //   messages validés et bornés (`readFrameMessage`) : prête, hauteur,
   //   animée.
+  import { untrack } from "svelte";
   import { FRAME_SANDBOX, frameUrl } from "../../forms/frame";
   import { KIT_CSS } from "../../forms/kit";
   import { readFrameMessage } from "../../forms/model";
@@ -20,6 +21,8 @@
     replay = 0,
     zoom = 1,
     minHeight = 24,
+    heights,
+    heightKey,
     onanim,
   }: {
     html: string;
@@ -29,6 +32,12 @@
     replay?: number;
     zoom?: number;
     minHeight?: number;
+    /**
+     * Hauteurs mémorisées hors du composant (`FormEntry.frameHeights`) : une
+     * ligne virtualisée remontée recrée l'iframe à sa hauteur connue.
+     */
+    heights?: Map<string, number>;
+    heightKey?: string;
     onanim?: (on: boolean) => void;
   } = $props();
 
@@ -36,12 +45,36 @@
   let frame: HTMLIFrameElement | undefined = $state();
   let ready = $state(false);
   /**
-   * Chargements de la coquille (message `ready` ou `load`) : chacun relance
-   * le rendu. Une iframe déplacée dans le document (agrandissement) est
-   * rechargée par le navigateur et doit recevoir le HTML à nouveau.
+   * Chargements de la coquille : chacun relance le rendu. Une iframe
+   * déplacée dans le document (agrandissement) est rechargée par le
+   * navigateur et doit recevoir le HTML à nouveau. Un chargement compte une
+   * fois : le message `ready` de la coquille, ou à défaut l'événement
+   * `load` (dont l'ordre relatif n'est pas garanti).
    */
   let loads = $state(0);
-  let height = $state(0);
+  /** `ready` reçu pour le chargement en cours (le `load` qui suit ne recompte pas). */
+  let readySeen = false;
+  /** `load` arrivé avant `ready` : ce `ready` ne recompte pas. */
+  let loadFirst = false;
+  let height = $state(untrack(() => (heightKey !== undefined ? (heights?.get(heightKey) ?? 0) : 0)));
+
+  function onReady() {
+    ready = true;
+    if (loadFirst) loadFirst = false;
+    else {
+      readySeen = true;
+      loads++;
+    }
+  }
+
+  function onLoad() {
+    if (readySeen) readySeen = false;
+    else {
+      ready = true;
+      loadFirst = true;
+      loads++;
+    }
+  }
 
   $effect(() => {
     const msg = { src: "orch-form", v: 1, type: "render", html, css: KIT_CSS, theme: currentTheme(), slow, zoom };
@@ -57,11 +90,11 @@
       if (!frame || e.source !== frame.contentWindow || e.origin !== "null") return;
       const m = readFrameMessage(e.data);
       if (!m) return;
-      if (m.type === "ready") {
-        ready = true;
-        loads++;
+      if (m.type === "ready") onReady();
+      else if (m.type === "height") {
+        height = m.h;
+        if (heightKey !== undefined) heights?.set(heightKey, m.h);
       }
-      else if (m.type === "height") height = m.h;
       else onanim?.(m.on);
     };
     window.addEventListener("message", on);
@@ -79,10 +112,7 @@
   referrerpolicy="no-referrer"
   style:height="{Math.max(minHeight, height)}px"
   data-ready={ready || undefined}
-  onload={() => {
-    ready = true;
-    loads++;
-  }}
+  onload={onLoad}
 ></iframe>
 
 <style>

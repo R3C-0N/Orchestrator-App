@@ -148,32 +148,68 @@ function readSeries(q: FormQuestion, s: string, sep: string): { cles: string[]; 
   }
 }
 
+const INSTEAD = " (au lieu de : ";
+const DETAIL = ". Détail : ";
+
+/**
+ * Suite d'une réponse après sa tête (`rest` lu à partir de `fin`) :
+ * ` (au lieu de : <avant>)` si `-MODIFIÉ`, puis `. Détail : <détail>`
+ * facultatif ; `null` si la suite ne colle pas. `avant` (`before`) est le
+ * résumé de la réponse précédente, connu en relisant les messages dans
+ * l'ordre : la lecture reste exacte quand un titre d'option, l'ancienne
+ * réponse ou le détail contiennent ` (au lieu de : ` ou `. Détail : `.
+ */
+function readTail(rest: string, fin: number, modified: boolean, before: string | null): { note: string | null } | null {
+  let t = rest.slice(fin);
+  if (modified) {
+    if (!t.startsWith(INSTEAD)) return null;
+    t = t.slice(INSTEAD.length);
+    if (before !== null && (t === `${before})` || t.startsWith(`${before})${DETAIL}`))) t = t.slice(before.length + 1);
+    else {
+      // Réponse précédente inconnue : première `)` suivie du détail, sinon `)` finale.
+      const i = t.indexOf(`)${DETAIL}`);
+      if (i >= 0) t = t.slice(i + 1);
+      else if (t.endsWith(")")) t = "";
+      else return null;
+    }
+  }
+  if (t === "") return { note: null };
+  return t.startsWith(DETAIL) ? { note: t.slice(DETAIL.length) } : null;
+}
+
 /**
  * Réponse portée par un message `[CHOIX]`, `[COMBINAISON]` ou `[DÉCIDE]`
  * (`-MODIFIÉ` compris) pour la question `q` ; `null` pour un autre message.
- * Un message illisible avec la question actuelle (options d'une ancienne
- * version) donne le mode `inconnu`, avec sa version.
+ * `prev` : réponse retenue avant ce message (son résumé est le « au lieu
+ * de » écrit par le cœur). La tête se lit avec les clés et titres connus de
+ * la question, la suite après elle seulement (`readTail`). Un message
+ * illisible avec la question actuelle (options d'une ancienne version)
+ * donne le mode `inconnu`, avec sa version.
  */
-export function answerFromMessage(q: FormQuestion, m: FormMessageView): StoredAnswer | null {
+export function answerFromMessage(q: FormQuestion, m: FormMessageView, prev: StoredAnswer | null = null): StoredAnswer | null {
   const h = HEAD.exec(stripMid(m.text));
   if (!h || h[3] !== q.id) return null;
-  const [, tag, , , v, rest] = h;
-  const base = { q: q.id, version: v ? Number(v) : 1, mid: m.mid, at: m.at };
-  const di = rest.indexOf(". Détail : ");
-  const note = di >= 0 ? rest.slice(di + ". Détail : ".length) : null;
-  const tail = (len: number) => {
-    const t = rest.slice(len);
-    return t === "" || t.startsWith(" (au lieu de : ") || t.startsWith(". Détail : ");
-  };
+  const [, tag, modif, , v, rest] = h;
+  const version = v ? Number(v) : 1;
+  const base = { q: q.id, version, mid: m.mid, at: m.at };
+  // Le cœur écrit « au lieu de » avec la réponse valable de la même version.
+  const before = prev && prev.version === version ? prev.resume : null;
+  /** Suite lue après une tête de longueur `fin`. */
+  const after = (fin: number) => readTail(rest, fin, modif !== undefined, before);
   const unknown = (): StoredAnswer => {
     let end = rest.length;
-    for (const cut of [" (au lieu de : ", ". Détail : "]) {
+    for (const cut of [INSTEAD, DETAIL]) {
       const i = rest.indexOf(cut);
       if (i >= 0) end = Math.min(end, i);
     }
-    return { ...base, mode: "inconnu", cles: [], resume: rest.slice(0, end), note };
+    const di = rest.indexOf(DETAIL);
+    return { ...base, mode: "inconnu", cles: [], resume: rest.slice(0, end), note: di >= 0 ? rest.slice(di + DETAIL.length) : null };
   };
-  if (tag === "DÉCIDE") return { ...base, mode: "decide", cles: [], resume: "je laisse Claude décider", note };
+  if (tag === "DÉCIDE") {
+    const head = "choisis pour moi";
+    const r = rest.startsWith(head) ? after(head.length) : null;
+    return { ...base, mode: "decide", cles: [], resume: "je laisse Claude décider", note: r?.note ?? null };
+  }
   if (tag === "COMBINAISON") {
     // Clés des options jointes par « + » (la plus longue d'abord).
     const keys = q.options.map((o) => o.cle).sort((a, b) => b.length - a.length);
@@ -187,35 +223,39 @@ export function answerFromMessage(q: FormQuestion, m: FormMessageView): StoredAn
       if (rest.startsWith(" + ", pos)) pos += 3;
       else break;
     }
-    if (cles.length < 2 || !tail(pos)) return unknown();
-    return { ...base, mode: "combinaison", cles, resume: `combinaison ${cles.join(" + ")}`, note };
+    const r = cles.length >= 2 ? after(pos) : null;
+    if (!r) return unknown();
+    return { ...base, mode: "combinaison", cles, resume: `combinaison ${cles.join(" + ")}`, note: r.note };
   }
   switch (kindOf(q)) {
     case "unique": {
       const s = readSeries(q, rest, "\u0000");
-      if (!s || s.cles.length !== 1 || !tail(s.len)) return unknown();
+      const r = s && s.cles.length === 1 ? after(s.len) : null;
+      if (!s || !r) return unknown();
       const o = optionOf(q, s.cles[0])!;
-      return { ...base, mode: "choix", cles: s.cles, resume: `${o.cle} (${o.titre})`, note };
+      return { ...base, mode: "choix", cles: s.cles, resume: `${o.cle} (${o.titre})`, note: r.note };
     }
     case "multiple": {
-      if (rest.startsWith("aucune") && tail("aucune".length))
-        return { ...base, mode: "multiple", cles: [], resume: "aucune", note };
+      const none = rest.startsWith("aucune") ? after("aucune".length) : null;
+      if (none) return { ...base, mode: "multiple", cles: [], resume: "aucune", note: none.note };
       const s = readSeries(q, rest, ", ");
-      if (!s || !tail(s.len)) return unknown();
-      return { ...base, mode: "multiple", cles: s.cles, resume: rest.slice(0, s.len), note };
+      const r = s ? after(s.len) : null;
+      if (!s || !r) return unknown();
+      return { ...base, mode: "multiple", cles: s.cles, resume: rest.slice(0, s.len), note: r.note };
     }
     case "classement": {
       const p = "classement ";
       if (!rest.startsWith(p)) return unknown();
       const s = readSeries(q, rest.slice(p.length), " > ");
-      if (!s || !tail(p.length + s.len)) return unknown();
+      const r = s ? after(p.length + s.len) : null;
+      if (!s || !r) return unknown();
       return {
         ...base,
         mode: "classement",
         cles: s.cles.slice(0, 1),
         ordre: s.cles,
         resume: rest.slice(p.length, p.length + s.len),
-        note,
+        note: r.note,
       };
     }
     case "echelle": {
@@ -224,8 +264,9 @@ export function answerFromMessage(q: FormQuestion, m: FormMessageView): StoredAn
       const valeur = Number(n[0]);
       const unite = q.echelle?.unite?.trim();
       const resume = unite ? `${n[0]} ${unite}` : n[0];
-      if (!rest.startsWith(resume) || !tail(resume.length)) return unknown();
-      return { ...base, mode: "echelle", cles: [], valeur, resume, note };
+      const r = rest.startsWith(resume) ? after(resume.length) : null;
+      if (!r) return unknown();
+      return { ...base, mode: "echelle", cles: [], valeur, resume, note: r.note };
     }
   }
   return unknown();
@@ -239,7 +280,7 @@ export function answersFrom(questions: readonly FormQuestion[], messages: readon
     if (!m.q) continue;
     const q = byId.get(m.q);
     if (!q) continue;
-    const a = answerFromMessage(q, m);
+    const a = answerFromMessage(q, m, out.get(q.id) ?? null);
     if (a) out.set(q.id, a);
   }
   return out;

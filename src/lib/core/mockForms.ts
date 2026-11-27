@@ -151,6 +151,9 @@ export function evilQuestions(origin: string): FormQuestion[] {
             `<div style="background:url(${origin}/evil-bg.png);height:4px"></div>` +
             `<meta http-equiv="refresh" content="0;url=${origin}/evil-refresh">` +
             `<a id="evil-link" href="${origin}/evil-link" target="_top">lien vers le parent</a>` +
+            `<a id="evil-js" href=" JaVa&#x09;script:window.__evil='js'">lien javascript:</a>` +
+            `<svg width="20" height="20"><a xlink:href="javascript:window.__evil='xlink'"><rect width="10" height="10"/><set attributeName="href" to="javascript:window.__evil='set'"/></a></svg>` +
+            `<form action="javascript:window.__evil='form'"><button id="evil-btn" formaction="javascript:window.__evil='formaction'" onfocus="window.__evil='focus'">envoyer</button></form>` +
             `<div class="boite" id="evil-b">option B</div>`,
         },
       ],

@@ -109,6 +109,8 @@ export function initialState(q: FormQuestion, a: StoredAnswer | null): QState {
   };
 }
 
+const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
+
 function hasDraft(d: Drafts): boolean {
   const any = (r: Record<string, string>) => Object.values(r).some((v) => v.trim() !== "");
   return any(d.det) || any(d.comb) || [d.combNote, d.aucune, d.dem, d.note, d.remarque].some((v) => v.trim() !== "");
@@ -149,6 +151,11 @@ export class FormEntry {
   collapsed = $state(false);
   /** Question dont un champ a le focus (posé par l'encart). */
   focusQ: string | null = null;
+  /**
+   * Hauteur des visuels déjà rendus (clé posée par l'encart) : une ligne
+   * virtualisée remontée recrée ses iframes à la bonne hauteur, sans saut.
+   */
+  readonly frameHeights = new Map<string, number>();
   #ids = 0;
 
   constructor(view: FormView) {
@@ -226,10 +233,26 @@ export class FormEntry {
     return this.etats[q.id];
   }
 
-  /** Saisie en cours sur la question : brouillon non vide ou champ actif. */
+  /**
+   * Saisie en cours sur la question : champ actif, brouillon non vide, ou
+   * choix non validés (sélection multiple, classement, valeur de l'échelle
+   * différents de la réponse retenue).
+   */
   typing(qid: string): boolean {
     const e = this.etats[qid];
-    return this.focusQ === qid || (!!e && hasDraft(e.drafts));
+    return this.focusQ === qid || (!!e && (hasDraft(e.drafts) || this.#choicesChanged(qid, e)));
+  }
+
+  /** Sélection, ordre ou valeur modifiés et non validés (version affichée). */
+  #choicesChanged(qid: string, e: QState): boolean {
+    const q = this.shown[qid] ?? this.question(qid);
+    if (!q) return false;
+    const base = initialState(q, isValid(q, this.answers) ? (this.answers.get(qid) ?? null) : null);
+    return (
+      !sameList([...e.selection].sort(), [...base.selection].sort()) ||
+      !sameList(e.ordre, base.ordre) ||
+      (q.type === "echelle" && e.valeur !== base.valeur)
+    );
   }
 
   // --- Navigation --------------------------------------------------------------
@@ -238,6 +261,11 @@ export class FormEntry {
   goTo(id: string | null, auto = false): void {
     this.overlay = null;
     if (id !== null && !this.list.some((q) => q.id === id)) id = null;
+    // Quitter une question gardée dans son ancienne version : l'utilisateur
+    // y renonce ; elle s'affichera dans sa nouvelle version au retour
+    // (brouillons écrits gardés).
+    const cur = this.current;
+    if (cur !== null && cur !== id && cur in this.shown) this.#dropShown(cur);
     this.current = id;
     this.synthAuto = id === null && auto;
     if (id !== null) this.later = this.later.filter((x) => x !== id);
@@ -270,6 +298,25 @@ export class FormEntry {
   acceptUpdate(): void {
     const id = this.current;
     if (id === null) return;
+    this.#dropShown(id);
+  }
+
+  /**
+   * Réponse refusée par le cœur, faite sur une version remplacée
+   * (« réponse à redonner ») : la nouvelle version s'affiche, avec le motif.
+   */
+  versionRefused(qid: string, reason: string): void {
+    if (qid in this.shown) this.#dropShown(qid);
+    else this.#resetChoices(qid);
+    this.status = {
+      kind: "err",
+      q: qid,
+      text: `L'agent a modifié cette question entre-temps : voici la nouvelle version, réponds à nouveau. (${reason})`,
+      since: Date.now(),
+    };
+  }
+
+  #dropShown(id: string): void {
     const { [id]: _old, ...rest } = this.shown;
     this.shown = rest;
     this.#resetChoices(id);
