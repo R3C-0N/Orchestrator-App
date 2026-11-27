@@ -422,3 +422,19 @@ test("sous-agent prévenu que l'utilisateur n'est pas devant l'app (away)", asyn
   // Toujours sans réponse : le rappel reste au-dessus de la saisie.
   await expect(page.locator('[data-testid="form-reminder-item"]')).toHaveCount(1);
 });
+
+test("accès mobile : le nom de la conversation ignore les réponses de formulaire (origine Form)", async ({ page }) => {
+  await page.goto(`/?mock=demo&rows=0&form=main&formMs=80&rc=ok`);
+  await expect(page.locator(ENC)).toBeVisible();
+  const prompt = page.locator('[data-testid="prompt"] textarea[aria-label="Message"]');
+  await prompt.fill("Choisir la forme de l'encart");
+  await prompt.press("Enter");
+  await page.waitForFunction(() => (window as unknown as { __orch: { store: { status: string } } }).__orch.store.status === "Idle");
+  await page.locator(ENC).focus();
+  await page.keyboard.press("1");
+  await expect(page.getByTestId("form-user-message")).toHaveCount(1, { timeout: 5000 });
+  await page.locator('[data-testid="remote-toggle"]').click();
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { __orch: { mock: { remoteControlCalls: { name: string | null }[] } } }).__orch.mock.remoteControlCalls[0]?.name ?? null))
+    .toMatch(/ · Choisir la forme de l'encart$/);
+});

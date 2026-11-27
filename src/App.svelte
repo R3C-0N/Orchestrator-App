@@ -2506,7 +2506,8 @@
     }
     for (let i = s.rows.length - 1; i >= 0 && !lastPrompt; i--) {
       const r = s.rows[i];
-      if (r.kind === "user" && r.origin !== "Replay" && r.origin !== "Interrupted") lastPrompt = r.text;
+      // Réponses d'un formulaire (`Form`) : pas un prompt de l'utilisateur.
+      if (r.kind === "user" && r.origin !== "Replay" && r.origin !== "Interrupted" && r.origin !== "Form") lastPrompt = r.text;
     }
     return { title, lastPrompt };
   }
