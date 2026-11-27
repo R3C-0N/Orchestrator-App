@@ -37,8 +37,8 @@ use tokio::sync::watch;
 use super::backend::{BackendKind, BoxFuture, SessionBackend};
 use super::events::{CoreEvent, EventBody, NoticeLevel};
 use super::types::{
-    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
-    SessionKey, SessionResync, SessionStarted, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, FormAnswer, HistoryLoaded, InterruptAck,
+    RemoteControlRequest, SessionKey, SessionResync, SessionStarted, SkipReason,
 };
 use crate::host::client::{self, ClientConfig, Connection, HostError, HostStatus};
 use crate::host::proto::{Push, Request, Response, RunUpdate, StartMain, RESTART_HOLD_MAX};
@@ -891,6 +891,48 @@ impl SessionBackend for Arc<RemoteBackend> {
             {
                 Response::Done => Ok(()),
                 r => Err(unexpected("skip", r)),
+            }
+        })
+    }
+
+    fn answer_form(
+        &self,
+        session: SessionKey,
+        form_id: String,
+        answer: FormAnswer,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            match self
+                .call(
+                    Request::FormAnswer {
+                        session,
+                        form_id,
+                        answer,
+                    },
+                    self.t_req(),
+                )
+                .await
+                .map_err(uncertain)?
+            {
+                Response::Done => Ok(()),
+                r => Err(unexpected("form_answer", r)),
+            }
+        })
+    }
+
+    fn resend_form(
+        &self,
+        session: SessionKey,
+        form_id: String,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            match self
+                .call(Request::FormResend { session, form_id }, self.t_req())
+                .await
+                .map_err(uncertain)?
+            {
+                Response::Done => Ok(()),
+                r => Err(unexpected("form_resend", r)),
             }
         })
     }

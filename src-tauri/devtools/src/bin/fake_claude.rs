@@ -26,7 +26,7 @@
 //! | `--fake-rc refuse` | `remote_control` `enabled:true` refusé : « Remote Control cannot be enabled from inside a remote session » |
 //! | `--fake-rc slow` | comme `ok`, réponse après 6 s (plus que `CONTROL_TIMEOUT`, moins que `REMOTE_CONTROL_TIMEOUT`) |
 //! | `--fake-rc unavailable`, `--fake-rc-unavailable` | `remote_control_available:false` dans `initialize`, et `remote_control` refusé |
-//! | `--fake-mcp` | J19 : serveur MCP « sdk » de l'app (`t20`, `t21`). Si `initialize` déclare `orchestrator` dans `sdkMcpServers`, poignée de main **avant** la réponse à `initialize` (`mcp_message` `initialize`, `notifications/initialized`, `tools/list`), compte rendu sur stderr (`FAKE_MCP tools=… alwaysLoad=…`, ou `FAKE_MCP none` sans déclaration) ; chaque `control_response` reçue est réémise sur stdout (écho de `--replay-user-messages`). Messages : `mcp:ouvrir` (fil principal : `formulaire_ouvrir` puis `formulaire_attendre` sur l'id rendu), `mcp:agent <id>` (sous-agent qui appelle `formulaire_attendre` et attend sa réponse ; `interrupt` ou `stop_task` pendant l'attente : `notifications/cancelled`) |
+//! | `--fake-mcp` | J19 : serveur MCP « sdk » de l'app (`t20`, `t21`). Si `initialize` déclare `orchestrator` dans `sdkMcpServers`, poignée de main **avant** la réponse à `initialize` (`mcp_message` `initialize`, `notifications/initialized`, `tools/list`), compte rendu sur stderr (`FAKE_MCP tools=… alwaysLoad=…`, ou `FAKE_MCP none` sans déclaration) ; chaque `control_response` reçue est réémise sur stdout (écho de `--replay-user-messages`). Aussi activé par un fichier `.fake-mcp` dans le dossier courant (sessions de l'hôte, sans argument libre). Messages : `mcp:ouvrir` (fil principal : `formulaire_ouvrir` puis `formulaire_attendre` sur l'id rendu), `mcp:agent <id>` (sous-agent qui appelle `formulaire_attendre` et attend sa réponse ; `interrupt` ou `stop_task` pendant l'attente : `notifications/cancelled`) |
 //! | `--fake-remote-message T` | après `bridge_state connected`, joue un tour lancé « du mobile » : `command_lifecycle` `queued`/`started` d'un `command_uuid` inconnu, écho `isReplay` du texte `T` avec `origin:{kind:"human"}`, tour, `result`, `command_lifecycle` `completed`, `system/post_turn_summary` |
 //!
 //! Chaque message reçu sur stdin revient en écho `user` `isReplay:true`
@@ -129,6 +129,11 @@ fn parse_opts() -> Opts {
             _ => {}
         }
         i += 1;
+    }
+    // J19 : `--fake-mcp` sans argument libre (session lancée par l'hôte,
+    // qui n'en passe aucun) : fichier `.fake-mcp` dans le dossier courant.
+    if std::path::Path::new(".fake-mcp").is_file() {
+        o.mcp = true;
     }
     o
 }

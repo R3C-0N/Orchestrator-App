@@ -82,7 +82,8 @@ impl HostConfig {
             images: ImagePolicy::for_user(),
             update: UpdatePaths::for_user(),
             claude: ClaudeSource::Locate,
-            session: SessionConfig::default(),
+            // J19 : formulaires écrits sous `%LOCALAPPDATA%\orchestrator`.
+            session: SessionConfig::for_app(),
             timeouts: Timeouts::default(),
             runner: RunnerTimeouts::default(),
             tick: TICK,
@@ -474,6 +475,16 @@ async fn handle_request(
             .remote_control(&session, req)
             .await
             .map(Response::Bridge),
+        Request::FormAnswer {
+            session,
+            form_id,
+            answer,
+        } => reg
+            .answer_form(&session, &form_id, &answer)
+            .map(|_| Response::Done),
+        Request::FormResend { session, form_id } => {
+            reg.resend_form(&session, &form_id).map(|_| Response::Done)
+        }
     };
     respond(out, id, res);
 }

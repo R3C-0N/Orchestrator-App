@@ -34,6 +34,8 @@
     "allow-restart-now",
     "allow-core-build-retry",
     "allow-remote-control",
-    "allow-open-url"
+    "allow-open-url",
+    "allow-form-answer",
+    "allow-form-resend"
   ]
 }

@@ -221,6 +221,19 @@ pub enum EventBody {
         form_id: String,
         mids: Vec<String>,
     },
+    /// J19 : formulaire d'un processus précédent de la même conversation,
+    /// relu sur disque à la reprise (`--resume`) : état complet, réponses
+    /// comprises. **Interrompu** : l'agent qui l'a ouvert n'existe plus, les
+    /// réponses ne sont plus acceptées (`form_answer` refusé) ; la commande
+    /// `form_resend` les renvoie au fil principal.
+    FormRestored {
+        form: FormView,
+        messages: Vec<FormMessageView>,
+        acks: Vec<FormAck>,
+        notes: Vec<FormNote>,
+        /// `[FIN]` envoyé avant l'interruption.
+        finished: bool,
+    },
 }
 
 // --- J19 : formulaire dynamique natif (spec, décision 27) ---------------------
@@ -434,6 +447,11 @@ pub enum FormCallState {
     Cancelled,
     /// Fin de l'agent ou du processus sans réponse.
     Abandoned,
+    /// Session exposée sur mobile (pont `connected`) et appel sans réponse
+    /// depuis `form_away_after` (5 min) : l'agent reçoit « l'utilisateur
+    /// n'est pas devant l'app » (décision 27, choix 6). Le formulaire reste
+    /// ouvert ; les réponses suivantes restent en file.
+    Away,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -488,6 +506,11 @@ pub enum UserOrigin {
     /// J18 : message tapé ailleurs (claude.ai/code, mobile), reçu en écho
     /// `isReplay` sans être parti de l'app (`--replay-user-messages`).
     Remote,
+    /// J19 : message envoyé par l'app au fil principal, au repos : réponses
+    /// de formulaires en attente (`[CHOIX] … ·m:<mid>`, un en-tête par
+    /// formulaire), ou réponses d'un formulaire interrompu renvoyées
+    /// (`form_resend`).
+    Form,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

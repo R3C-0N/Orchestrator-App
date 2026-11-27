@@ -116,13 +116,21 @@ export const skipQuestion = (session: SessionKey, request_id: string, reason: Sk
 /**
  * J19 : réponse de l'utilisateur à un formulaire dynamique (décision 27),
  * avec la version de la question affichée. Le message fabriqué par le cœur
- * revient par `form_message`. **Commande de l'étape B** (`form_answer`,
- * nom pris du contrat en cours, permission `allow-form-answer`) : tant
- * qu'elle n'est pas branchée, Tauri refuse l'appel et l'encart affiche
- * l'erreur.
+ * revient par `form_message`, puis part à l'agent qui attend
+ * (`form_delivered`) ou au fil principal au repos (`user_message` d'origine
+ * `Form`). Refusée (`invalid_argument`, rien n'est changé) si la question a
+ * changé de version, est masquée, ou si le formulaire est interrompu.
  */
 export const answerForm = (session: SessionKey, form_id: string, answer: FormReply) =>
   invoke<void>("form_answer", { session, form_id, answer });
+
+/**
+ * J19 : renvoie au fil principal les réponses d'un formulaire interrompu
+ * (`form_restored`, relu à la reprise), en un message utilisateur d'origine
+ * `Form`, au repos.
+ */
+export const resendForm = (session: SessionKey, form_id: string) =>
+  invoke<void>("form_resend", { session, form_id });
 
 export const listSessions = (cwd: string) => invoke<SessionSummary[]>("list_sessions", { cwd });
 

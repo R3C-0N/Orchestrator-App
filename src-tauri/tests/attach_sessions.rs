@@ -367,6 +367,112 @@ fn journal_size_on_raw_log() {
     }
 }
 
+/// J19 : les événements des formulaires sont dans le journal comme tout
+/// `CoreEvent` : un rattachement (page rechargée, app redémarrée avec le
+/// même hôte) rend l'état complet (ouverture, messages, appels, formulaire
+/// restauré, messages remis en file), dans l'ordre, à travers le format du
+/// pipe (`Attached`).
+#[tokio::test(flavor = "multi_thread")]
+async fn form_events_are_replayed_on_attach() {
+    use orchestrator_lib::api::events::{FormCallState, FormMessageView, FormView, ThreadId};
+    use orchestrator_lib::host::proto::{Frame, Response};
+
+    let form = FormView {
+        id: "f1".into(),
+        titre: "Essai".into(),
+        thread: ThreadId::main(),
+        tool_use_id: Some("toolu_open".into()),
+        opened_at: 1,
+        questions: serde_json::from_value(serde_json::json!([{"id": "q1", "titre": "Q",
+            "options": [{"cle": "A", "titre": "a", "visuel": "<b>A</b>"},
+                        {"cle": "B", "titre": "b"}]}]))
+        .unwrap(),
+    };
+    let message = FormMessageView {
+        mid: "m1".into(),
+        q: Some("q1".into()),
+        tag: "CHOIX".into(),
+        text: "[CHOIX] q1 : A (a) ·m:m1".into(),
+        at: 3,
+        delivered: false,
+    };
+    let bodies = vec![
+        EventBody::FormRestored {
+            form: FormView {
+                id: "f0".into(),
+                ..form.clone()
+            },
+            messages: vec![message.clone()],
+            acks: vec![],
+            notes: vec![],
+            finished: true,
+        },
+        EventBody::FormOpened { form: form.clone() },
+        EventBody::FormCall {
+            form_id: "f1".into(),
+            tool_use_id: Some("toolu_w".into()),
+            thread: ThreadId("toolu_agent".into()),
+            state: FormCallState::Waiting,
+        },
+        EventBody::FormMessage {
+            form_id: "f1".into(),
+            message,
+        },
+        EventBody::FormDelivered {
+            form_id: "f1".into(),
+            mids: vec!["m1".into()],
+        },
+        EventBody::FormRequeued {
+            form_id: "f1".into(),
+            mids: vec!["m1".into()],
+        },
+    ];
+    let (a, got_a) = recorder();
+    let key = SessionKey("s".into());
+    let outlet = Outlet::spawn(
+        key.clone(),
+        Some(Attachment {
+            sink: a,
+            page_gen: 0,
+        }),
+    );
+    for (i, b) in bodies.iter().enumerate() {
+        outlet.emit(b.clone(), i as u64);
+    }
+    wait_until("livrés", Duration::from_secs(2), || {
+        got_a.lock().unwrap().len() == bodies.len()
+    })
+    .await;
+    assert!(outlet.detach_before(1));
+    let (b, _got_b) = recorder();
+    let resync = SessionResync {
+        session: key.clone(),
+        role: SessionRole::Main,
+        cwd: "C:\\x".into(),
+        pid: 1,
+        resumed_from: None,
+        history: None,
+        events: outlet.attach(b, 1),
+        running: true,
+    };
+    let frame = Frame::Response {
+        id: 1,
+        res: Ok(Response::Attached {
+            sessions: vec![resync],
+        }),
+    };
+    let back: Frame = serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+    let Frame::Response {
+        res: Ok(Response::Attached { sessions }),
+        ..
+    } = back
+    else {
+        panic!("Attached attendu");
+    };
+    let got: Vec<EventBody> = sessions[0].events.iter().map(|e| e.body.clone()).collect();
+    assert_eq!(got, bodies);
+}
+
 /// J18 : les états du pont (`EventBody::Bridge`) sont dans le journal de
 /// l'`Outlet` comme tout `CoreEvent` : un rattachement (page rechargée, app
 /// redémarrée avec le même hôte) les rend dans l'instantané, sans rien

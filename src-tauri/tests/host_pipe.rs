@@ -15,8 +15,10 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use orchestrator_lib::api::events::{CoreEvent, EventBody};
-use orchestrator_lib::api::types::{BridgeState, CoreError, RemoteControlRequest, SessionKey};
+use orchestrator_lib::api::events::{CoreEvent, EventBody, FormCallState};
+use orchestrator_lib::api::types::{
+    BridgeState, CoreError, FormAnswer, RemoteControlRequest, SessionKey,
+};
 use orchestrator_lib::host::lifecycle::Timeouts;
 use orchestrator_lib::host::proto::{
     Frame, Push, Request, Response, RunUpdate, StartMain, PROTOCOL_VERSION,
@@ -640,6 +642,151 @@ async fn hold_keeps_sessions_then_resume() {
         snap.len() as u64,
         "premier seq après rattachement = dernier + 1"
     );
+    cl.request(Request::StopAll).await.unwrap();
+    assert_exits(pid, Duration::from_secs(10), "StopAll").await;
+    drop(cl);
+    tokio::time::timeout(Duration::from_secs(10), host)
+        .await
+        .expect("hôte sorti")
+        .unwrap()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// J19 : un formulaire dont un sous-agent attend la réponse est gardé
+/// pendant un redémarrage de l'app avec le même hôte : la nouvelle app le
+/// retrouve au rattachement (journal) et sa réponse, relayée par l'hôte
+/// (`FormAnswer`), débloque l'agent. Faux CLI en mode MCP par le fichier
+/// `.fake-mcp` du dossier de la session (l'hôte ne passe aucun argument).
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_form_survives_restart_with_same_host() {
+    let pipe = unique_pipe();
+    let mut c = config(&pipe);
+    c.timeouts.orphan_grace = Duration::from_millis(300);
+    c.timeouts.idle_exit = Duration::from_millis(300);
+    let host = start_host(c);
+    let dir = temp_dir("form");
+    std::fs::write(dir.join(".fake-mcp"), b"").unwrap();
+    let waiting = |l: &[Frame]| {
+        pushed(l).iter().any(|(_, e)| {
+            matches!(
+                e.body,
+                EventBody::FormCall {
+                    state: FormCallState::Waiting,
+                    ..
+                }
+            )
+        })
+    };
+    let (key, pid) = {
+        let mut cl = Client::connect(&pipe).await;
+        assert!(cl.hello(PROTOCOL_VERSION).await.0);
+        cl.request(Request::Attach { page_gen: 1 }).await.unwrap();
+        let (key, pid) = start_main(&mut cl, &dir).await;
+        cl.request(Request::Send {
+            session: key.clone(),
+            text: "mcp:ouvrir".into(),
+        })
+        .await
+        .unwrap();
+        cl.wait_log("formulaire ouvert", Duration::from_secs(20), |l| {
+            turn_results(l) >= 1
+        })
+        .await;
+        cl.request(Request::Send {
+            session: key.clone(),
+            text: "mcp:agent f1".into(),
+        })
+        .await
+        .unwrap();
+        cl.wait_log("sous-agent en attente", Duration::from_secs(20), waiting)
+            .await;
+        // Pas au repos : un formulaire attend (repli de mise à jour).
+        assert!(matches!(
+            cl.request(Request::AllIdle).await,
+            Ok(Response::Idle { idle: false })
+        ));
+        cl.request(Request::HoldForRestart { secs: 30 })
+            .await
+            .unwrap();
+        (key, pid)
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(alive(pid), "session gardée pendant le redémarrage");
+
+    let mut cl = Client::connect(&pipe).await;
+    assert!(cl.hello(PROTOCOL_VERSION).await.0);
+    let snap = match cl.request(Request::Attach { page_gen: 2 }).await {
+        Ok(Response::Attached { sessions }) => {
+            assert_eq!(sessions.len(), 1);
+            sessions[0].events.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    // Rejeu au rattachement : formulaire et appel en attente.
+    assert!(snap
+        .iter()
+        .any(|e| matches!(&e.body, EventBody::FormOpened { form } if form.id == "f1")));
+    let states: Vec<FormCallState> = snap
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::FormCall { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, [FormCallState::Waiting]);
+    // Réponse refusée (version) : rien ne part.
+    let bad = cl
+        .request(Request::FormAnswer {
+            session: key.clone(),
+            form_id: "f1".into(),
+            answer: FormAnswer::Choix {
+                q: "q1".into(),
+                version: 2,
+                cle: "A".into(),
+                note: None,
+            },
+        })
+        .await;
+    assert!(matches!(bad, Err(CoreError::InvalidArgument(_))), "{bad:?}");
+    // `form_resend` d'un formulaire en cours : refusé.
+    assert!(matches!(
+        cl.request(Request::FormResend {
+            session: key.clone(),
+            form_id: "f1".into(),
+        })
+        .await,
+        Err(CoreError::InvalidArgument(_))
+    ));
+    cl.request(Request::FormAnswer {
+        session: key.clone(),
+        form_id: "f1".into(),
+        answer: FormAnswer::Choix {
+            q: "q1".into(),
+            version: 1,
+            cle: "A".into(),
+            note: None,
+        },
+    })
+    .await
+    .unwrap();
+    cl.wait_log("tour du sous-agent fini", Duration::from_secs(20), |l| {
+        turn_results(l) >= 1
+    })
+    .await;
+    let after = pushed(&cl.log);
+    assert!(after.iter().all(|(g, _)| *g == 2));
+    assert!(after.iter().any(|(_, e)| matches!(
+        e.body,
+        EventBody::FormCall {
+            state: FormCallState::Answered,
+            ..
+        }
+    )));
+    assert!(after.iter().any(|(_, e)| matches!(
+        &e.body,
+        EventBody::ToolResult { content, .. } if format!("{content:?}").contains("[CHOIX] q1 : A (Option A) ·m:m1")
+    )));
     cl.request(Request::StopAll).await.unwrap();
     assert_exits(pid, Duration::from_secs(10), "StopAll").await;
     drop(cl);

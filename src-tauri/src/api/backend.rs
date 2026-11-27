@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use super::commands::AppState;
 use super::types::{
-    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
-    SessionKey, SessionResync, SessionStarted, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, FormAnswer, HistoryLoaded, InterruptAck,
+    RemoteControlRequest, SessionKey, SessionResync, SessionStarted, SkipReason,
 };
 use crate::host::proto::StartMain;
 use crate::process::supervisor::Attachment;
@@ -84,6 +84,23 @@ pub trait SessionBackend: Send + Sync {
         session: SessionKey,
         request_id: String,
         reason: SkipReason,
+    ) -> BoxFuture<'_, Result<(), CoreError>>;
+
+    /// J19 : `form_answer` : réponse de l'utilisateur à un formulaire
+    /// dynamique (version de la question comprise).
+    fn answer_form(
+        &self,
+        session: SessionKey,
+        form_id: String,
+        answer: FormAnswer,
+    ) -> BoxFuture<'_, Result<(), CoreError>>;
+
+    /// J19 : `form_resend` : réponses d'un formulaire interrompu renvoyées
+    /// au fil principal.
+    fn resend_form(
+        &self,
+        session: SessionKey,
+        form_id: String,
     ) -> BoxFuture<'_, Result<(), CoreError>>;
 
     fn stop_session(&self, session: SessionKey) -> BoxFuture<'_, Result<ExitInfo, CoreError>>;
@@ -181,6 +198,23 @@ impl SessionBackend for AppState {
         reason: SkipReason,
     ) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move { AppState::skip_question(self, &session, &request_id, reason) })
+    }
+
+    fn answer_form(
+        &self,
+        session: SessionKey,
+        form_id: String,
+        answer: FormAnswer,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move { AppState::answer_form(self, &session, &form_id, &answer) })
+    }
+
+    fn resend_form(
+        &self,
+        session: SessionKey,
+        form_id: String,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move { AppState::resend_form(self, &session, &form_id) })
     }
 
     fn stop_session(&self, session: SessionKey) -> BoxFuture<'_, Result<ExitInfo, CoreError>> {

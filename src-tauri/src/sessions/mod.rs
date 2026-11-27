@@ -3,10 +3,13 @@
 //! - `paths` : emplacement et encodage des dossiers de `~/.claude/projects` ;
 //! - `list` : projets récents et sessions d'un projet ;
 //! - `transcript` : historique d'une session reprise, lecteur isolé et
-//!   tolérant, passé au réducteur du flux.
+//!   tolérant, passé au réducteur du flux ;
+//! - `forms_store` (J19) : formulaires dynamiques écrits sous
+//!   `%LOCALAPPDATA%\orchestrator\formulaires`, relus à la reprise.
 //!
 //! Lecture seule : rien n'est jamais écrit sous `~/.claude`.
 
+pub mod forms_store;
 pub mod list;
 pub mod paths;
 pub mod transcript;

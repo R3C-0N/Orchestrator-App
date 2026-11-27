@@ -46,6 +46,7 @@ use crate::protocol::control::{
 };
 use crate::protocol::inbound::{Inbound, SystemMessage};
 use crate::protocol::{mcp, outbound};
+use crate::sessions::forms_store::{self, FormsStore};
 use crate::state::batcher::{run_batcher, Sink};
 use crate::state::reducer::{bridge_state_of, Action, Reducer, CAP_UNANSWERED};
 
@@ -63,6 +64,13 @@ pub const STDERR_DRAIN: Duration = Duration::from_secs(1);
 pub const EXIT_FLUSH: Duration = Duration::from_millis(500);
 /// Délai entre l'acceptation d'un `interrupt` et le `result` attendu.
 pub const INTERRUPT_RESULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// J19 : session suivie sur mobile, appel `formulaire_attendre` sans
+/// réponse depuis ce délai : « l'utilisateur n'est pas devant l'app »
+/// (décision 27, choix 6).
+pub const FORM_AWAY_AFTER: Duration = Duration::from_secs(5 * 60);
+/// J19 : battement des formulaires (délai ci-dessus, envoi au repos,
+/// écriture sur disque en retard).
+pub const FORM_TICK: Duration = Duration::from_secs(5);
 const STDERR_KEEP: usize = 200;
 /// Lignes de stderr jointes à `exited`.
 const EXIT_STDERR_TAIL: usize = 20;
@@ -88,6 +96,25 @@ pub struct SessionConfig {
     pub max_line_bytes: usize,
     /// J18 : délai de `remote_control` ([`REMOTE_CONTROL_TIMEOUT`]).
     pub remote_control_timeout: Duration,
+    /// J19 : dossier des formulaires écrits sur disque (un sous-dossier par
+    /// conversation du CLI) ; `None` : rien n'est écrit ni relu (tests).
+    /// L'app et l'hôte : [`SessionConfig::for_app`].
+    pub forms_dir: Option<PathBuf>,
+    /// J19 : [`FORM_AWAY_AFTER`].
+    pub form_away_after: Duration,
+    /// J19 : [`FORM_TICK`].
+    pub form_tick: Duration,
+}
+
+impl SessionConfig {
+    /// Réglages de l'app et de l'hôte : ceux par défaut, formulaires écrits
+    /// sous `%LOCALAPPDATA%\orchestrator\formulaires`.
+    pub fn for_app() -> Self {
+        SessionConfig {
+            forms_dir: forms_store::default_dir(),
+            ..SessionConfig::default()
+        }
+    }
 }
 
 impl Default for SessionConfig {
@@ -100,6 +127,9 @@ impl Default for SessionConfig {
             stop_grace: STOP_GRACE,
             exit_flush: EXIT_FLUSH,
             max_line_bytes: MAX_LINE_BYTES,
+            forms_dir: None,
+            form_away_after: FORM_AWAY_AFTER,
+            form_tick: FORM_TICK,
         }
     }
 }
@@ -388,6 +418,8 @@ pub struct Session {
     interrupt_gen: Arc<AtomicU64>,
     raw: Option<Arc<RawLog>>,
     next_id: AtomicU64,
+    /// J19 : écriture des formulaires sur disque.
+    forms_store: Option<Arc<FormsStore>>,
 }
 
 /// Ce que la tâche de supervision partage avec la session.
@@ -407,6 +439,10 @@ struct Supervision {
     max_line_bytes: usize,
     key: SessionKey,
     pid: u32,
+    /// J19 : écriture des formulaires, délai « pas devant l'app », battement.
+    forms_store: Option<Arc<FormsStore>>,
+    form_away_after: Duration,
+    form_tick: Duration,
 }
 
 impl Supervision {
@@ -417,6 +453,9 @@ impl Supervision {
         let mut r = LineReader::with_max(stdout, self.max_line_bytes);
         let mut limiter = NoticeLimiter::default();
         let mut stdout_open = true;
+        // J19 : battement des formulaires (délai mobile, envoi au repos).
+        let mut tick = tokio::time::interval(self.form_tick);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let status = {
             let wait = child.wait();
             tokio::pin!(wait);
@@ -439,6 +478,7 @@ impl Supervision {
                         }
                     },
                     st = &mut wait => break st,
+                    _ = tick.tick() => self.on_tick(),
                 }
             }
         };
@@ -517,11 +557,56 @@ impl Supervision {
             // Agents non terminés -> `Stopped`, `exited`, puis `status Exited`.
             let out = r.exited_at(code, tail, t);
             self.em.emit_actions(out, t);
+            // Derniers changements des formulaires sur disque.
+            save_forms(&mut r, self.forms_store.as_deref(), t);
         }
         if let Some(raw) = &self.raw {
             raw.exit(code);
         }
         let _ = self.exit_tx.send(Some(code));
+    }
+
+    /// Écrit sur stdin par l'écrivain (référence faible) ; faux s'il n'y
+    /// en a plus.
+    fn write_line(&self, line: String) -> bool {
+        let Some(w) = self.writer.upgrade() else {
+            return false;
+        };
+        if let Some(log) = &self.raw {
+            log.sent(&line);
+        }
+        w.send(line).is_ok()
+    }
+
+    fn forms_after(&self, r: &mut Reducer, t: u64) {
+        forms_after(
+            r,
+            &self.em,
+            &|l| self.write_line(l),
+            self.forms_store.as_deref(),
+            t,
+        );
+    }
+
+    /// J19 : battement : délai « pas devant l'app » (pont `connected`),
+    /// envoi au repos, écriture sur disque.
+    fn on_tick(&self) {
+        let t = now_ms();
+        let mut r = self.reducer.lock().unwrap();
+        if r.state == Some(SessionState::Exited) {
+            return;
+        }
+        let away = r.forms_tick(t, self.form_away_after.as_millis() as u64);
+        apply_actions(
+            &mut r,
+            away,
+            &self.em,
+            &self.writer,
+            &self.pending,
+            &self.raw,
+            t,
+        );
+        self.forms_after(&mut r, t);
     }
 
     fn on_line(&self, raw: RawLine, limiter: &mut NoticeLimiter) {
@@ -574,6 +659,10 @@ impl Supervision {
                             &self.raw,
                             t,
                         );
+                        // J19 : session passée au repos : messages des
+                        // formulaires au fil principal ; formulaires sur
+                        // disque.
+                        self.forms_after(&mut r, t);
                         drop(r);
                     }
                     Err(e) => {
@@ -809,6 +898,29 @@ impl Session {
         ));
 
         let reducer = Arc::new(Mutex::new(Reducer::new()));
+        // J19 : formulaires sur disque ; à la reprise, ceux de la
+        // conversation reprise sont relus, interrompus (`form_restored`).
+        let forms_store = config.forms_dir.clone().map(|dir| {
+            forms_store::purge_once(&dir);
+            Arc::new(FormsStore::spawn(dir))
+        });
+        if let (Some(id), true) = (resumed_from.clone(), role != SessionRole::Improve) {
+            let records = match config.forms_dir.clone() {
+                Some(dir) => {
+                    let id = id.clone();
+                    tokio::task::spawn_blocking(move || forms_store::load(&dir, &id))
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            let out = {
+                let mut r = reducer.lock().unwrap();
+                r.set_cli_session(&id);
+                r.restore_forms(records)
+            };
+            emitter.emit_actions(out, now_ms());
+        }
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let (exit_tx, exit_rx) = watch::channel(None);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -840,6 +952,9 @@ impl Session {
             max_line_bytes: config.max_line_bytes,
             key: key.clone(),
             pid: spawned.pid,
+            forms_store: forms_store.clone(),
+            form_away_after: config.form_away_after,
+            form_tick: config.form_tick,
         };
         tokio::spawn(sup.run(spawned.child, stdout));
 
@@ -864,6 +979,7 @@ impl Session {
             interrupt_gen: Arc::new(AtomicU64::new(0)),
             raw,
             next_id: AtomicU64::new(1),
+            forms_store,
         });
 
         // initialize (spec 4.7bis) : la réponse produit `ready`. J19 : il
@@ -1036,7 +1152,13 @@ impl Session {
     pub fn is_idle(&self) -> bool {
         let r = self.reducer.lock().unwrap();
         // J18 : une commande du mobile en file compte comme un tour à venir.
-        !r.in_turn() && r.questions.is_empty() && !r.has_foreign_pending()
+        // J19 : un formulaire en attente (`formulaire_attendre` d'un
+        // sous-agent) compte comme une question (repli de mise à jour,
+        // décision 27 choix 10).
+        !r.in_turn()
+            && r.questions.is_empty()
+            && !r.has_foreign_pending()
+            && r.forms().waiting().is_empty()
     }
 
     /// Attend le repos (ou la fin du processus) ; faux au-delà du délai.
@@ -1420,7 +1542,35 @@ impl Session {
                 Action::Resolve { .. } => {}
             }
         }
+        // Session au repos : la réponse part au fil principal tout de suite.
+        self.forms_after(&mut r, t);
         Ok(())
+    }
+
+    /// J19 : `form_resend` : les réponses du formulaire interrompu
+    /// `form_id` (relu à la reprise) partent au fil principal, en un
+    /// message utilisateur, tout de suite si la session est au repos, sinon
+    /// au prochain repos. `InvalidArgument` si le formulaire est inconnu,
+    /// pas interrompu ou sans réponse.
+    pub fn resend_form(&self, form_id: &str) -> Result<(), CoreError> {
+        if !self.is_running() {
+            return Err(CoreError::NotRunning);
+        }
+        let t = now_ms();
+        let mut r = self.reducer.lock().unwrap();
+        r.form_resend(form_id).map_err(CoreError::InvalidArgument)?;
+        self.forms_after(&mut r, t);
+        Ok(())
+    }
+
+    fn forms_after(&self, r: &mut Reducer, t: u64) {
+        forms_after(
+            r,
+            &self.emitter,
+            &|l| self.write(l).is_ok(),
+            self.forms_store.as_deref(),
+            t,
+        );
     }
 
     /// Ferme stdin, attend 3 s, puis tue l'arbre par le Job Object.
@@ -1480,6 +1630,43 @@ pub(crate) fn send_then_close_question(
     send(input)?;
     emit(r.close_question(request_id, reason));
     Ok(())
+}
+
+/// J19 : après un changement, verrou du réducteur tenu : si la session est
+/// au repos, les messages en file pour le fil principal partent en **un**
+/// message utilisateur (`user_message` `Form`), marqués remis seulement
+/// une fois écrit ; puis les formulaires changés sont écrits sur disque.
+fn forms_after(
+    r: &mut Reducer,
+    em: &Emitter,
+    write: &dyn Fn(String) -> bool,
+    store: Option<&FormsStore>,
+    t: u64,
+) {
+    if r.ready_for_form_flush() {
+        if let Some(batch) = r.take_form_messages_for_main() {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            if write(outbound::user_message_with_uuid(&batch.text, &uuid)) {
+                em.emit_actions(r.form_user_sent(&batch.text, &uuid), t);
+                em.emit_actions(r.form_messages_sent_to_main(&batch), t);
+            } else {
+                tracing::warn!(
+                    "réponses de formulaire non envoyées au fil principal : gardées en file"
+                );
+            }
+        }
+    }
+    save_forms(r, store, t);
+}
+
+/// J19 : formulaires changés écrits sur disque (tâche d'écriture).
+fn save_forms(r: &mut Reducer, store: Option<&FormsStore>, t: u64) {
+    let Some(store) = store else {
+        return;
+    };
+    for rec in r.take_form_records(t) {
+        store.save(&rec);
+    }
 }
 
 /// Exécute les actions du réducteur `r` (verrou tenu par l'appelant) : une

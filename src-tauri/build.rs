@@ -53,6 +53,9 @@ const COMMANDS: &[&str] = &[
     // J18 : accès mobile (Remote Control de claude.ai/code).
     "remote_control",
     "open_url",
+    // J19 : formulaire dynamique natif.
+    "form_answer",
+    "form_resend",
 ];
 
 /// Fichiers du contrat, relatifs à la racine du dépôt. Un dossier compte pour

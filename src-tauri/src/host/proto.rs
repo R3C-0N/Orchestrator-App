@@ -24,14 +24,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::events::CoreEvent;
 use crate::api::types::{
-    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
-    SessionKey, SessionResync, SessionStarted, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, FormAnswer, HistoryLoaded, InterruptAck,
+    RemoteControlRequest, SessionKey, SessionResync, SessionStarted, SkipReason,
 };
 
 /// Version du protocole (hors enveloppe figée). Incrémentée à chaque
 /// changement de [`Request`], [`Response`] ou [`Push`]. 2 : J18
-/// ([`Request::RemoteControl`], [`Response::Bridge`]).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// ([`Request::RemoteControl`], [`Response::Bridge`]). 3 : J19
+/// ([`Request::FormAnswer`], [`Request::FormResend`] ; événements des
+/// formulaires dans les lots).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Taille maximale d'une trame (un `attach` de 10 000 événements tient
 /// largement en dessous).
@@ -167,6 +169,19 @@ pub enum Request {
     RemoteControl {
         session: SessionKey,
         req: RemoteControlRequest,
+    },
+    /// J19 : réponse de l'utilisateur à un formulaire dynamique
+    /// ([`Response::Done`]).
+    FormAnswer {
+        session: SessionKey,
+        form_id: String,
+        answer: FormAnswer,
+    },
+    /// J19 : réponses d'un formulaire interrompu renvoyées au fil principal
+    /// ([`Response::Done`]).
+    FormResend {
+        session: SessionKey,
+        form_id: String,
     },
 }
 

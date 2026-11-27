@@ -22,6 +22,11 @@
 //!   [`Forms::main_delivered`]). Si le CLI annule un appel déjà répondu dans
 //!   la même fenêtre (`notifications/cancelled` lu après l'envoi), ses
 //!   messages repassent en file ([`CancelOutcome::Requeued`]).
+//! - **Persistance** (étape B) : chaque formulaire changé est noté
+//!   ([`Forms::take_dirty`]) et écrit par le superviseur en [`FormRecord`]
+//!   (`sessions::forms_store`) ; à la reprise, les formulaires relus sont
+//!   **interrompus** ([`Forms::restore`]) : plus de réponse, mais leurs
+//!   réponses peuvent être renvoyées au fil principal ([`Forms::resend`]).
 //! - **Fil d'un appel** : `tools/call` ne porte pas d'identifiant d'agent ;
 //!   le fil se déduit du `tool_use` de même id (`_meta`
 //!   `claudecode/toolUseId`), lu juste avant sur stdout
@@ -30,8 +35,9 @@
 //! Déterministe : ids `f1`, `f2`… et `m1`, `m2`… par session, heure passée
 //! en argument (rejeu des fixtures, instantanés).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::events::{
@@ -65,9 +71,22 @@ const KEEP_TOOL_THREADS: usize = 256;
 /// Appels répondus gardés pour une annulation tardive.
 const KEEP_ANSWERED_CALLS: usize = 32;
 
+/// Version du format de [`FormRecord`].
+pub const RECORD_FORMAT: u32 = 1;
+
 /// Réponse de `formulaire_attendre` au fil principal quand rien n'est arrivé.
 pub const NOTHING_YET: &str = "Rien pour l'instant. Les réponses arriveront en message \
 utilisateur quand la session sera au repos ; inutile de rappeler formulaire_attendre.";
+
+/// Réponse de `formulaire_attendre` quand la session est suivie sur mobile
+/// et que personne n'a répondu dans le délai (décision 27, choix 6).
+pub fn away_text(form_id: &str, minutes: u64) -> String {
+    format!(
+        "L'utilisateur n'est pas devant l'app (session suivie sur mobile) : aucune réponse au \
+         formulaire {form_id} depuis {minutes} min. Pose ta question en texte dans la conversation, \
+         ou rappelle formulaire_attendre plus tard (le formulaire reste ouvert)."
+    )
+}
 
 /// `mid` remis, par formulaire : `(form_id, mids)`.
 pub type PerForm = Vec<(String, Vec<String>)>;
@@ -155,7 +174,7 @@ pub struct FormChange {
 }
 
 /// Réponse retenue pour une question (version, résumé, clés).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Stored {
     version: u32,
     /// Résumé (`resume` du moteur du skill), pour « au lieu de : … ».
@@ -186,8 +205,47 @@ pub struct Form {
     /// Sous-agent qui l'a ouvert, terminé (mention pour le fil principal) :
     /// ses messages partent au fil principal.
     pub orphan_of: Option<String>,
+    /// Relu à la reprise : ouvert par un processus précédent, plus de
+    /// réponse possible.
+    pub interrupted: bool,
+    /// Conversation (`session_id` du CLI) où il a été ouvert ; `None` tant
+    /// que `system/init` n'est pas lu (fixé à l'écriture).
+    pub cli_session: Option<String>,
+    /// `form_resend` demandé : toutes ses réponses partent au fil principal
+    /// au prochain repos.
+    resend: bool,
     /// Taille des questions sérialisées.
     q_bytes: usize,
+}
+
+/// Une réponse retenue, telle qu'écrite sur disque.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredRecord {
+    pub q: String,
+    #[serde(flatten)]
+    stored: Stored,
+}
+
+/// Un formulaire tel qu'écrit sur disque (un fichier JSON par formulaire,
+/// `sessions::forms_store`) et relu à la reprise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormRecord {
+    /// [`RECORD_FORMAT`].
+    pub format: u32,
+    /// `session_id` du CLI (dossier du fichier).
+    pub cli_session: String,
+    /// Heure de l'écriture (ms).
+    pub saved_at: u64,
+    pub form: FormView,
+    pub answers: Vec<StoredRecord>,
+    pub messages: Vec<FormMessageView>,
+    pub acks: Vec<FormAck>,
+    pub notes: Vec<FormNote>,
+    pub finished: bool,
+    #[serde(default)]
+    pub orphan_of: Option<String>,
+    #[serde(default)]
+    pub interrupted: bool,
 }
 
 impl Form {
@@ -281,10 +339,54 @@ impl Form {
     }
 
     /// Ses messages vont au fil principal (ouvert par lui, ou sous-agent
-    /// terminé).
+    /// terminé ; pas un formulaire interrompu, sauf `form_resend`).
     fn for_main(&self) -> bool {
-        self.view.thread == ThreadId::main() || self.orphan_of.is_some()
+        !self.interrupted && (self.view.thread == ThreadId::main() || self.orphan_of.is_some())
     }
+
+    /// État complet pour le disque.
+    pub fn record(&self, cli_session: &str, saved_at: u64) -> FormRecord {
+        let mut answers: Vec<StoredRecord> = self
+            .answers
+            .iter()
+            .map(|(q, s)| StoredRecord {
+                q: q.clone(),
+                stored: s.clone(),
+            })
+            .collect();
+        answers.sort_by(|a, b| a.q.cmp(&b.q));
+        FormRecord {
+            format: RECORD_FORMAT,
+            cli_session: cli_session.to_string(),
+            saved_at,
+            form: self.view.clone(),
+            answers,
+            messages: self.messages.clone(),
+            acks: self.acks.clone(),
+            notes: self.notes.clone(),
+            finished: self.finished,
+            orphan_of: self.orphan_of.clone(),
+            interrupted: self.interrupted,
+        }
+    }
+}
+
+/// Outils de l'agent sur un formulaire interrompu : refusés.
+fn refuse_interrupted(f: &Form) -> Result<(), String> {
+    if f.interrupted {
+        return Err(format!(
+            "formulaire {} interrompu (ouvert avant la reprise de la session) : en ouvrir un nouveau",
+            f.view.id
+        ));
+    }
+    Ok(())
+}
+
+/// Numéro de `f12` ou `m7` (`prefix` compris) ; 0 sinon.
+fn number_of(id: &str, prefix: char) -> u64 {
+    id.strip_prefix(prefix)
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
 
 /// Formulaires d'une session.
@@ -302,6 +404,8 @@ pub struct Forms {
     gen: u64,
     /// Derniers appels répondus (annulation tardive).
     answered: VecDeque<AnsweredCall>,
+    /// Formulaires changés depuis la dernière écriture sur disque.
+    dirty: BTreeSet<String>,
 }
 
 impl Forms {
@@ -325,11 +429,100 @@ impl Forms {
         self.forms.iter().find(|f| f.view.id == id)
     }
 
+    /// Formulaire `id`, à modifier : noté pour l'écriture sur disque.
     fn get_mut(&mut self, id: &str) -> Result<&mut Form, String> {
-        self.forms
+        let f = self
+            .forms
             .iter_mut()
             .find(|f| f.view.id == id)
-            .ok_or_else(|| format!("formulaire inconnu : {id}"))
+            .ok_or_else(|| format!("formulaire inconnu : {id}"))?;
+        self.dirty.insert(id.to_string());
+        Ok(f)
+    }
+
+    /// Formulaires changés depuis le dernier appel (écriture sur disque).
+    pub fn take_dirty(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.dirty).into_iter().collect()
+    }
+
+    /// Remet `ids` à écrire (écriture impossible pour l'instant).
+    pub fn keep_dirty(&mut self, ids: Vec<String>) {
+        self.dirty.extend(ids);
+    }
+
+    /// Fixe la conversation des formulaires qui n'en ont pas encore
+    /// (ouverts avant la lecture de `system/init`).
+    pub fn set_cli_session(&mut self, cli_session: &str) {
+        for f in self.forms.iter_mut().filter(|f| f.cli_session.is_none()) {
+            f.cli_session = Some(cli_session.to_string());
+        }
+    }
+
+    /// Reprise (`--resume`) : formulaires d'un processus précédent, relus
+    /// sur disque, ajoutés **interrompus** (ids déjà connus ignorés). Les
+    /// numéros `f…` et `m…` continuent après les leurs. Rend ceux ajoutés.
+    pub fn restore(&mut self, records: Vec<FormRecord>) -> Vec<&Form> {
+        let mut added = Vec::new();
+        for r in records {
+            if r.format != RECORD_FORMAT || self.get(&r.form.id).is_some() {
+                continue;
+            }
+            self.next_form = self.next_form.max(number_of(&r.form.id, 'f'));
+            for m in &r.messages {
+                self.next_mid = self.next_mid.max(number_of(&m.mid, 'm'));
+            }
+            let q_bytes = r
+                .form
+                .questions
+                .iter()
+                .map(|q| serde_json::to_string(q).map_or(0, |s| s.len()))
+                .sum();
+            added.push(r.form.id.clone());
+            self.forms.push(Form {
+                view: r.form,
+                answers: r.answers.into_iter().map(|a| (a.q, a.stored)).collect(),
+                messages: r.messages,
+                acks: r.acks,
+                notes: r.notes,
+                finished: r.finished,
+                orphan_of: r.orphan_of,
+                interrupted: true,
+                cli_session: Some(r.cli_session),
+                resend: false,
+                q_bytes,
+            });
+        }
+        self.forms.sort_by_key(|f| number_of(&f.view.id, 'f'));
+        self.forms
+            .iter()
+            .filter(|f| added.contains(&f.view.id))
+            .collect()
+    }
+
+    /// `form_resend` : les réponses d'un formulaire **interrompu** partiront
+    /// au fil principal au prochain repos ([`Forms::take_for_main`]).
+    pub fn resend(&mut self, form_id: &str) -> Result<(), String> {
+        let f = self.get_mut(form_id)?;
+        if !f.interrupted {
+            return Err(format!(
+                "formulaire {form_id} en cours : ses réponses partent déjà à l'agent"
+            ));
+        }
+        if f.messages.is_empty() {
+            return Err(format!("formulaire {form_id} : aucune réponse à renvoyer"));
+        }
+        f.resend = true;
+        Ok(())
+    }
+
+    /// Session exposée sur mobile : appels qui attendent depuis `after_ms`
+    /// ou plus (retirés), pour leur rendre « pas devant l'app ».
+    pub fn take_away(&mut self, now: u64, after_ms: u64) -> Vec<WaitingCall> {
+        let (gone, kept) = std::mem::take(&mut self.waits)
+            .into_iter()
+            .partition(|w| now.saturating_sub(w.since) >= after_ms);
+        self.waits = kept;
+        gone
     }
 
     /// Mémoire de tous les formulaires.
@@ -428,8 +621,12 @@ impl Forms {
             notes: Vec::new(),
             finished: false,
             orphan_of: None,
+            interrupted: false,
+            cli_session: None,
+            resend: false,
             q_bytes,
         });
+        self.dirty.insert(view.id.clone());
         Ok(view)
     }
 
@@ -450,6 +647,7 @@ impl Forms {
             .iter()
             .find(|f| f.view.id == id)
             .ok_or_else(|| format!("formulaire inconnu : {id}"))?;
+        refuse_interrupted(form)?;
         for a in &acks {
             if !form.messages.iter().any(|m| m.mid == a.mid) {
                 return Err(format!("accusé : message inconnu {}", a.mid));
@@ -556,7 +754,10 @@ impl Forms {
     /// ([`WaitOutcome::Pending`], appel gardé).
     pub fn wait(&mut self, args: &Value, call: WaitingCall) -> Result<WaitOutcome, String> {
         let id = text_arg(args, "id")?.ok_or("id manquant")?;
-        let form = self.get_mut(&id)?;
+        let form = self
+            .get(&id)
+            .ok_or_else(|| format!("formulaire inconnu : {id}"))?;
+        refuse_interrupted(form)?;
         if let Some((text, mids)) = form.pending() {
             return Ok(WaitOutcome::Ready(Delivery {
                 form_id: id,
@@ -581,7 +782,16 @@ impl Forms {
         answer: &FormAnswer,
         now: u64,
     ) -> Result<FormMessageView, String> {
-        let form = self.get_mut(form_id)?;
+        let form = self
+            .forms
+            .iter()
+            .find(|f| f.view.id == form_id)
+            .ok_or_else(|| format!("formulaire inconnu : {form_id}"))?;
+        if form.interrupted {
+            return Err(format!(
+                "formulaire {form_id} interrompu (session précédente) : plus de réponse ; renvoyer ses réponses au fil principal (form_resend)"
+            ));
+        }
         let built = build_message(form, answer)?;
         if form.messages.len() >= MAX_MESSAGES {
             return Err(format!("{MAX_MESSAGES} messages au plus par formulaire"));
@@ -692,8 +902,13 @@ impl Forms {
             .partition(|w| &w.thread == thread);
         self.waits = kept;
         if thread != &ThreadId::main() {
-            for f in self.forms.iter_mut().filter(|f| &f.view.thread == thread) {
-                f.orphan_of.get_or_insert_with(|| mention.to_string());
+            for f in self
+                .forms
+                .iter_mut()
+                .filter(|f| &f.view.thread == thread && f.orphan_of.is_none())
+            {
+                f.orphan_of = Some(mention.to_string());
+                self.dirty.insert(f.view.id.clone());
             }
         }
         gone
@@ -714,7 +929,25 @@ impl Forms {
     pub fn take_for_main(&self) -> Option<MainBatch> {
         let mut texts = Vec::new();
         let mut per_form = Vec::new();
-        for f in self.forms.iter().filter(|f| f.for_main()) {
+        for f in &self.forms {
+            // `form_resend` : toutes ses réponses, remises ou non.
+            if f.resend {
+                let lines: Vec<&str> = f.messages.iter().map(|m| m.text.as_str()).collect();
+                texts.push(format!(
+                    "Formulaire {} « {} » (interrompu : session précédente), réponses renvoyées :\n{}",
+                    f.view.id,
+                    f.view.titre,
+                    lines.join("\n")
+                ));
+                per_form.push((
+                    f.view.id.clone(),
+                    f.messages.iter().map(|m| m.mid.clone()).collect(),
+                ));
+                continue;
+            }
+            if !f.for_main() {
+                continue;
+            }
             // Un appel en attente sur ce formulaire prend ses messages.
             if self.waits.iter().any(|w| w.form_id == f.view.id) {
                 continue;
@@ -735,8 +968,15 @@ impl Forms {
     pub fn main_delivered(&mut self, per_form: &PerForm) -> PerForm {
         let mut out = Vec::new();
         for (id, mids) in per_form {
+            let resent = match self.get_mut(id) {
+                Ok(f) => std::mem::replace(&mut f.resend, false),
+                Err(_) => false,
+            };
             let changed = self.delivered(id, mids, None);
-            if !changed.is_empty() {
+            // Renvoi : tous ses messages sont partis, même déjà remis.
+            if resent {
+                out.push((id.clone(), mids.clone()));
+            } else if !changed.is_empty() {
                 out.push((id.clone(), changed));
             }
         }

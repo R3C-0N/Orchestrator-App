@@ -22,8 +22,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::proto::{Frame, Push, Response, StartMain};
 use crate::api::types::{
-    Answers, BridgeInfo, CoreError, ExitInfo, HistoryLoaded, InterruptAck, RemoteControlRequest,
-    SessionKey, SessionResync, SessionRole, SessionStarted, SkipReason,
+    Answers, BridgeInfo, CoreError, ExitInfo, FormAnswer, HistoryLoaded, InterruptAck,
+    RemoteControlRequest, SessionKey, SessionResync, SessionRole, SessionStarted, SkipReason,
 };
 use crate::process::locate::{display_path, locate_claude};
 use crate::process::spawn::{validate_launch_options, LaunchOptions};
@@ -542,6 +542,22 @@ impl Registry {
         reason: SkipReason,
     ) -> Result<(), CoreError> {
         self.get(key)?.skip_question(request_id, reason)
+    }
+
+    /// J19 : réponse à un formulaire (refusée, sans rien changer, si la
+    /// question a changé de version, est masquée ou inconnue).
+    pub fn answer_form(
+        &self,
+        key: &SessionKey,
+        form_id: &str,
+        answer: &FormAnswer,
+    ) -> Result<(), CoreError> {
+        self.get(key)?.answer_form(form_id, answer)
+    }
+
+    /// J19 : réponses d'un formulaire interrompu renvoyées au fil principal.
+    pub fn resend_form(&self, key: &SessionKey, form_id: &str) -> Result<(), CoreError> {
+        self.get(key)?.resend_form(form_id)
     }
 
     /// Arrête une session et la retire de la table.

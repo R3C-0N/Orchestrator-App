@@ -70,7 +70,8 @@ use crate::protocol::outbound;
 
 use super::agents::AgentRegistry;
 use super::forms::{
-    CallRef, CancelOutcome, FormChange, Forms, MainBatch, WaitOutcome, WaitingCall, NOTHING_YET,
+    away_text, CallRef, CancelOutcome, FormChange, FormRecord, Forms, MainBatch, WaitOutcome,
+    WaitingCall, NOTHING_YET,
 };
 use super::threads::{thread_of, BlockCounters};
 
@@ -175,6 +176,9 @@ pub struct Reducer {
     bridge: BridgeView,
     /// J19 : formulaires et serveur MCP `orchestrator`.
     forms: Forms,
+    /// J19 : `session_id` du CLI (`system/init`, ou celui de `--resume`
+    /// avant) : dossier des formulaires écrits sur disque.
+    cli_session: Option<String>,
 }
 
 /// Heure système en ms depuis l'epoch.
@@ -283,6 +287,108 @@ impl Reducer {
             }
         }
         out
+    }
+
+    /// J19 : conversation du CLI connue avant `system/init` (`--resume`).
+    pub fn set_cli_session(&mut self, id: &str) {
+        self.cli_session = Some(id.to_string());
+        self.forms.set_cli_session(id);
+    }
+
+    /// J19 : `session_id` du CLI, s'il est connu.
+    pub fn cli_session(&self) -> Option<&str> {
+        self.cli_session.as_deref()
+    }
+
+    /// J19 : moment d'envoyer au fil principal les messages en file (choix
+    /// 2) : session prête et au repos, sans question ni commande du mobile
+    /// en cours. Un appel `formulaire_attendre` en attente garde les
+    /// messages de son formulaire ([`Forms::take_for_main`]) sans bloquer
+    /// les autres.
+    pub fn ready_for_form_flush(&self) -> bool {
+        self.state == Some(SessionState::Idle)
+            && self.questions.is_empty()
+            && !self.has_foreign_pending()
+    }
+
+    /// J19 : message des formulaires écrit sur stdin (uuid `uuid`) :
+    /// `user_message` `Form`, puis `status` `Requesting`.
+    pub fn form_user_sent(&mut self, text: &str, uuid: &str) -> Vec<Action> {
+        if self.state == Some(SessionState::Exited) {
+            return vec![];
+        }
+        push_bounded(&mut self.sent_uuids, uuid.to_string(), KEEP_UUIDS);
+        self.foreign_turn = None;
+        let mut out = vec![Action::Emit(EventBody::UserMessage {
+            thread: ThreadId::main(),
+            uuid: Some(uuid.to_string()),
+            text: text.to_string(),
+            origin: UserOrigin::Form,
+        })];
+        self.set_state(SessionState::Requesting, &mut out);
+        out
+    }
+
+    /// J19 : `form_resend` : les réponses du formulaire interrompu
+    /// `form_id` partiront au fil principal au prochain repos.
+    pub fn form_resend(&mut self, form_id: &str) -> Result<(), String> {
+        if self.state == Some(SessionState::Exited) {
+            return Err("session arrêtée".into());
+        }
+        self.forms.resend(form_id)
+    }
+
+    /// J19 : reprise : formulaires d'un processus précédent relus sur
+    /// disque, ajoutés interrompus ; `form_restored` pour chacun.
+    pub fn restore_forms(&mut self, records: Vec<FormRecord>) -> Vec<Action> {
+        self.forms
+            .restore(records)
+            .into_iter()
+            .map(|f| {
+                Action::Emit(EventBody::FormRestored {
+                    form: f.view.clone(),
+                    messages: f.messages.clone(),
+                    acks: f.acks.clone(),
+                    notes: f.notes.clone(),
+                    finished: f.finished,
+                })
+            })
+            .collect()
+    }
+
+    /// J19 : battement du superviseur. Pont `connected` (session suivie
+    /// sur mobile) : chaque appel qui attend depuis `away_ms` reçoit
+    /// « l'utilisateur n'est pas devant l'app » (`form_call` `Away`).
+    pub fn forms_tick(&mut self, now: u64, away_ms: u64) -> Vec<Action> {
+        if self.state == Some(SessionState::Exited)
+            || self.bridge.state != Some(BridgeState::Connected)
+        {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        for w in self.forms.take_away(now, away_ms) {
+            let text = away_text(&w.form_id, away_ms / 60_000);
+            out.push(Action::Write(outbound::mcp_response(
+                &w.request_id,
+                mcp::rpc_result(&w.rpc_id, mcp::tool_text(&text, false)),
+            )));
+            push_form_call(&mut out, &w, FormCallState::Away);
+        }
+        out
+    }
+
+    /// J19 : formulaires changés, à écrire sur disque (`saved_at` = `now`).
+    /// Sans `session_id` connu, ils restent à écrire.
+    pub fn take_form_records(&mut self, now: u64) -> Vec<FormRecord> {
+        let ids = self.forms.take_dirty();
+        let Some(current) = self.cli_session.clone() else {
+            self.forms.keep_dirty(ids);
+            return vec![];
+        };
+        ids.iter()
+            .filter_map(|id| self.forms.get(id))
+            .map(|f| f.record(f.cli_session.as_deref().unwrap_or(&current), now))
+            .collect()
     }
 
     /// J19 : messages en file pour le fil principal (ses formulaires, et
@@ -738,6 +844,10 @@ impl Reducer {
         match sys {
             SystemMessage::Init(i) => {
                 self.capabilities = i.capabilities.clone();
+                if let Some(id) = i.session_id.as_deref().filter(|s| !s.is_empty()) {
+                    self.cli_session = Some(id.to_string());
+                    self.forms.set_cli_session(id);
+                }
                 let version = i.claude_code_version.clone();
                 if let Some(ver) = &version {
                     self.check_version(ver, out);

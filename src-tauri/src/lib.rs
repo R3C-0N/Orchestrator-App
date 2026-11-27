@@ -117,6 +117,8 @@ pub fn run() {
             commands::remote_control,
             commands::open_url,
             commands::answer_question,
+            commands::form_answer,
+            commands::form_resend,
             commands::skip_question,
             commands::list_projects,
             commands::list_sessions,

@@ -23,9 +23,9 @@ use super::backend::{BackendKind, SessionBackend};
 use super::events::{CoreEvent, EventBody, NoticeLevel};
 use super::remote::RemoteBackend;
 use super::types::{
-    Answers, BridgeInfo, CoreError, Diagnostics, ExitInfo, HistoryLoaded, InterruptAck, LaunchInfo,
-    ProjectSummary, RemoteControlRequest, SessionKey, SessionResync, SessionRole, SessionStarted,
-    SessionSummary, SkipReason,
+    Answers, BridgeInfo, CoreError, Diagnostics, ExitInfo, FormAnswer, HistoryLoaded, InterruptAck,
+    LaunchInfo, ProjectSummary, RemoteControlRequest, SessionKey, SessionResync, SessionRole,
+    SessionStarted, SessionSummary, SkipReason,
 };
 use crate::host::client::{ClientConfig, HostStatus};
 use crate::host::proto::StartMain;
@@ -1408,6 +1408,33 @@ impl AppState {
             .await
     }
 
+    /// J19 : corps de `form_answer`, sous le verrou d'envoi : la réponse
+    /// peut partir au fil principal en message utilisateur (session au
+    /// repos), dans l'ordre des envois.
+    pub async fn form_answer_ordered(
+        &self,
+        session: SessionKey,
+        form_id: String,
+        answer: FormAnswer,
+    ) -> Result<(), CoreError> {
+        let lock = self.send_lock(&session);
+        let _one = lock.lock().await;
+        let b = self.backend_for(&session).await;
+        b.get().answer_form(session, form_id, answer).await
+    }
+
+    /// J19 : corps de `form_resend`, sous le verrou d'envoi.
+    pub async fn form_resend_ordered(
+        &self,
+        session: SessionKey,
+        form_id: String,
+    ) -> Result<(), CoreError> {
+        let lock = self.send_lock(&session);
+        let _one = lock.lock().await;
+        let b = self.backend_for(&session).await;
+        b.get().resend_form(session, form_id).await
+    }
+
     /// J17 : corps de `skip_question`, sous le verrou d'envoi.
     pub async fn skip_ordered(
         &self,
@@ -1445,7 +1472,8 @@ impl AppState {
                     ..LaunchOptions::default()
                 },
                 Some(page),
-                SessionConfig::default(),
+                // J19 : formulaires écrits sous `%LOCALAPPDATA%\orchestrator`.
+                SessionConfig::for_app(),
             )
             .await?;
         // Onglets de l'interface : plusieurs sessions principales vivent côte à
@@ -1566,6 +1594,25 @@ impl AppState {
         self.refuse_improve(session, "la réponse à une question")?;
         self.get(session)?
             .answer_question(request_id, answers, response)
+    }
+
+    /// J19 : corps de `form_answer` pour une session dans l'app (mode
+    /// local). Session d'amélioration : refusée (pas de serveur de
+    /// formulaires).
+    pub fn answer_form(
+        &self,
+        session: &SessionKey,
+        form_id: &str,
+        answer: &FormAnswer,
+    ) -> Result<(), CoreError> {
+        self.refuse_improve(session, "la réponse à un formulaire")?;
+        self.get(session)?.answer_form(form_id, answer)
+    }
+
+    /// J19 : corps de `form_resend` pour une session dans l'app.
+    pub fn resend_form(&self, session: &SessionKey, form_id: &str) -> Result<(), CoreError> {
+        self.refuse_improve(session, "le renvoi d'un formulaire")?;
+        self.get(session)?.resend_form(form_id)
     }
 
     /// Corps de la commande `skip_question` : refusée pour une session
@@ -1738,6 +1785,37 @@ pub async fn skip_question(
     reason: SkipReason,
 ) -> Result<(), CoreError> {
     state.skip_ordered(session, request_id, reason).await
+}
+
+/// J19 : réponse de l'utilisateur au formulaire `form_id` (décision 27).
+/// `answer.version` : version de la question affichée ; refusée
+/// (`InvalidArgument`, rien n'est changé) si l'agent l'a modifiée depuis,
+/// si la question est masquée (`si`) ou inconnue, si le formulaire est
+/// interrompu. Le message fabriqué revient en `form_message` ; il part à
+/// l'agent qui attend (`form_delivered`), sinon au fil principal en message
+/// utilisateur quand la session est au repos (`user_message` d'origine `Form`).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn form_answer(
+    state: State<'_, AppState>,
+    session: SessionKey,
+    form_id: String,
+    answer: FormAnswer,
+) -> Result<(), CoreError> {
+    state.form_answer_ordered(session, form_id, answer).await
+}
+
+/// J19 : renvoie au fil principal les réponses du formulaire interrompu
+/// `form_id` (relu à la reprise, `form_restored`), en un message
+/// utilisateur, tout de suite si la session est au repos, sinon au prochain
+/// repos. `InvalidArgument` si le formulaire est inconnu, en cours ou sans
+/// réponse.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn form_resend(
+    state: State<'_, AppState>,
+    session: SessionKey,
+    form_id: String,
+) -> Result<(), CoreError> {
+    state.form_resend_ordered(session, form_id).await
 }
 
 fn projects_root() -> Result<PathBuf, CoreError> {
