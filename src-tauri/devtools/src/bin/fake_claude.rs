@@ -26,6 +26,7 @@
 //! | `--fake-rc refuse` | `remote_control` `enabled:true` refusé : « Remote Control cannot be enabled from inside a remote session » |
 //! | `--fake-rc slow` | comme `ok`, réponse après 6 s (plus que `CONTROL_TIMEOUT`, moins que `REMOTE_CONTROL_TIMEOUT`) |
 //! | `--fake-rc unavailable`, `--fake-rc-unavailable` | `remote_control_available:false` dans `initialize`, et `remote_control` refusé |
+//! | `--fake-mcp` | J19 : serveur MCP « sdk » de l'app (`t20`, `t21`). Si `initialize` déclare `orchestrator` dans `sdkMcpServers`, poignée de main **avant** la réponse à `initialize` (`mcp_message` `initialize`, `notifications/initialized`, `tools/list`), compte rendu sur stderr (`FAKE_MCP tools=… alwaysLoad=…`, ou `FAKE_MCP none` sans déclaration) ; chaque `control_response` reçue est réémise sur stdout (écho de `--replay-user-messages`). Messages : `mcp:ouvrir` (fil principal : `formulaire_ouvrir` puis `formulaire_attendre` sur l'id rendu), `mcp:agent <id>` (sous-agent qui appelle `formulaire_attendre` et attend sa réponse ; `interrupt` ou `stop_task` pendant l'attente : `notifications/cancelled`) |
 //! | `--fake-remote-message T` | après `bridge_state connected`, joue un tour lancé « du mobile » : `command_lifecycle` `queued`/`started` d'un `command_uuid` inconnu, écho `isReplay` du texte `T` avec `origin:{kind:"human"}`, tour, `result`, `command_lifecycle` `completed`, `system/post_turn_summary` |
 //!
 //! Chaque message reçu sur stdin revient en écho `user` `isReplay:true`
@@ -37,7 +38,8 @@
 //! Le pid du petit-enfant (`orphan-stdout`) est écrit sur stderr :
 //! `GRANDCHILD_PID <pid>`.
 
-use std::io::{self, BufRead, Write};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, Lines, StdinLock, Write};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
@@ -61,6 +63,8 @@ struct Opts {
     /// `ok`, `refuse`, `slow`, `unavailable`.
     rc: String,
     remote_message: Option<String>,
+    /// J19 : `--fake-mcp`.
+    mcp: bool,
 }
 
 const RC_REFUSED: &str = "Remote Control cannot be enabled from inside a remote session";
@@ -80,6 +84,7 @@ fn parse_opts() -> Opts {
         ignore_stdin_eof: false,
         rc: "ok".into(),
         remote_message: None,
+        mcp: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -116,6 +121,7 @@ fn parse_opts() -> Opts {
                 i += 1;
             }
             "--fake-rc-unavailable" => o.rc = "unavailable".into(),
+            "--fake-mcp" => o.mcp = true,
             "--fake-remote-message" => {
                 o.remote_message = Some(val());
                 i += 1;
@@ -245,8 +251,21 @@ fn remote_control(id: &str, req: &Value, o: &Opts) -> bool {
 }
 
 fn system_init(o: &Opts) -> Value {
+    let (tools, servers) = if MCP_READY.load(std::sync::atomic::Ordering::SeqCst) {
+        (
+            json!([
+                "Bash",
+                "mcp__orchestrator__formulaire_ouvrir",
+                "mcp__orchestrator__formulaire_modifier",
+                "mcp__orchestrator__formulaire_attendre"
+            ]),
+            json!([{"name": "orchestrator", "status": "connected", "source": "sdk"}]),
+        )
+    } else {
+        (json!(["Bash"]), json!([]))
+    };
     json!({"type": "system", "subtype": "init", "cwd": ".", "session_id": SESSION_ID,
-           "tools": ["Bash"], "mcp_servers": [], "model": "claude-haiku-5",
+           "tools": tools, "mcp_servers": servers, "model": "claude-haiku-5",
            "permissionMode": "bypassPermissions", "slash_commands": ["review"],
            "skills": [], "claude_code_version": o.version,
            "capabilities": ["ask_user_question_unanswered_v1"],
@@ -334,6 +353,270 @@ fn remote_turn(o: &Opts, n: u32, text: &str) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// J19 : serveur MCP « sdk » de l'app (`--fake-mcp`)
+
+/// Poignée de main MCP faite (`system/init` annonce alors le serveur).
+static MCP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lignes de stdin, avec celles mises de côté pendant une attente.
+struct Input {
+    lines: Lines<StdinLock<'static>>,
+    held: VecDeque<String>,
+}
+
+impl Input {
+    fn next(&mut self) -> Option<String> {
+        if let Some(l) = self.held.pop_front() {
+            return Some(l);
+        }
+        self.lines.next().and_then(Result::ok)
+    }
+
+    /// Lit jusqu'à la `control_response` de `id` (réémise en écho) ; les
+    /// autres lignes sont gardées pour la boucle principale. `None` : fin de
+    /// stdin.
+    fn response_to(&mut self, id: &str) -> Option<Value> {
+        loop {
+            let line = self.lines.next()?.ok()?;
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if v["type"] == "control_response" && v["response"]["request_id"] == id {
+                out(&v);
+                return Some(v["response"].clone());
+            }
+            self.held.push_back(line);
+        }
+    }
+}
+
+/// `control_request` `mcp_message` du CLI vers l'app.
+fn send_mcp(message: Value) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    out(&json!({"type": "control_request", "request_id": id,
+        "request": {"subtype": "mcp_message", "server_name": "orchestrator", "message": message}}));
+    id
+}
+
+/// `mcp_message` puis attente de sa réponse : `mcp_response` de l'app.
+fn call_mcp(input: &mut Input, message: Value) -> Value {
+    let id = send_mcp(message);
+    let r = input.response_to(&id).unwrap_or(Value::Null);
+    r["response"]["mcp_response"].clone()
+}
+
+/// Poignée de main (`t20` l. 6 à 17), avant la réponse à `initialize`.
+fn mcp_handshake(input: &mut Input, o: &Opts) {
+    let init = call_mcp(
+        input,
+        json!({"method": "initialize", "params": {"protocolVersion": "2025-11-25",
+            "capabilities": {}, "clientInfo": {"name": "claude-code", "version": o.version}},
+            "jsonrpc": "2.0", "id": 0}),
+    );
+    call_mcp(
+        input,
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    );
+    let list = call_mcp(
+        input,
+        json!({"method": "tools/list", "jsonrpc": "2.0", "id": 1}),
+    );
+    let tools = list["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    let always = !tools.is_empty()
+        && tools
+            .iter()
+            .all(|t| t["_meta"]["anthropic/alwaysLoad"] == true);
+    err_line(&format!(
+        "FAKE_MCP server={} tools={} alwaysLoad={always}",
+        init["result"]["serverInfo"]["name"].as_str().unwrap_or("?"),
+        names.join(",")
+    ));
+    MCP_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn assistant_tool_use(n: &str, parent: Option<&str>, id: &str, name: &str, input: Value) -> Value {
+    json!({"type": "assistant", "message": {"model": "claude-haiku-5", "id": format!("msg_fake_{n}"),
+        "type": "message", "role": "assistant",
+        "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]},
+        "session_id": SESSION_ID, "parent_tool_use_id": parent,
+        "uuid": uuid::Uuid::new_v4().to_string()})
+}
+
+fn tool_result(parent: Option<&str>, tool_use_id: &str, text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": [
+        {"tool_use_id": tool_use_id, "type": "tool_result", "content": [{"type": "text", "text": text}]}]},
+        "session_id": SESSION_ID, "parent_tool_use_id": parent,
+        "uuid": uuid::Uuid::new_v4().to_string()})
+}
+
+fn assistant_text(n: &str, text: &str) -> Value {
+    json!({"type": "assistant", "message": {"model": "claude-haiku-5", "id": format!("msg_fake_{n}"),
+        "type": "message", "role": "assistant", "content": [{"type": "text", "text": text}]},
+        "session_id": SESSION_ID, "parent_tool_use_id": null,
+        "uuid": uuid::Uuid::new_v4().to_string()})
+}
+
+fn tool_call(rpc: u64, tool: &str, args: Value, tool_use_id: &str) -> Value {
+    json!({"method": "tools/call", "params": {"name": tool, "arguments": args,
+        "_meta": {"claudecode/toolUseId": tool_use_id, "progressToken": rpc}},
+        "jsonrpc": "2.0", "id": rpc})
+}
+
+fn text_of(mcp: &Value) -> String {
+    mcp["result"]["content"][0]["text"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| mcp.to_string())
+}
+
+/// `mcp:ouvrir` : le fil principal ouvre un formulaire puis appelle
+/// `formulaire_attendre` (qui revient tout de suite).
+fn mcp_open_turn(input: &mut Input, o: &Opts, n: u32, rpc: &mut u64, echo: &Value) {
+    out(&system_init(o));
+    out(echo);
+    let args = json!({"titre": "Essai", "questions": [{"id": "q1", "titre": "Style", "options": [
+        {"cle": "A", "titre": "Option A", "visuel": "<b>A</b>"},
+        {"cle": "B", "titre": "Option B", "visuel": "<i>B</i>"}]}]});
+    let open_id = format!("toolu_fake_open_{n}");
+    out(&assistant_tool_use(
+        &format!("{n}a"),
+        None,
+        &open_id,
+        "mcp__orchestrator__formulaire_ouvrir",
+        args.clone(),
+    ));
+    *rpc += 1;
+    let r = call_mcp(input, tool_call(*rpc, "formulaire_ouvrir", args, &open_id));
+    let opened = text_of(&r);
+    out(&tool_result(None, &open_id, &opened));
+    let form = opened.split_whitespace().nth(1).unwrap_or("f?").to_string();
+    let wait_id = format!("toolu_fake_wait_{n}");
+    out(&assistant_tool_use(
+        &format!("{n}b"),
+        None,
+        &wait_id,
+        "mcp__orchestrator__formulaire_attendre",
+        json!({"id": form}),
+    ));
+    *rpc += 1;
+    let r = call_mcp(
+        input,
+        tool_call(*rpc, "formulaire_attendre", json!({"id": form}), &wait_id),
+    );
+    let got = text_of(&r);
+    out(&tool_result(None, &wait_id, &got));
+    out(&assistant_text(
+        &format!("{n}c"),
+        &format!("{opened} | {got}"),
+    ));
+    out(&result("success", &got));
+}
+
+/// `mcp:agent <id>` : un sous-agent appelle `formulaire_attendre` et attend
+/// la réponse ; `interrupt` ou `stop_task` pendant l'attente l'annulent
+/// (`notifications/cancelled`, `t21` l. 124 et 189).
+fn mcp_agent_turn(input: &mut Input, o: &Opts, n: u32, rpc: &mut u64, echo: &Value, form: &str) {
+    out(&system_init(o));
+    out(echo);
+    let agent = format!("toolu_fake_agent_{n}");
+    let task = format!("task_fake_{n}");
+    out(&assistant_tool_use(
+        &format!("{n}a"),
+        None,
+        &agent,
+        "Agent",
+        json!({"description": "Attente du formulaire", "subagent_type": "general-purpose",
+               "run_in_background": false, "prompt": "attendre"}),
+    ));
+    out(
+        &json!({"type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": agent,
+        "description": "Attente du formulaire", "subagent_type": "general-purpose",
+        "is_backgrounded": false, "session_id": SESSION_ID, "uuid": uuid::Uuid::new_v4().to_string()}),
+    );
+    let wait_id = format!("toolu_fake_wait_{n}");
+    out(&assistant_tool_use(
+        &format!("{n}b"),
+        Some(&agent),
+        &wait_id,
+        "mcp__orchestrator__formulaire_attendre",
+        json!({"id": form}),
+    ));
+    *rpc += 1;
+    let call_rpc = *rpc;
+    let call = send_mcp(tool_call(
+        call_rpc,
+        "formulaire_attendre",
+        json!({"id": form}),
+        &wait_id,
+    ));
+    let notification = |status: &str| {
+        json!({"type": "system", "subtype": "task_notification", "task_id": task,
+               "tool_use_id": agent, "status": status, "summary": "Attente du formulaire",
+               "session_id": SESSION_ID, "uuid": uuid::Uuid::new_v4().to_string()})
+    };
+    loop {
+        let Some(line) = input.lines.next().and_then(Result::ok) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v["type"] == "control_response" {
+            out(&v);
+            if v["response"]["request_id"] != call.as_str() {
+                continue;
+            }
+            let got = text_of(&v["response"]["response"]["mcp_response"]);
+            out(&tool_result(Some(&agent), &wait_id, &got));
+            out(&notification("completed"));
+            out(&tool_result(None, &agent, &got));
+            out(&assistant_text(
+                &format!("{n}c"),
+                &format!("Réponse : {got}"),
+            ));
+            out(&result("success", &got));
+            return;
+        }
+        let sub = v["request"]["subtype"].as_str().unwrap_or_default();
+        if v["type"] != "control_request" || !matches!(sub, "interrupt" | "stop_task") {
+            input.held.push_back(line);
+            continue;
+        }
+        let id = v["request_id"].as_str().unwrap_or_default();
+        out(&control_success(id, json!({})));
+        let reason = if sub == "interrupt" {
+            "AbortError: remote-cancel"
+        } else {
+            "AbortError: The operation was aborted."
+        };
+        // Pas de `control_cancel_request` pour le `tools/call` : l'app le
+        // retire elle-même (`t21`).
+        call_mcp(
+            input,
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": call_rpc, "reason": reason}}),
+        );
+        if sub == "interrupt" {
+            out(&result("error_during_execution", ""));
+        } else {
+            out(&notification("stopped"));
+            out(&tool_result(
+                None,
+                &agent,
+                "[Request interrupted by user for tool use]",
+            ));
+            out(&assistant_text(&format!("{n}c"), "Sous-agent arrêté."));
+            out(&result("success", "Sous-agent arrêté."));
+        }
+        return;
+    }
+}
+
 fn spawn_grandchild() {
     let exe = std::env::current_exe().expect("current_exe");
     // stdout et stderr hérités : le petit-enfant garde les deux tuyaux ouverts.
@@ -380,10 +663,13 @@ fn main() {
         ));
     }
 
-    let stdin = io::stdin();
+    let mut input = Input {
+        lines: io::stdin().lock().lines(),
+        held: VecDeque::new(),
+    };
     let mut turns = 0u32;
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut rpc = 1u64;
+    while let Some(line) = input.next() {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             err_line(&format!("fake_claude: ligne illisible sur stdin : {line}"));
             continue;
@@ -395,6 +681,16 @@ fn main() {
                     Some("initialize") => {
                         if o.mode == "no-init" {
                             continue;
+                        }
+                        if o.mcp {
+                            let declared = v["request"]["sdkMcpServers"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().any(|x| x == "orchestrator"));
+                            if declared {
+                                mcp_handshake(&mut input, &o);
+                            } else {
+                                err_line("FAKE_MCP none");
+                            }
                         }
                         out(&initialize_response(&id, &o));
                         if o.mode == "close-stdin" {
@@ -442,6 +738,8 @@ fn main() {
                     }
                 }
             }
+            // J19 : écho des réponses de l'app (`--replay-user-messages`).
+            Some("control_response") if o.mcp => out(&v),
             Some("user") => {
                 turns += 1;
                 // Écho (`--replay-user-messages`) : même `uuid` et
@@ -455,7 +753,21 @@ fn main() {
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 let echo = user_echo(&v["message"]["content"], &echo_uuid, false);
+                let text = v["message"]["content"].as_str().unwrap_or_default();
                 match o.mode.as_str() {
+                    _ if o.mcp && text == "mcp:ouvrir" => {
+                        mcp_open_turn(&mut input, &o, turns, &mut rpc, &echo);
+                        if let Some(u) = &sent_uuid {
+                            out(&command_lifecycle(u, "completed"));
+                        }
+                    }
+                    _ if o.mcp && text.starts_with("mcp:agent ") => {
+                        let form = text.trim_start_matches("mcp:agent ").trim().to_string();
+                        mcp_agent_turn(&mut input, &o, turns, &mut rpc, &echo, &form);
+                        if let Some(u) = &sent_uuid {
+                            out(&command_lifecycle(u, "completed"));
+                        }
+                    }
                     "die-mid-turn" | "orphan-stdout" => {
                         begin_turn(&o, "msg_fake_dying", Some(&echo));
                         out(&text_delta("Je commence…"));
