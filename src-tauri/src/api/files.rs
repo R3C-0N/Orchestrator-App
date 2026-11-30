@@ -210,11 +210,29 @@ pub fn local_from_canonical(c: &Path) -> Result<PathBuf, CoreError> {
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
     let b = stripped.as_bytes();
     if !(b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\') {
-        return Err(CoreError::InvalidArgument(
-            "chemin refusé : la cible n'est pas sur un lecteur local (partage réseau ?)".into(),
-        ));
+        return Err(CoreError::InvalidArgument(NETWORK_REFUSED.into()));
     }
     check_path_shape(stripped)
+}
+
+/// Message d'un chemin sur un lecteur réseau (mappé, ou lien vers un partage).
+pub const NETWORK_REFUSED: &str = "lecteur réseau : ouverture refusée, utilisez l'Explorateur";
+
+/// Lecteur `X:` réseau (lettre mappée sur un partage) ? Demandé **avant**
+/// toute lecture du chemin : `canonicalize` ou `metadata` contacteraient le
+/// partage (authentification NTLM).
+#[cfg(windows)]
+fn is_network_drive(letter: u8) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    let root: Vec<u16> = [letter as u16, b':' as u16, b'\\' as u16, 0].to_vec();
+    // SAFETY : chaîne UTF-16 terminée par 0, vivante pendant l'appel.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn is_network_drive(_letter: u8) -> bool {
+    false
 }
 
 /// Validation complète : forme, fichier existant (pas un dossier), cible
@@ -223,6 +241,9 @@ pub fn local_from_canonical(c: &Path) -> Result<PathBuf, CoreError> {
 /// préfixe `\\?\`) : c'est lui qu'on ouvre ou montre, pas le chemin donné.
 pub fn validate_open_path(raw: &str, mode: OpenMode) -> Result<PathBuf, CoreError> {
     let p = check_path_shape(raw)?;
+    if is_network_drive(p.as_os_str().as_encoded_bytes()[0]) {
+        return Err(CoreError::InvalidArgument(NETWORK_REFUSED.into()));
+    }
     let canonical = std::fs::canonicalize(&p)
         .map_err(|e| CoreError::InvalidArgument(format!("fichier introuvable : {e}")))?;
     let target = local_from_canonical(&canonical)?;
@@ -471,6 +492,20 @@ mod tests {
         // Flux alternatif d'un fichier existant : refusé avant le disque.
         assert!(validate_open_path(&format!("{}:x.md", s(&exe)), OpenMode::Open).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_drive_message() {
+        // Le lecteur du dossier temporaire est local.
+        let tmp = std::env::temp_dir();
+        assert!(!is_network_drive(tmp.as_os_str().as_encoded_bytes()[0]));
+        // Cible résolue sur un partage : message explicite.
+        let e = local_from_canonical(Path::new(r"\\?\UNC\serveur\partage\b.md")).unwrap_err();
+        assert!(
+            format!("{e:?}").contains("lecteur réseau : ouverture refusée, utilisez l'Explorateur"),
+            "{e:?}"
+        );
     }
 
     #[test]

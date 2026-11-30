@@ -20,6 +20,7 @@ import {
   disposeGraph,
   fileCard,
   graphOf,
+  orbInterruptTarget,
   orbScope,
   setGraphCwd,
 } from "../../src/lib/state/orb";
@@ -157,6 +158,29 @@ describe("portée de l'onglet « Orbe »", () => {
   });
   it("aucune conversation : rien", () => {
     expect(orbScope([{ id: 2, kind: "improve" as const }], 2, null)).toBeNull();
+  });
+});
+
+describe("Ctrl+C dans l'onglet « Orbe »", () => {
+  const tab = (id: number, kind: "conversation" | "improve", session: string | null, status: string) => ({ id, kind, session, status });
+
+  it("onglet courant = conversation suivie : chemin ordinaire", () => {
+    const tabs = [tab(1, "conversation", "s1", "Streaming"), tab(2, "conversation", "s2", "Idle")];
+    expect(orbInterruptTarget(tabs, 1, null)).toEqual({ kind: "active" });
+  });
+
+  it("onglet courant = amélioration : la session de la conversation suivie, nommée (jamais celle de l'amélioration)", () => {
+    const tabs = [tab(1, "conversation", "s1", "Idle"), tab(2, "conversation", "s2", "Streaming"), tab(3, "improve", "imp", "Streaming")];
+    expect(orbInterruptTarget(tabs, 3, 2)).toEqual({ kind: "tab", id: 2, session: "s2" });
+    // Sans dernière conversation connue : la première de la barre, ici au repos.
+    expect(orbInterruptTarget(tabs, 3, null)).toBeNull();
+  });
+
+  it("rien : au repos, déjà en interruption, session inconnue, aucune conversation", () => {
+    expect(orbInterruptTarget([tab(1, "conversation", "s1", "Idle")], 1, null)).toBeNull();
+    expect(orbInterruptTarget([tab(1, "conversation", "s1", "Interrupting")], 1, null)).toBeNull();
+    expect(orbInterruptTarget([tab(1, "conversation", null, "Streaming"), tab(2, "improve", "imp", "Streaming")], 2, 1)).toBeNull();
+    expect(orbInterruptTarget([tab(2, "improve", "imp", "Streaming")], 2, null)).toBeNull();
   });
 });
 

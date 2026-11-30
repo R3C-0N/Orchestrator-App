@@ -74,6 +74,7 @@
     copyablePath,
     disposeGraph,
     graphOf,
+    orbInterruptTarget,
     orbScope,
     setGraphCwd,
     type FileCard,
@@ -2514,15 +2515,30 @@
    * amélioration : son propre backend).
    */
   function interruptOrbFollowed(): void {
-    const f = orbFollowed;
-    if (!f?.busy) return;
-    if (f.id === activeTab) {
-      if (!interruptAsked && store.status !== "Interrupting") void doInterrupt();
+    const list = tabs.map((t) =>
+      t.id === activeTab
+        ? { id: t.id, kind: tabKind, session, status: store.status, store }
+        : {
+            id: t.id,
+            kind: t.kind,
+            session: t.session ?? (mockMode && t.mockReady ? "mock-1" : null),
+            status: t.store.status,
+            store: t.store,
+          },
+    );
+    const target = orbInterruptTarget(list, activeTab, lastConversationTab);
+    if (!target) return;
+    if (target.kind === "active") {
+      if (!interruptAsked) void doInterrupt();
       return;
     }
-    const t = tabs.find((x) => x.id === f.id);
-    if (!t || t.store.status === "Interrupting") return;
-    t.backend.interrupt().catch((err) => t.store.addBanner("Error", "interrupt", describeError(err)));
+    // Session de l'onglet suivi, nommée : jamais le backend de l'onglet
+    // courant (`tauriBackend` lit la session de l'onglet actif).
+    const s = list.find((x) => x.id === target.id)!.store;
+    const run = mockMode
+      ? (mockCalls.push({ cmd: "interrupt", args: { cancel_queued: false, session: target.session } }), Promise.resolve())
+      : interrupt(target.session, false);
+    run.catch((err) => s.addBanner("Error", "interrupt", describeError(err)));
   }
 
   /** Ouvre l'onglet « Orbe » (ou le fait passer au premier plan). */

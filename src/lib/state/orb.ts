@@ -100,6 +100,32 @@ export function orbScope<T extends { id: number; kind: TabKind }>(
   return snapshotTab(tabs, active, lastConversation);
 }
 
+/** Cible de Ctrl+C dans l'onglet « Orbe ». */
+export type OrbInterruptTarget =
+  /** La conversation suivie est l'onglet courant : chemin ordinaire de Ctrl+C. */
+  | { kind: "active" }
+  /** Autre onglet (l'onglet courant est une amélioration) : sa session, nommée explicitement. */
+  | { kind: "tab"; id: number; session: string };
+
+/**
+ * Ctrl+C dans l'onglet « Orbe » (décision 29) : la conversation suivie
+ * (`orbScope`) si un tour y est en cours. Pour un autre onglet que le
+ * courant, la session est rendue **explicitement** : le backend d'un onglet
+ * non courant viserait la session de l'onglet courant (une amélioration).
+ * `null` : rien à interrompre (aucune conversation, au repos, déjà en cours
+ * d'interruption, session inconnue).
+ */
+export function orbInterruptTarget<T extends { id: number; kind: TabKind; session: string | null; status: string }>(
+  tabs: readonly T[],
+  active: number,
+  lastConversation: number | null,
+): OrbInterruptTarget | null {
+  const t = orbScope(tabs, active, lastConversation);
+  if (!t || (t.status !== "Requesting" && t.status !== "Streaming")) return null;
+  if (t.id === active) return { kind: "active" };
+  return t.session ? { kind: "tab", id: t.id, session: t.session } : null;
+}
+
 // --- fiche d'un fichier --------------------------------------------------------
 
 /**
