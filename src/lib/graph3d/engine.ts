@@ -19,12 +19,13 @@ import type { GraphEvent, GraphFeed, GraphNode } from "../graph/feed";
 import { ForceLayout } from "./layout";
 import { editLevel, heatLevel, OrbState, type AgentState, type Rgb } from "./state";
 import { hashUnit } from "./random";
+import { arcControl, bezier } from "./curve";
 import * as S from "./shaders";
 
 export interface OrbOptions {
   /** `mini` : petite orbe (48-64 px), sans libellés ni interaction. */
   size?: "mini" | "full";
-  /** Intensité du halo (bloom), 0..3 ; 1 par défaut. */
+  /** Intensité du halo (bloom), 0..4 ; `DEFAULT_BLOOM` par défaut. */
   bloom?: number;
   /** Libellés (survol, fichier en cours par agent). Vrai en `full`. */
   labels?: boolean;
@@ -44,6 +45,15 @@ export interface OrbStats {
   agents: number;
   visits: number;
 }
+
+/** Intensité du halo par défaut. */
+export const DEFAULT_BLOOM = 1.6;
+
+/** Segments par lien courbe (600 liens : 4 800 segments recalculés par image). */
+const LINK_SEGMENTS = 8;
+
+/** Hauteur de vue (px CSS) de référence pour l'intensité des traits fixes (liens). */
+const REF_HEIGHT = 720;
 
 const TRAIL_SAMPLES = 120;
 const MAX_SPARKS = 160;
@@ -102,6 +112,13 @@ export class OrbView {
   // Géométries dynamiques.
   private pointGeom = new THREE.BufferGeometry();
   private pointCap = 0;
+  /** Atténuation des traits de largeur fixe (liens) selon la hauteur de la vue. */
+  private lineGain = 1;
+  /** Géométrie des arcs à recalculer (disposition en mouvement, liens ajoutés). */
+  private linksDirty = true;
+  private linkDrawn = 0;
+  private arcTmp = new Float32Array(3);
+  private headTmp = new Float32Array(3);
   private linkGeom = new THREE.BufferGeometry();
   private linkCap = 0;
   private sparkGeom = new THREE.BufferGeometry();
@@ -146,7 +163,7 @@ export class OrbView {
     this.mini = options.size === "mini";
     this.opts = {
       size: options.size ?? "full",
-      bloom: options.bloom ?? 1,
+      bloom: options.bloom ?? DEFAULT_BLOOM,
       labels: options.labels ?? !this.mini,
       interactive: options.interactive ?? !this.mini,
       onNodeClick: options.onNodeClick,
@@ -368,6 +385,7 @@ export class OrbView {
     this.feed = feed;
     this.state = new OrbState({ moveMs: this.reduced ? 0 : 650 });
     this.layout = new ForceLayout();
+    this.linksDirty = true;
     this.activity = 0;
     this.seenVisits = 0;
     for (const r of this.ribbons.values()) this.dropRibbon(r);
@@ -385,7 +403,7 @@ export class OrbView {
   setBloom(v: number): void {
     this.opts.bloom = v;
     this.bloomPass.strength = (this.mini ? 0.55 : 0.8) * v;
-    this.haloMat.uniforms.uStrength.value = 0.3 + 0.7 * Math.min(v, 2);
+    this.haloMat.uniforms.uStrength.value = v;
     this.wake();
   }
 
@@ -482,7 +500,7 @@ export class OrbView {
     const c0 = performance.now();
     if (!this.paused) {
       this.clock += dt;
-      this.layout.step();
+      if (this.layout.step()) this.linksDirty = true;
       this.state.update(this.clock);
       if (!this.reduced) this.root.rotation.y += dt * 0.00005;
     }
@@ -540,8 +558,16 @@ export class OrbView {
     if (!this.controls) this.camera.position.setLength(base * Math.max(1, 1 / this.camera.aspect));
     this.camera.updateProjectionMatrix();
     const scale = (h * this.renderer.getPixelRatio()) / (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)));
-    this.pointsMat.uniforms.uScale.value = scale * (this.mini ? 1.8 : 1);
-    this.sparkMat.uniforms.uScale.value = scale * (this.mini ? 1.8 : 1);
+    // Tailles en unités du monde : la part de surface couverte par les points
+    // ne dépend pas de la taille de la vue (et un point ramené à la taille
+    // minimale garde son énergie, cf. vFade). Seuls les traits de 1 px fixe
+    // (liens) s'atténuent avec la hauteur de la vue.
+    const dpr = this.renderer.getPixelRatio();
+    this.pointsMat.uniforms.uScale.value = scale;
+    this.sparkMat.uniforms.uScale.value = scale;
+    this.pointsMat.uniforms.uMinSize.value = (this.mini ? 1.2 : 2.0) * dpr;
+    this.sparkMat.uniforms.uMinSize.value = (this.mini ? 1.5 : 2.5) * dpr;
+    this.lineGain = Math.min(1, Math.max(0.12, h / REF_HEIGHT));
     this.wake();
   }
 
@@ -574,7 +600,6 @@ export class OrbView {
     const E = edt.array as Float32Array;
     const Z = siz.array as Float32Array;
     const K = knd.array as Float32Array;
-    const sizeMul = this.mini ? 1.6 : 1;
     for (const s of this.state.nodes.values()) {
       const i = this.layout.indexOf(s.node.id);
       if (i < 0) continue;
@@ -592,7 +617,7 @@ export class OrbView {
       E[i * 3] = ec[0];
       E[i * 3 + 1] = ec[1];
       E[i * 3 + 2] = ec[2];
-      Z[i] = (0.042 + 0.03 * hl + 0.05 * gl + 0.025 * el) * sizeMul;
+      Z[i] = 0.042 + 0.03 * hl + 0.05 * gl + 0.025 * el;
       K[i] = search ? 1 : 0;
     }
     pos.needsUpdate = col.needsUpdate = edt.needsUpdate = siz.needsUpdate = knd.needsUpdate = true;
@@ -602,11 +627,13 @@ export class OrbView {
   private updateLinks(): void {
     const links = this.state.links;
     const n = links.length;
+    const per = LINK_SEGMENTS * 2; // sommets par lien
     if (n > this.linkCap) {
       const cap = Math.max(256, this.linkCap * 2, n);
       this.linkCap = cap;
-      this.linkGeom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(cap * 6), 3).setUsage(THREE.DynamicDrawUsage));
-      this.linkGeom.setAttribute("aColor", new THREE.BufferAttribute(new Float32Array(cap * 6), 3).setUsage(THREE.DynamicDrawUsage));
+      this.linksDirty = true; // nouveaux tampons : tout recalculer
+      this.linkGeom.setAttribute("position", new THREE.BufferAttribute(new Float32Array(cap * per * 3), 3).setUsage(THREE.DynamicDrawUsage));
+      this.linkGeom.setAttribute("aColor", new THREE.BufferAttribute(new Float32Array(cap * per * 3), 3).setUsage(THREE.DynamicDrawUsage));
     }
     if (n === 0) {
       this.linkGeom.setDrawRange(0, 0);
@@ -617,32 +644,45 @@ export class OrbView {
     const P = this.layout.positions;
     const A = pos.array as Float32Array;
     const C = col.array as Float32Array;
-    const k = this.mini ? 0.5 : 1;
+    const k = this.lineGain;
+    const c = this.arcTmp;
     for (let j = 0; j < n; j++) {
       const l = links[j];
-      const ends = [l.source, l.target];
+      const o = j * per * 3;
+      const ia = this.layout.indexOf(l.source);
+      const ib = this.layout.indexOf(l.target);
+      if (ia < 0 || ib < 0) {
+        A.fill(0, o, o + per * 3);
+        C.fill(0, o, o + per * 3);
+        continue;
+      }
+      const a = P.subarray(ia * 3, ia * 3 + 3);
+      const b = P.subarray(ib * 3, ib * 3 + 3);
+      const geo = this.linksDirty || j >= this.linkDrawn;
+      if (geo) arcControl(a, b, c);
       const base = l.kind === "search" ? [0.02, 0.06, 0.08] : l.kind === "sequence" ? [0.03, 0.02, 0.06] : [0.04, 0.03, 0.09];
-      for (let e = 0; e < 2; e++) {
-        const id = ends[e];
-        const i = this.layout.indexOf(id);
-        const o = j * 6 + e * 3;
-        if (i < 0) {
-          A[o] = A[o + 1] = A[o + 2] = 0;
-          C[o] = C[o + 1] = C[o + 2] = 0;
-          continue;
+      const sa = this.state.nodes.get(l.source)!;
+      const sb = this.state.nodes.get(l.target)!;
+      const ga = lin(sa.glowColor, Math.min(sa.glow, 1.2) * 0.5);
+      const gb = lin(sb.glowColor, Math.min(sb.glow, 1.2) * 0.5);
+      // Morceaux (t0, t1) de l'arc ; couleur interpolée d'un bout à l'autre.
+      for (let s = 0; s < LINK_SEGMENTS; s++) {
+        for (let e = 0; e < 2; e++) {
+          const t = (s + e) / LINK_SEGMENTS;
+          const v = o + (s * 2 + e) * 3;
+          if (geo) bezier(a, c, b, t, A, v);
+          const u = 1 - t;
+          C[v] = (base[0] + ga[0] * u + gb[0] * t) * k;
+          C[v + 1] = (base[1] + ga[1] * u + gb[1] * t) * k;
+          C[v + 2] = (base[2] + ga[2] * u + gb[2] * t) * k;
         }
-        A[o] = P[i * 3];
-        A[o + 1] = P[i * 3 + 1];
-        A[o + 2] = P[i * 3 + 2];
-        const s = this.state.nodes.get(id)!;
-        const gc = lin(s.glowColor, Math.min(s.glow, 1.2) * 0.5);
-        C[o] = (base[0] + gc[0]) * k;
-        C[o + 1] = (base[1] + gc[1]) * k;
-        C[o + 2] = (base[2] + gc[2]) * k;
       }
     }
-    pos.needsUpdate = col.needsUpdate = true;
-    this.linkGeom.setDrawRange(0, n * 2);
+    if (this.linksDirty || n !== this.linkDrawn) pos.needsUpdate = true;
+    col.needsUpdate = true;
+    this.linksDirty = false;
+    this.linkDrawn = n;
+    this.linkGeom.setDrawRange(0, n * per);
   }
 
   // ---------------------------------------------------------------- agents
@@ -654,22 +694,16 @@ export class OrbView {
     out.set(to[0], to[1], to[2]);
     const from = pr.from ? this.layout.position(pr.from) : null;
     if (from && pr.t < 1) {
-      // Courbe de Bézier quadratique qui s'incurve vers le centre de l'orbe.
-      const t = pr.t;
-      const cx = (from[0] + to[0]) * 0.5 * 0.55;
-      const cy = (from[1] + to[1]) * 0.5 * 0.55;
-      const cz = (from[2] + to[2]) * 0.5 * 0.55;
-      const u = 1 - t;
-      out.set(
-        u * u * from[0] + 2 * u * t * cx + t * t * to[0],
-        u * u * from[1] + 2 * u * t * cy + t * t * to[1],
-        u * u * from[2] + 2 * u * t * cz + t * t * to[2],
-      );
+      // Même arc que le lien entre ces deux fichiers (curve.ts).
+      const c = this.arcTmp;
+      arcControl(from, to, c);
+      bezier(from, c, to, pr.t, this.headTmp);
+      out.set(this.headTmp[0], this.headTmp[1], this.headTmp[2]);
     }
     if (!this.reduced) {
       // Petit orbite autour du point courant : l'agent « tourne » sur le fichier qu'il lit.
       const w = this.clock * 0.0042 + r.phase;
-      const rad = this.mini ? 0.05 : 0.04;
+      const rad = 0.04;
       out.addScaledVector(r.u, Math.cos(w) * rad).addScaledVector(r.v, Math.sin(w) * rad);
     }
     return true;
@@ -754,7 +788,7 @@ export class OrbView {
     const camLocal = this.root.worldToLocal(this.camLocal.copy(this.camera.position));
     this.placed.length = 0;
     const trailMs = this.reduced ? 300 : this.mini ? 1100 : 1500;
-    const width = this.mini ? 0.05 : 0.03;
+    const width = 0.03;
     const sp = this.sparkGeom.getAttribute("position") as THREE.BufferAttribute;
     const sc = this.sparkGeom.getAttribute("aColor") as THREE.BufferAttribute;
     const ss = this.sparkGeom.getAttribute("aSize") as THREE.BufferAttribute;
@@ -798,7 +832,7 @@ export class OrbView {
           SC[k * 3] = c[0] + 0.3 * presence;
           SC[k * 3 + 1] = c[1] + 0.3 * presence;
           SC[k * 3 + 2] = c[2] + 0.3 * presence;
-          SS[k] = (this.mini ? 0.12 : 0.075) * presence;
+          SS[k] = 0.075 * presence;
           k++;
         }
       }
@@ -820,7 +854,7 @@ export class OrbView {
       SC[k * 3] = c[0];
       SC[k * 3 + 1] = c[1];
       SC[k * 3 + 2] = c[2];
-      SS[k] = this.mini ? 0.07 : 0.045;
+      SS[k] = 0.045;
       k++;
     }
     for (let i = k; i < MAX_SPARKS; i++) SS[i] = 0;

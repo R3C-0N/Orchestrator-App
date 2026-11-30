@@ -6,12 +6,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import type { GraphFeed, GraphNode } from "../graph/feed";
-  import { OrbView } from "./engine";
+  import { DEFAULT_BLOOM, OrbView } from "./engine";
 
   let {
     feed = null,
     size = "full",
-    bloom = 1,
+    bloom = DEFAULT_BLOOM,
     paused = false,
     label = "Graphe des fichiers lus par les agents",
     onNodeClick,

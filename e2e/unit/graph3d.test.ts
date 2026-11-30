@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { GraphEvent } from "../../src/lib/graph/feed";
 import { AGENT_COLORS, buildUniverse, FakeFeed } from "../../src/lib/graph3d/fakeFeed";
 import { ForceLayout } from "../../src/lib/graph3d/layout";
+import { ARC_BEND, arcControl, bezier } from "../../src/lib/graph3d/curve";
 import { DECAY, decayFactor, ease, editLevel, heatLevel, hexToRgb, OrbState } from "../../src/lib/graph3d/state";
 
 const node = (id: string, group = "src/lib/state", kind: "file" | "search" = "file") => ({
@@ -353,5 +354,70 @@ describe("FakeFeed", () => {
     for (const a of s.agents.values()) expect(a.queue.length).toBeLessThanOrEqual(3);
     const glowing = [...s.nodes.values()].filter((n) => n.heat > 0).length;
     expect(glowing).toBeGreaterThan(10);
+  });
+});
+
+describe("arcs (liens et trajets)", () => {
+  const dist = (a: ArrayLike<number>, b: ArrayLike<number>) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+  const ctl = (a: number[], b: number[]) => {
+    const c = [0, 0, 0];
+    arcControl(a, b, c);
+    return c;
+  };
+
+  it("extrémités exactes, courbe tirée vers le centre", () => {
+    const a = [0.6, 0.2, 0.1];
+    const b = [0.1, 0.6, -0.2];
+    const c = ctl(a, b);
+    const p = [0, 0, 0];
+    bezier(a, c, b, 0, p);
+    expect(dist(p, a)).toBeLessThan(1e-9);
+    bezier(a, c, b, 1, p);
+    expect(dist(p, b)).toBeLessThan(1e-9);
+    bezier(a, c, b, 0.5, p);
+    const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+    expect(Math.hypot(p[0], p[1], p[2])).toBeLessThan(Math.hypot(mid[0], mid[1], mid[2]));
+  });
+
+  it("courbure proportionnelle à la longueur : lien court presque droit", () => {
+    const a = [0.5, 0, 0];
+    const near = [0.5, 0.05, 0];
+    const far = [-0.1, 0.6, 0.3];
+    const mNear = [0.5, 0.025, 0];
+    expect(dist(ctl(a, near), mNear)).toBeCloseTo(0.05 * ARC_BEND, 6);
+    const mFar = [(a[0] + far[0]) / 2, (a[1] + far[1]) / 2, (a[2] + far[2]) / 2];
+    expect(dist(ctl(a, far), mFar)).toBeGreaterThan(0.2);
+  });
+
+  it("stable et symétrique (a→b = b→a), y compris par le centre", () => {
+    const pairs = [
+      [[0.6, 0.2, 0.1], [0.1, 0.6, -0.2]],
+      [[0.5, 0, 0], [-0.5, 0.01, 0]],
+      [[0, 0.7, 0], [0, -0.7, 0]],
+    ];
+    for (const [a, b] of pairs) {
+      const c1 = ctl(a, b);
+      const c2 = ctl(b, a);
+      expect(dist(c1, c2)).toBeLessThan(1e-9);
+      expect(dist(c1, ctl(a, b))).toBe(0);
+    }
+  });
+
+  it("l'arc reste dans la boule de la disposition", () => {
+    const l = new ForceLayout();
+    const R = l.radius;
+    for (let i = 0; i < 200; i++) {
+      const u = (k: number) => Math.sin(i * 12.9898 + k * 78.233) * 0.5;
+      const sa = R / Math.max(R, Math.hypot(u(1), u(2), u(3)));
+      const sb = R / Math.max(R, Math.hypot(u(4), u(5), u(6)));
+      const a = [u(1) * sa, u(2) * sa, u(3) * sa];
+      const b = [u(4) * sb, u(5) * sb, u(6) * sb];
+      const c = ctl(a, b);
+      const p = [0, 0, 0];
+      for (let t = 0; t <= 1; t += 0.125) {
+        bezier(a, c, b, t, p);
+        expect(Math.hypot(p[0], p[1], p[2])).toBeLessThanOrEqual(R + 1e-6);
+      }
+    }
   });
 });

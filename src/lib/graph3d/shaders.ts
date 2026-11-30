@@ -159,12 +159,16 @@ uniform float uMinSize;
 varying vec3 vColor;
 varying vec3 vEdit;
 varying float vKind;
+varying float vFade;
 void main() {
   vColor = aColor;
   vEdit = aEdit;
   vKind = aKind;
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
-  gl_PointSize = max(aSize * uScale / -mv.z, uMinSize);
+  float raw = aSize * uScale / -mv.z;
+  gl_PointSize = max(raw, uMinSize);
+  // Point agrandi jusqu'à la taille minimale : même énergie lumineuse, étalée.
+  vFade = raw >= uMinSize ? 1.0 : (raw * raw) / (uMinSize * uMinSize);
   gl_Position = projectionMatrix * mv;
 }
 `;
@@ -173,6 +177,7 @@ export const pointsFragment = /* glsl */ `
 varying vec3 vColor;
 varying vec3 vEdit;
 varying float vKind;
+varying float vFade;
 void main() {
   vec2 q = gl_PointCoord * 2.0 - 1.0;
   float d = vKind > 0.5 ? (abs(q.x) + abs(q.y)) * 0.85 : length(q);
@@ -182,7 +187,7 @@ void main() {
   float ring = smoothstep(0.12, 0.0, abs(d - 0.62));
   vec3 col = vColor * (core * 1.4 + aura) + vec3(1.0) * core * 0.25 * length(vColor);
   col += vEdit * (ring * 1.6 + aura * 0.6);
-  gl_FragColor = vec4(col, 1.0);
+  gl_FragColor = vec4(col * vFade, 1.0);
 }
 `;
 
@@ -193,23 +198,27 @@ attribute float aSize;
 uniform float uScale;
 uniform float uMinSize;
 varying vec3 vColor;
+varying float vFade;
 void main() {
   vColor = aColor;
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
-  gl_PointSize = aSize > 0.0 ? max(aSize * uScale / -mv.z, uMinSize) : 0.0;
+  float raw = aSize * uScale / -mv.z;
+  gl_PointSize = aSize > 0.0 ? max(raw, uMinSize) : 0.0;
+  vFade = raw >= uMinSize ? 1.0 : (raw * raw) / (uMinSize * uMinSize);
   gl_Position = projectionMatrix * mv;
 }
 `;
 
 export const sparkFragment = /* glsl */ `
 varying vec3 vColor;
+varying float vFade;
 void main() {
   vec2 q = gl_PointCoord * 2.0 - 1.0;
   float d = length(q);
   if (d > 1.0) discard;
   float core = smoothstep(0.35, 0.0, d);
   float aura = exp(-d * d * 4.0);
-  gl_FragColor = vec4(vColor * aura + vec3(1.0) * core * 0.9 * length(vColor) * 0.6, 1.0);
+  gl_FragColor = vec4((vColor * aura + vec3(1.0) * core * 0.9 * length(vColor) * 0.6) * vFade, 1.0);
 }
 `;
 

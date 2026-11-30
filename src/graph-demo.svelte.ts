@@ -9,7 +9,7 @@
 
 import { mount } from "svelte";
 import { FakeFeed } from "./lib/graph3d/fakeFeed";
-import { OrbView } from "./lib/graph3d/engine";
+import { DEFAULT_BLOOM, OrbView } from "./lib/graph3d/engine";
 import Orb from "./lib/graph3d/Orb.svelte";
 
 const q = new URLSearchParams(location.search);
@@ -24,7 +24,7 @@ const cfg = {
   agents: num("agents", 4),
   speed: num("speed", 1),
   seed: num("seed", 7),
-  bloom: num("bloom", 1),
+  bloom: num("bloom", DEFAULT_BLOOM),
   warm: num("warm", 0),
 };
 if (q.get("bare") === "1") document.body.classList.add("bare");
