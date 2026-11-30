@@ -2,6 +2,7 @@
 // des flux par magasin (`state/orb.ts`), reprise et rattachement, journal
 // des visites (`graph/record.ts`), règle de portée de l'onglet « Orbe »,
 // fiche d'un fichier, rendu des visites `replay` / `probable` (`OrbState`).
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { CoreEvent } from "../../src/lib/core/bindings/CoreEvent";
 import type { SessionResync } from "../../src/lib/core/bindings/SessionResync";
@@ -13,6 +14,7 @@ import { SessionRouter, applyHistory } from "../../src/lib/state/sessions.svelte
 import {
   attachGraph,
   canOpenInEditor,
+  EDITOR_EXTENSIONS,
   copyablePath,
   countsText,
   disposeGraph,
@@ -192,13 +194,23 @@ describe("fiche d'un fichier", () => {
 
   it("ouverture dans l'éditeur : texte et code seulement", () => {
     for (const ok of ["c:/a/b.ts", "C:\\x\\README.md", "c:/a/Dockerfile", "c:/a/x.svelte"]) expect(canOpenInEditor(ok)).toBe(true);
-    for (const bad of ["c:/a/b.js", "c:/a/b.ps1", "c:/a/b.bat", "c:/a/b.exe", "c:/a/b.py", "c:/a/b.html", "c:/a/b.lnk", "c:/a/noext"])
+    for (const bad of ["c:/a/b.js", "c:/a/b.ps1", "c:/a/b.bat", "c:/a/b.exe", "c:/a/b.py", "c:/a/b.html", "c:/a/b.lnk", "c:/a/noext", "c:/a/b.csv", "c:/a/b.tsv", "c:/a/b.xml", "c:/a/b.xsd"])
       expect(canOpenInEditor(bad)).toBe(false);
     const rel: GraphNode = { id: "f:src/a.ts", path: "src/a.ts", label: "a.ts", group: "src", kind: "file" };
     const empty = { visitsOf: () => [], countsOf: () => ({ read: 0, edit: 0, write: 0, search: 0 }), agent: () => undefined };
     const c = fileCard(rel, empty, [], new Map());
     expect(c.openable).toBe(false); // chemin absolu inconnu
     expect(fileCard({ ...rel, abs: "c:/x/src/a.ts", aggregate: true }, empty, [], new Map()).revealable).toBe(false);
+  });
+
+  it("liste des extensions identique à celle de la commande Rust `open_path`", () => {
+    const rs = readFileSync(new URL("../../src-tauri/src/api/files.rs", import.meta.url), "utf8");
+    const block = /pub const EDITOR_EXTENSIONS: &\[&str\] = &\[([\s\S]*?)\];/.exec(rs);
+    expect(block).not.toBeNull();
+    const fromRust = [...block![1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(fromRust.length).toBeGreaterThan(20);
+    expect([...EDITOR_EXTENSIONS].sort()).toEqual([...fromRust].sort());
+    expect(new Set(fromRust).size).toBe(fromRust.length);
   });
 });
 

@@ -102,13 +102,18 @@ export function orbScope<T extends { id: number; kind: TabKind }>(
 
 // --- fiche d'un fichier --------------------------------------------------------
 
-/** Extensions ouvertes avec l'application associée (texte et code, jamais exécutées par Windows). */
+/**
+ * Extensions ouvertes avec l'application associée (texte et code, jamais
+ * exécutées par Windows ; ni `csv`/`tsv`, ouverts par Excel : formules, DDE ;
+ * ni `xml`/`xsd`). Doit rester identique à `EDITOR_EXTENSIONS` de
+ * `src-tauri/src/api/files.rs` (vérifié par `e2e/unit/orb.test.ts`).
+ */
 export const EDITOR_EXTENSIONS: readonly string[] = [
-  "txt", "md", "markdown", "rst", "adoc", "log", "csv", "tsv",
+  "txt", "md", "markdown", "rst", "adoc", "log",
   "json", "jsonc", "json5", "yaml", "yml", "toml", "ini", "cfg", "conf", "properties", "env", "lock",
   "ts", "tsx", "mts", "cts", "jsx", "svelte", "vue", "astro", "css", "scss", "sass", "less",
   "rs", "go", "java", "kt", "scala", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "fs", "swift", "m", "mm",
-  "sql", "graphql", "gql", "proto", "xml", "xsd", "gradle", "cmake", "mk", "dockerfile", "tf", "hcl",
+  "sql", "graphql", "gql", "proto", "gradle", "cmake", "mk", "dockerfile", "tf", "hcl",
   "diff", "patch", "gitignore", "gitattributes", "editorconfig",
 ];
 
