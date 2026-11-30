@@ -55,6 +55,8 @@
   function onpointerdown(e: PointerEvent, id: number, index: number): void {
     if (e.button !== 0 || !tabsEl) return;
     if (e.target instanceof Element && e.target.closest(".close")) return;
+    // L'onglet « Orbe » ne se déplace pas (toujours en fin de barre).
+    if (tabs[index]?.orb) return;
     const mids = Array.from(tabsEl.querySelectorAll<HTMLElement>("[data-testid='tab']")).map((el) => {
       const r = el.getBoundingClientRect();
       return r.left + r.width / 2;
@@ -71,7 +73,9 @@
       (e.currentTarget as Element | null)?.setPointerCapture?.(e.pointerId);
     }
     drag.dx = dx;
-    drag.to = dropIndex(drag.mids, drag.from, drag.mids[drag.from] + dx);
+    // Au-delà du dernier onglet de conversation (sur l'onglet « Orbe », en fin
+    // de barre) : la dernière place de conversation, et l'indication sur lui.
+    drag.to = Math.min(dropIndex(drag.mids, drag.from, drag.mids[drag.from] + dx), conversations - 1);
   }
 
   function onpointerup(e: PointerEvent): void {

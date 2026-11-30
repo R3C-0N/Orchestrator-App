@@ -122,10 +122,19 @@ test("onglet neuf sans conversation : l'orbe suit l'onglet actif (vide)", async 
   await expect.poll(async () => (await hook(page)).paths).toContain("README.md");
 });
 
+/**
+ * Requêtes du rendu 3D : modules du serveur de développement
+ * (`graph3d/Orb.svelte`, `engine.ts`, `three` pré-optimisé) **et** morceau du
+ * build de production (`assets/Orb-<empreinte>.js`, qui contient `three`).
+ */
+const ORB_3D_REQUEST = /graph3d\/(Orb\.svelte|engine\.ts)|node_modules\/\.vite\/deps\/three|\/assets\/(Orb|engine|three)-[^/]*\.js/;
+
 test("conversation sans visite en direct : sphère CSS, `three` pas chargé", async ({ page }) => {
   const loaded: string[] = [];
+  const all: string[] = [];
   page.on("request", (r) => {
-    if (/graph3d\/(Orb\.svelte|engine\.ts)|node_modules\/.vite\/deps\/three/.test(r.url())) loaded.push(r.url());
+    all.push(r.url());
+    if (ORB_3D_REQUEST.test(r.url())) loaded.push(r.url());
   });
   await page.goto("/?mock=demo&rows=40");
   await expect(page.getByTestId("mini-orb")).toBeVisible();
@@ -133,5 +142,94 @@ test("conversation sans visite en direct : sphère CSS, `three` pas chargé", as
   await expect(page.getByTestId("mini-orb")).not.toHaveAttribute("data-nodes", "0");
   await page.waitForTimeout(2500);
   await expect(page.getByTestId("mini-orb").locator("canvas")).toHaveCount(0);
+  // L'écoute a bien vu le démarrage (sinon la liste vide ne prouverait rien).
+  expect(all.some((u) => /\/src\/main\.ts|\/assets\/index-[^/]*\.js/.test(u))).toBe(true);
   expect(loaded).toEqual([]);
+});
+
+test("motif des requêtes du rendu 3D : développement et build de production", () => {
+  for (const u of [
+    "http://localhost:1430/src/lib/graph3d/Orb.svelte",
+    "http://localhost:1430/src/lib/graph3d/engine.ts?t=1",
+    "http://localhost:1430/node_modules/.vite/deps/three.js?v=abc",
+    "http://tauri.localhost/assets/Orb-3zOBpG7t.js",
+  ])
+    expect(ORB_3D_REQUEST.test(u), u).toBe(true);
+  for (const u of ["http://tauri.localhost/assets/index-CM0254AU.js", "http://tauri.localhost/assets/Orb-CdhHzDDR.css", "http://localhost:1430/src/lib/components/orb/MiniOrb.svelte"])
+    expect(ORB_3D_REQUEST.test(u), u).toBe(false);
+});
+
+type Busy = {
+  store: { status: string };
+  mock: { send(text: string, replyChars?: number): void };
+  calls: { cmd: string }[];
+};
+const orch = (page: Page) => page.evaluate(() => {
+  const o = (window as unknown as { __orch: Busy }).__orch;
+  return { status: o.store.status, interrupts: o.calls.filter((c) => c.cmd === "interrupt").length };
+});
+
+test("onglet « Orbe » : Échap ne coupe pas le tour, Ctrl+C l'interrompt, Ctrl+K ouvre la palette", async ({ page }) => {
+  await ready(page);
+  await page.getByTestId("mini-orb").click();
+  await expect(page.getByTestId("orb-tab")).toBeVisible();
+  await page.evaluate(() => (window as unknown as { __orch: Busy }).__orch.mock.send("tour long", Infinity));
+  await expect.poll(async () => (await orch(page)).status).toBe("Streaming");
+
+  // Échap sans fiche : rien (ni interruption ni changement d'onglet).
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(200);
+  expect(await orch(page)).toEqual({ status: "Streaming", interrupts: 0 });
+  expect((await hook(page)).active).toBe(true);
+
+  // Échap avec la fiche ouverte : la ferme seulement.
+  expect(await select(page, "src/App.svelte")).toBe(true);
+  await expect(page.getByTestId("orb-card")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("orb-card")).toHaveCount(0);
+  expect((await orch(page)).interrupts).toBe(0);
+
+  // Ctrl+C : interrompt la conversation suivie, l'orbe reste affichée.
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await orch(page)).status, { timeout: 3000 }).toBe("Idle");
+  expect((await orch(page)).interrupts).toBe(1);
+  expect((await hook(page)).active).toBe(true);
+
+  // Ctrl+K : retour à la conversation, palette ouverte ; l'onglet « Orbe » reste ouvert.
+  await page.keyboard.press("Control+k");
+  await expect(page.getByTestId("palette")).toBeVisible();
+  expect(await hook(page)).toMatchObject({ open: true, active: false });
+});
+
+test("glisser un onglet sur l'onglet « Orbe » : il passe en dernière place, l'orbe reste en fin de barre", async ({ page }) => {
+  await ready(page);
+  await page.getByTestId("tab-new").click();
+  await page.locator('[data-testid="tab"][data-kind="conversation"]').first().getByRole("tab").click();
+  await page.getByTestId("mini-orb").click();
+  const tabs = page.getByTestId("tab");
+  await expect(tabs).toHaveCount(3);
+  const ids = () => tabs.evaluateAll((els) => els.map((e) => `${e.getAttribute("data-kind")}:${e.getAttribute("data-tab-id")}`));
+  const before = await ids();
+  expect(before[2]).toMatch(/^orb:/);
+
+  const a = (await tabs.nth(0).boundingBox())!;
+  const o = (await tabs.nth(2).boundingBox())!;
+  await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(a.x + a.width / 2 + 20, a.y + a.height / 2, { steps: 4 });
+  await page.mouse.move(o.x + o.width - 4, o.y + o.height / 2, { steps: 8 });
+  // L'indication de dépôt est sur le dernier onglet de conversation, pas sur l'orbe.
+  await expect(tabs.nth(1)).toHaveClass(/drop-after/);
+  await expect(tabs.nth(2)).not.toHaveClass(/drop-after/);
+  await page.mouse.up();
+  await expect.poll(ids).toEqual([before[1], before[0], before[2]]);
+
+  // L'onglet « Orbe » lui-même ne se glisse pas.
+  const o2 = (await tabs.nth(2).boundingBox())!;
+  const first = (await tabs.nth(0).boundingBox())!;
+  await page.mouse.move(o2.x + o2.width / 2, o2.y + o2.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(first.x + 4, first.y + first.height / 2, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(ids).toEqual([before[1], before[0], before[2]]);
 });

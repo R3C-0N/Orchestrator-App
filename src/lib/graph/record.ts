@@ -103,6 +103,16 @@ export class RecordedFeed implements GraphFeed {
     };
   }
 
+  /**
+   * Prévenu après une reconstruction du flux enveloppé (relire
+   * `snapshot()`), une fois le journal vidé. Sans effet si le flux ne se
+   * reconstruit jamais.
+   */
+  onRebuild(fn: () => void): () => void {
+    const rb = (this.#inner as Rebuildable).onRebuild;
+    return typeof rb === "function" ? rb.call(this.#inner, fn) : () => {};
+  }
+
   /** Agent terminé (`agent_end` reçu, pas réémis depuis). */
   isEnded(id: string): boolean {
     return this.#ended.has(id);

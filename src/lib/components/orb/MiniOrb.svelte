@@ -10,6 +10,13 @@
   disposition coûteuses, mesuré sur `scroll.spec.ts`). Le moteur se met en pause tout
   seul quand la vue est cachée ; `paused` gèle aussi l'animation (onglet
   « Orbe » affiché par-dessus).
+
+  Une fois créé, le moteur (et son contexte WebGL) reste monté : passer d'un
+  onglet en direct à un onglet repris (sans visite en direct) lui donne un
+  flux nul et le cache (sphère CSS, animation gelée) au lieu de le détruire ;
+  revenir, ou la première visite en direct du nouvel onglet, lui rend son
+  flux (`setFeed`). Le compteur de nœuds est relu après une reconstruction
+  du flux (`onRebuild`).
 -->
 <script lang="ts">
   import type { GraphFeed } from "../../graph/feed";
@@ -34,19 +41,36 @@
   let live = $state(false);
   let mod: OrbModule | null = $state.raw(null);
   let failed = $state(false);
+  /** Le moteur a été monté une fois : il le reste (pas de nouveau contexte WebGL à chaque onglet). */
+  let mounted = $state(false);
+  /** Rendu 3D de ce flux-ci : chargé, une visite en direct, des nœuds. */
+  const active3d = $derived(!!mod && live && !failed && nodes > 0);
+
+  $effect(() => {
+    if (active3d) mounted = true;
+  });
 
   $effect(() => {
     const f = feed;
     if (!f) {
       nodes = 0;
+      live = false;
       return;
     }
-    nodes = f.snapshot().nodes.length;
-    live = "hasLive" in f ? f.hasLive : false;
-    return f.subscribe((ev) => {
+    const recount = () => {
+      nodes = f.snapshot().nodes.length;
+      live = "hasLive" in f ? f.hasLive : false;
+    };
+    recount();
+    const off = f.subscribe((ev) => {
       if (ev.type === "node") nodes++;
       else if (ev.type === "visit" && !ev.visit.replay) live = true;
     });
+    const offRebuild = "onRebuild" in f && typeof f.onRebuild === "function" ? f.onRebuild(recount) : () => {};
+    return () => {
+      off();
+      offRebuild();
+    };
   });
 
   $effect(() => {
@@ -85,8 +109,16 @@
   onclick={onopen}
 >
   <span class="sphere" aria-hidden="true">
-    {#if mod && live && !failed && nodes > 0}
-      <mod.default {feed} size="mini" {paused} label="Petite orbe des fichiers vus" onerror={() => (failed = true)} />
+    {#if mod && mounted && !failed}
+      <span class="gl" class:off={!active3d} data-testid="mini-orb-gl" data-active={active3d}>
+        <mod.default
+          feed={active3d ? feed : null}
+          size="mini"
+          paused={paused || !active3d}
+          label="Petite orbe des fichiers vus"
+          onerror={() => (failed = true)}
+        />
+      </span>
     {/if}
   </span>
 </button>
@@ -115,6 +147,14 @@
     box-shadow:
       0 0 0 1px rgba(190, 160, 255, 0.35),
       0 0 10px rgba(160, 120, 255, 0.25);
+  }
+  .gl {
+    position: absolute;
+    inset: 0;
+  }
+  /* Moteur gardé mais sans flux (onglet repris) : la sphère CSS se voit. */
+  .gl.off {
+    visibility: hidden;
   }
   .mini-orb:hover .sphere,
   .mini-orb:focus-visible .sphere {

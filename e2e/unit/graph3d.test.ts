@@ -101,6 +101,50 @@ describe("ForceLayout", () => {
     expect(Math.hypot(s[0] - t[0], s[1] - t[1], s[2] - t[2])).toBeLessThan(0.08);
   });
 
+  it("au-delà de 400 nœuds (grille de répulsion) : pas de NaN, dans la boule, au repos et stable", () => {
+    function big(): ForceLayout {
+      const l = new ForceLayout();
+      const files = buildUniverse(1200);
+      for (const f of files) l.addNode(`f:${f.path}`, f.group);
+      for (const f of files) for (const i of f.imports) l.addLink(`f:${f.path}`, `f:${i}`);
+      // Recherches sans dossier, et nœuds placés au même point (distance nulle).
+      for (let i = 0; i < 30; i++) l.addNode(`s:q${i}`, null);
+      // Tampon de positions interne : 30 nœuds exactement au même point.
+      const P = l.positions;
+      const first = l.indexOf("s:q0");
+      for (let i = 1; i < 30; i++) {
+        const k = l.indexOf(`s:q${i}`);
+        for (let c = 0; c < 3; c++) P[k * 3 + c] = P[first * 3 + c];
+      }
+      return l;
+    }
+    const l = big();
+    expect(l.size).toBeGreaterThan(400);
+    const P = l.positions;
+    const check = () => {
+      for (let i = 0; i < l.size * 3; i++) expect(Number.isFinite(P[i])).toBe(true);
+      for (let i = 0; i < l.size; i++) expect(Math.hypot(P[i * 3], P[i * 3 + 1], P[i * 3 + 2])).toBeLessThanOrEqual(l.radius + 1e-5);
+    };
+    l.settle(50);
+    check();
+    l.settle(5000);
+    check();
+    expect(Number.isFinite(l.energy)).toBe(true);
+    // Au repos : un pas de plus ne bouge plus rien.
+    expect(l.step()).toBe(false);
+    const before = Array.from(P.subarray(0, l.size * 3));
+    l.settle(100);
+    expect(Array.from(l.positions.subarray(0, l.size * 3))).toEqual(before);
+    // Déterministe.
+    const m = big();
+    m.settle(5000);
+    expect(Array.from(m.positions.subarray(0, m.size * 3))).toEqual(before);
+    // Les nœuds superposés se sont écartés.
+    const s0 = l.position("s:q0")!;
+    const s1 = l.position("s:q1")!;
+    expect(Math.hypot(s0[0] - s1[0], s0[1] - s1[1], s0[2] - s1[2])).toBeGreaterThan(0);
+  });
+
   it("300 nœuds : un pas reste rapide", () => {
     const l = new ForceLayout();
     const files = buildUniverse(300);

@@ -627,14 +627,32 @@
       closeOverview();
       return;
     }
-    // J20 : onglet « Orbe » affiché : Échap ferme la fiche ; les autres touches
-    // ne vont ni à la saisie ni aux raccourcis de la conversation (cachée).
+    // J20 : onglet « Orbe » affiché (décision 29). Échap ferme la fiche si
+    // elle est ouverte, sinon rien (jamais d'interruption : la conversation
+    // est cachée) ; Ctrl+C interrompt la conversation suivie si un tour est
+    // en cours (sauf texte sélectionné : copie) ; Ctrl+K revient à la
+    // conversation courante et y ouvre la palette. Les autres touches ne vont
+    // ni à la saisie ni aux raccourcis de la conversation.
     if (orbActive && !overviewOpen) {
-      if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && orbSelected !== null) {
-        e.preventDefault();
-        orbSelected = null;
+      const onlyCtrl = e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+      const letter = e.key.toLowerCase();
+      if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        if (orbSelected !== null) {
+          e.preventDefault();
+          orbSelected = null;
+        }
+        return;
       }
-      return;
+      if (onlyCtrl && (letter === "c" || e.code === "KeyC")) {
+        if (hasSelection()) return;
+        e.preventDefault();
+        interruptOrbFollowed();
+        return;
+      }
+      if (onlyCtrl && (letter === "k" || e.code === "KeyK")) {
+        orbActive = false;
+        // Suite : traitement ordinaire de Ctrl+K dans la conversation.
+      } else return;
     }
     // J19 : touches d'un encart de formulaire ou de son agrandissement : à eux
     // (chiffres, flèches, saisie), sans raccourci de l'app ni saut vers la saisie.
@@ -1359,13 +1377,17 @@
           used.add(have.id);
           return { ...have, draft: p.draft, sent: [...p.sent] };
         }
-        const s = r.get(p.live);
+        const s = r.get(p.live) ?? newStore();
         const info = r.info.get(p.live);
+        const cwd = info?.cwd ?? p.cwd ?? "";
+        // J20 : cwd du flux de l'orbe (chemins absolus de la fiche : boutons
+        // éditeur et Explorateur actifs).
+        setGraphCwd(s, cwd);
         return blankTab(nextTabId++, {
-          store: s ?? newStore(),
+          store: s,
           session: p.live,
           phase: "start",
-          cwd: info?.cwd ?? p.cwd ?? "",
+          cwd,
           draft: p.draft,
           sent: [...p.sent],
         });
@@ -2484,6 +2506,24 @@
       graph: t.phase === "start" ? graphOf(t.store) : null,
     };
   });
+
+  /**
+   * Ctrl+C dans l'onglet « Orbe » : interrompt la conversation suivie si un
+   * tour y est en cours (onglet courant : même chemin que Ctrl+C dans la
+   * conversation ; autre onglet, quand l'onglet courant est une
+   * amélioration : son propre backend).
+   */
+  function interruptOrbFollowed(): void {
+    const f = orbFollowed;
+    if (!f?.busy) return;
+    if (f.id === activeTab) {
+      if (!interruptAsked && store.status !== "Interrupting") void doInterrupt();
+      return;
+    }
+    const t = tabs.find((x) => x.id === f.id);
+    if (!t || t.store.status === "Interrupting") return;
+    t.backend.interrupt().catch((err) => t.store.addBanner("Error", "interrupt", describeError(err)));
+  }
 
   /** Ouvre l'onglet « Orbe » (ou le fait passer au premier plan). */
   function openOrb(): void {
