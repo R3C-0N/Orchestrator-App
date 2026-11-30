@@ -36,6 +36,7 @@
     "allow-remote-control",
     "allow-open-url",
     "allow-form-answer",
-    "allow-form-resend"
+    "allow-form-resend",
+    "allow-open-path"
   ]
 }

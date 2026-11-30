@@ -102,6 +102,13 @@ export const remoteControl = (session: SessionKey, req: RemoteControlRequest) =>
 /** Ouvre une adresse `https://claude.ai/…` dans le navigateur par défaut. */
 export const openUrl = (url: string) => invoke<void>("open_url", { url });
 
+/**
+ * J20 : fichier vu par un agent, ouvert avec l'application associée
+ * (`open` : extensions de texte/code seulement) ou montré dans l'Explorateur
+ * (`reveal`). Chemin absolu d'un fichier existant ; rien n'est exécuté.
+ */
+export const openPath = (path: string, mode: "open" | "reveal") => invoke<void>("open_path", { path, mode });
+
 export const answerQuestion = (
   session: SessionKey,
   request_id: string,

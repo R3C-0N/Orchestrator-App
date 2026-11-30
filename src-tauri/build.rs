@@ -56,6 +56,8 @@ const COMMANDS: &[&str] = &[
     // J19 : formulaire dynamique natif.
     "form_answer",
     "form_resend",
+    // J20 : fiche d'un fichier de l'orbe (éditeur associé ou Explorateur).
+    "open_path",
 ];
 
 /// Fichiers du contrat, relatifs à la racine du dépôt. Un dossier compte pour

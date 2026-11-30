@@ -15,6 +15,7 @@ pub mod state;
 pub mod ui;
 
 use api::commands::{self, AppState};
+use api::files;
 use api::self_update;
 use tauri::Manager;
 
@@ -116,6 +117,7 @@ pub fn run() {
             commands::set_model,
             commands::remote_control,
             commands::open_url,
+            files::open_path,
             commands::answer_question,
             commands::form_answer,
             commands::form_resend,
