@@ -61,6 +61,8 @@
   import VersionNotice from "./lib/components/VersionNotice.svelte";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import TabBar from "./lib/components/TabBar.svelte";
+  import Overview from "./lib/components/Overview.svelte";
+  import { overviewCard, type OverviewCard } from "./lib/state/overview";
   import ThemeToggle from "./lib/components/ThemeToggle.svelte";
   // Applique le thème mémorisé dès le démarrage.
   import "./lib/state/theme.svelte";
@@ -109,6 +111,7 @@
   import {
     afterClose,
     baseName,
+    moveTab,
     runningImproveTab,
     snapshotTab,
     tabAntenna,
@@ -599,6 +602,12 @@
   }
 
   function onWindowKey(e: KeyboardEvent) {
+    // Aperçu global : Échap revient à l'onglet actif.
+    if (overviewOpen && e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      e.preventDefault();
+      closeOverview();
+      return;
+    }
     // J19 : touches d'un encart de formulaire ou de son agrandissement : à eux
     // (chiffres, flèches, saisie), sans raccourci de l'app ni saut vers la saisie.
     if (!e.ctrlKey && !e.altKey && !e.metaKey && e.target instanceof Element && e.target.closest("[data-form-encart], [data-testid='form-overlay']"))
@@ -2316,6 +2325,7 @@
   }
 
   function selectTab(id: number): void {
+    overviewOpen = false;
     if (id === activeTab) {
       prompt?.focus();
       return;
@@ -2329,6 +2339,7 @@
 
   /** « + » : nouvel onglet sur le sélecteur des projets. */
   function newTab(): void {
+    overviewOpen = false;
     const current = captureTab();
     const t = blankTab(nextTabId++);
     tabs = [...tabs.map((x) => (x.id === current.id ? current : x)), t];
@@ -2368,6 +2379,24 @@
     });
   }
 
+  // --- Aperçu global et ordre des onglets (2026-11-30) -------------------------
+
+  /** Aperçu global affiché par-dessus la conversation (`Overview.svelte`). */
+  let overviewOpen = $state(false);
+
+  function closeOverview(): void {
+    overviewOpen = false;
+    void tick().then(() => prompt?.focus());
+  }
+
+  /**
+   * Déplace un onglet dans la barre (glisser ou Ctrl+Maj+← / →). L'ordre de
+   * `tabs` est celui gardé pour le lancement suivant (`openTabs.ts`).
+   */
+  function reorderTab(id: number, to: number): void {
+    tabs = moveTab(tabs, id, to) as Tab[];
+  }
+
   /** Onglets tels que la barre les affiche (l'actif d'après les variables de l'app). */
   const tabViews: TabView[] = $derived(
     tabs.map((t) => {
@@ -2395,6 +2424,27 @@
         remote: tabAntenna(s.bridge),
       };
     }),
+  );
+
+  /** Cartes de l'aperçu, dans l'ordre de la barre. */
+  const overviewCards: OverviewCard[] = $derived(
+    overviewOpen
+      ? tabViews.map((v) => {
+          const t = tabs.find((x) => x.id === v.id);
+          const live = v.id === activeTab;
+          const s = live ? store : (t?.store ?? store);
+          return overviewCard({
+            id: v.id,
+            label: v.label,
+            title: v.title,
+            busy: v.busy,
+            phase: live ? phase : (t?.phase ?? "start"),
+            rows: s.rows,
+            agents: s.agents,
+            questions: s.questions,
+          });
+        })
+      : [],
   );
 
   // --- J18 : accès mobile (Remote Control) -------------------------------------------
@@ -2636,7 +2686,16 @@
 
 <main>
   <TitleBar version={store.meta.version} />
-  <TabBar tabs={tabViews} active={activeTab} onselect={selectTab} onnew={newTab} onclose={requestClose} />
+  <TabBar
+    tabs={tabViews}
+    active={activeTab}
+    onselect={selectTab}
+    onnew={newTab}
+    onclose={requestClose}
+    overview={overviewOpen}
+    onoverview={() => (overviewOpen ? closeOverview() : (overviewOpen = true))}
+    onmove={reorderTab}
+  />
   {#each store.banners as b (b.id)}
     {#if b.code === VERSION_NOTICE_CODE}
       <VersionNotice
@@ -2674,6 +2733,9 @@
     <div class="banner" data-testid="launch-error">{launchError}</div>
   {/if}
   <div class="split">
+    {#if overviewOpen}
+      <Overview cards={overviewCards} onopen={selectTab} />
+    {/if}
     <div class="left">
       {#if phase === "projects"}
         <ProjectPicker
@@ -2816,6 +2878,7 @@
     background: var(--bg);
   }
   .split {
+    position: relative;
     flex: 1 1 auto;
     min-height: 0;
     display: flex;
