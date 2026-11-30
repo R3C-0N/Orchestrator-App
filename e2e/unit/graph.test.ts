@@ -221,7 +221,7 @@ describe("imports", () => {
   it("TS / Svelte : relatifs seulement, candidats", () => {
     const src = `import { a } from "./a";\nimport type {\n  B,\n} from '../lib/b.js';\nimport "./side.css";\nconst c = require("./c");\nimport x from "svelte";\nexport { d } from "./d.svelte";`;
     const refs = findImports(src, "src/x/main.ts");
-    expect(refs.map((r) => r.spec)).toEqual(["./a", "../lib/b.js", "./side.css", "./d.svelte", "./c"]);
+    expect(refs.map((r) => r.spec)).toEqual(["./a", "../lib/b.js", "./d.svelte", "./side.css", "./c"]);
     const b = refs.find((r) => r.spec === "../lib/b.js")!;
     expect(b.kind === "path" && b.candidates.slice(0, 2)).toEqual(["src/lib/b.js", "src/lib/b.ts"]);
   });

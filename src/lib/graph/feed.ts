@@ -3,22 +3,33 @@
 // (src/lib/graph3d/*). Règle : on peut AJOUTER des champs optionnels
 // (documentés ici), jamais en retirer ni en renommer.
 
-/** Un agent : le principal (`id` = "main") ou un sous-agent (`id` = id du tool_use Agent/Task). */
+/**
+ * Un agent : le principal (`id` = "main") ou un sous-agent (`id` = id du tool_use Agent/Task).
+ * `color` : pour un sous-agent, **la couleur de sa pastille dans la colonne des agents**
+ * (`agentColor()` de `render/colors.ts`) ; quand la colonne le montre en gris neutre
+ * (`AGENT_NEUTRAL`, agent sans couleur), une teinte d'une palette stable par `id`, pour que
+ * l'orbe distingue les agents. Agent principal : orange Claude (`#D77757`).
+ */
 export type AgentRef = { id: string; label: string; color: string };
 
 /**
  * Un nœud : un fichier (`kind: "file"`) ou une recherche Grep/Glob (`kind: "search"`).
- * - `id` : stable (chemin normalisé en minuscules, préfixé `f:` ou `s:`).
+ * - `id` : stable. Fichier : `f:` + chemin absolu normalisé (relatif si le cwd était inconnu
+ *   à sa création ; il garde alors cet id), **en minuscules seulement sous Windows** (casse
+ *   gardée sous posix). Recherche : `s:<outil>:<motif>@<portée>`, motif et portée tronqués à
+ *   200 caractères + empreinte quand ils sont plus longs. Dossier regroupé : `g:<dossier>` ;
+ *   au-delà des bornes : `g:*` (fichiers) et `s:*` (recherches).
  * - `path` : chemin relatif au cwd de la session (séparateur `/`), ou absolu s'il est hors du cwd ;
- *   pour une recherche, le motif.
+ *   pour une recherche, le motif (tronqué à 200 caractères).
  * - `label` : nom de fichier (ou motif abrégé).
  * - `group` : dossier parent relatif (`""` à la racine) ; pour une recherche, `"search"`.
  *
  * Champs optionnels (ajoutés par le flux, ignorables) :
  * - `abs` : chemin absolu normalisé (`c:/…`), quand il est connu ;
  * - `scope` : dossier ou cibles d'une recherche (`path` de Grep/Glob, fichiers de `rg`) ;
- * - `aggregate` : nœud « dossier » qui regroupe les fichiers au-delà de la borne
- *   de nœuds (5 000 par défaut) ; ses visites sont celles de ses fichiers.
+ * - `aggregate` : nœud qui en regroupe d'autres au-delà des bornes (fichiers d'un dossier
+ *   au-delà de 5 000 nœuds de fichiers, recherches au-delà de 1 000) ; ses visites sont
+ *   celles de ses membres. Aucun lien `import` ne vise un nœud regroupé.
  */
 export type GraphNode = {
   id: string;
@@ -42,7 +53,9 @@ export type GraphLink = { source: string; target: string; kind: "import" | "sear
  * Champs optionnels :
  * - `tool` : outil ou commande à l'origine (`Read`, `Grep`, `cat`, `rg`, `git show`…) ;
  * - `replay` : visite reconstruite depuis l'historique (reprise, rattachement),
- *   pas vécue en direct : le rendu peut ne pas la faire briller.
+ *   pas vécue en direct : le rendu peut ne pas la faire briller ;
+ * - `probable` : visite déduite d'une commande Bash/PowerShell (`cat`, `rg`…) : la
+ *   commande a pu ne pas tourner (`false && cat a`) ; le rendu peut l'atténuer.
  */
 export type GraphVisit = {
   agent: string;
@@ -51,6 +64,7 @@ export type GraphVisit = {
   t: number;
   tool?: string;
   replay?: boolean;
+  probable?: boolean;
 };
 
 /**

@@ -339,7 +339,12 @@ export class SessionStore {
       if (threadTouched) this.threadsRev++;
     }
     this.onApplied?.({ deltaTs, count: events.length });
-    this.onEvents?.(events);
+    try {
+      this.onEvents?.(events);
+    } catch (err) {
+      // Le graphe des fichiers vus ne doit jamais gêner l'application d'un lot.
+      console.error("onEvents en erreur", err);
+    }
   }
 
   /** Ligne grise de l'app à la suite du fil (`PlainTextRow`), hors application d'un lot. */

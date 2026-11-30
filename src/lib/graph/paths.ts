@@ -35,7 +35,8 @@ export function toPosix(raw: string, win: boolean): string {
   if (s.length >= 2 && (s[0] === '"' || s[0] === "'") && s[s.length - 1] === s[0]) s = s.slice(1, -1);
   s = s.replace(/\\/g, "/");
   // Préfixe long Windows `\\?\C:\…`.
-  s = s.replace(/^\/\/\?\//, "");
+  s = s.replace(/^\/\/\?\/UNC\//i, "//"); // `\\?\UNC\srv\share` → `//srv/share`
+  s = s.replace(/^\/\/[?.]\//, "");
   if (win) {
     const m = /^\/([a-zA-Z])(\/|$)/.exec(s);
     if (m) s = m[1] + ":/" + s.slice(3);
@@ -113,6 +114,8 @@ export function pathContext(cwd: string | null | undefined): PathContext {
  */
 export function normalizePath(raw: string, ctx: PathContext, base?: string | null): NormPath | null {
   if (!raw || !raw.trim()) return null;
+  // `~` n'est pas développé (dossier personnel inconnu ici) : ignoré.
+  if (/^["']?~/.test(raw.trim())) return null;
   const win = ctx.win || isWindowsPath(raw);
   const p = toPosix(raw, win);
   const from = base ?? ctx.cwd;

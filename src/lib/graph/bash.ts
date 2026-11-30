@@ -1,19 +1,39 @@
 // Lecture prudente des commandes Bash / PowerShell (J20, décision 29) :
 // fonctions pures, rien n'est jamais exécuté. Seules quelques commandes de
 // lecture sont reconnues (`cat`, `type`, `Get-Content`, `head`, `tail`,
-// `sed -n`, `rg`, `grep`, `git show <rev>:<chemin>`, `ls`) ; tout le reste
-// est ignoré. Un `cd <dossier>` change le dossier des segments suivants.
+// `sed -n`, `rg`, `grep`, `git show <rev>:<chemin>`, `git ls-files`, `ls`) ;
+// tout le reste est ignoré.
+//
+// - Un `cd <dossier>` change le dossier des segments suivants ; après `cd -`,
+//   `cd ~…`, `cd $X` ou `cd` seul, le dossier est inconnu et les chemins
+//   relatifs suivants sont ignorés.
+// - Rien n'est lu après un `<<` (heredoc, here-string) : le corps n'est pas
+//   une commande.
+// - Les jetons de sous-shell ou de substitution (`(`, `)`, `` ` ``, `$(`, `$`)
+//   ne sont jamais pris pour des chemins ; une commande qui commence par l'un
+//   d'eux est ignorée.
+// - Une commande après `&&`, `||` ou `;` peut ne pas avoir tourné : les
+//   visites tirées de Bash sont marquées `probable` par l'extraction, et un
+//   fichier signalé absent dans la sortie (`readFailed`) est écarté.
 
 export type BashFinding =
   /** Fichier lu (chemin brut, relatif à `base` s'il est relatif). */
   | { kind: "read"; path: string; base: string | null; via: string }
   /**
-   * Recherche (`rg`, `grep`, `ls`) : motif, cibles explicites, et façon de
-   * lire la sortie pour retrouver les fichiers trouvés.
+   * Recherche (`rg`, `grep`, `ls`, `git ls-files`) : motif, cibles
+   * explicites, et façon de lire la sortie pour retrouver les fichiers.
    */
-  | { kind: "search"; tool: "rg" | "grep" | "ls"; pattern: string; targets: string[]; base: string | null };
+  | {
+      kind: "search";
+      tool: "rg" | "grep" | "ls" | "git";
+      pattern: string;
+      targets: string[];
+      base: string | null;
+      /** La sortie liste des fichiers, une ligne nue par fichier (`rg -l`, `rg --files`, `ls`, `git ls-files`). */
+      listFiles: boolean;
+    };
 
-/** Découpe une ligne de commande en commandes simples (jetons), opérateurs `&& || ; | &` et retours à la ligne. */
+/** Découpe une ligne de commande en commandes simples (jetons) : `&& || ; | &`, retours à la ligne ; arrêt au premier `<<`. */
 export function splitShell(cmd: string): string[][] {
   const out: string[][] = [];
   let cur: string[] = [];
@@ -40,7 +60,8 @@ export function splitShell(cmd: string): string[][] {
     } else if (c === '"') {
       let j = i + 1;
       while (j < cmd.length && cmd[j] !== '"') {
-        if (cmd[j] === "\\" && (cmd[j + 1] === '"' || cmd[j + 1] === "\\" || cmd[j + 1] === "$")) {
+        // `\"` et `\$` seulement : `\\` reste tel quel (chemins Windows, UNC).
+        if (cmd[j] === "\\" && (cmd[j + 1] === '"' || cmd[j + 1] === "$")) {
           tok += cmd[j + 1];
           j += 2;
           continue;
@@ -59,6 +80,10 @@ export function splitShell(cmd: string): string[][] {
       tok += cmd[i + 1];
       has = true;
       i++;
+    } else if (c === "<" && cmd[i + 1] === "<") {
+      // Heredoc : la suite (corps, délimiteur) n'est pas lue.
+      endCmd();
+      return out;
     } else if (c === "\n" || c === ";" || c === "|" || c === "&") {
       // `2>&1` : le `&` d'une redirection ne coupe pas la commande.
       if (c === "&" && (tok.endsWith(">") || cmd[i - 1] === ">")) {
@@ -94,6 +119,18 @@ function clean(tokens: string[]): string[] {
     out.push(t);
   }
   return out;
+}
+
+/** Jeton de sous-shell, de substitution ou de variable : jamais un chemin. */
+const SHELLY = /[()`$]/;
+
+/** Jeton utilisable comme chemin. */
+function pathLike(p: string): boolean {
+  return p !== "-" && p !== "" && !SHELLY.test(p) && !p.includes("*") && !p.includes("?") && !p.startsWith("~");
+}
+
+function isAbs(p: string): boolean {
+  return /^([a-zA-Z]:[\\/]|[\\/])/.test(p);
 }
 
 function cmdName(t: string): string {
@@ -150,10 +187,7 @@ function positionals(args: string[], valueOpts: Set<string>): { pos: string[]; o
     if (valueOpts.has(a) && i + 1 < args.length) {
       optVals.set(a, [...(optVals.get(a) ?? []), args[i + 1]]);
       i++;
-      continue;
     }
-    // `-n5`, `-A3` : valeur collée.
-    if (/^-[A-Za-z]\d+$/.test(a)) continue;
   }
   return { pos, opts, optVals };
 }
@@ -166,20 +200,31 @@ export function parseBash(command: string, cwd: string | null): BashFinding[] {
   if (!command || command.length > 20_000) return [];
   const found: BashFinding[] = [];
   let base = cwd;
+  /** Dossier courant inconnu (`cd -`, `cd ~`, `cd $X`, `cd` seul). */
+  let lost = false;
+  const read = (p: string, via: string) => {
+    if (!pathLike(p) || (lost && !isAbs(p))) return;
+    found.push({ kind: "read", path: p, base, via });
+  };
   for (const raw of splitShell(command)) {
     const tokens = clean(raw);
-    if (tokens.length === 0) continue;
+    if (tokens.length === 0 || SHELLY.test(tokens[0])) continue;
     const name = cmdName(tokens[0]);
     const args = tokens.slice(1);
     switch (name) {
       case "cd":
       case "set-location":
       case "pushd": {
-        const target = args.find((a) => !a.startsWith("-"));
-        if (target && target !== "-" && !target.includes("$")) {
-          const t = target.replace(/\\/g, "/");
-          base = /^([a-zA-Z]:)?\//.test(t) || !base ? t : base.replace(/\/+$/, "") + "/" + t;
+        const target = args.find((a) => !a.startsWith("-") || a === "-");
+        if (!target || target === "-" || !pathLike(target)) {
+          lost = true;
+          break;
         }
+        const t = target.replace(/\\/g, "/");
+        if (isAbs(t)) {
+          base = t;
+          lost = false;
+        } else if (!lost) base = base ? base.replace(/\/+$/, "") + "/" + t : t;
         break;
       }
       case "cat":
@@ -191,7 +236,7 @@ export function parseBash(command: string, cwd: string | null): BashFinding[] {
       case "bat":
       case "nl": {
         const { pos } = positionals(args, VALUE_OPTS[name] ?? new Set());
-        for (const p of pos) if (p !== "-" && !p.includes("*") && !p.includes("$")) found.push({ kind: "read", path: p, base, via: name });
+        for (const p of pos) read(p, name);
         break;
       }
       case "get-content":
@@ -200,11 +245,10 @@ export function parseBash(command: string, cwd: string | null): BashFinding[] {
           const a = args[i];
           const lower = a.toLowerCase();
           if (lower === "-path" || lower === "-literalpath") {
-            if (args[i + 1]) for (const p of args[i + 1].split(",")) if (p) found.push({ kind: "read", path: p, base, via: "Get-Content" });
+            if (args[i + 1]) for (const p of args[i + 1].split(",")) read(p, "Get-Content");
             i++;
           } else if (PS_VALUE.has(lower)) i++;
-          else if (a.startsWith("-")) continue;
-          else if (!a.includes("*") && !a.includes("$")) for (const p of a.split(",")) if (p) found.push({ kind: "read", path: p, base, via: "Get-Content" });
+          else if (!a.startsWith("-")) for (const p of a.split(",")) read(p, "Get-Content");
         }
         break;
       }
@@ -214,7 +258,7 @@ export function parseBash(command: string, cwd: string | null): BashFinding[] {
         const inPlace = opts.some((o) => /^-[a-zA-Z]*i/.test(o) || o.startsWith("--in-place"));
         if (!quiet || inPlace) break;
         const files = optVals.has("-e") || optVals.has("--expression") ? pos : pos.slice(1);
-        for (const p of files) if (!p.includes("*") && !p.includes("$")) found.push({ kind: "read", path: p, base, via: "sed" });
+        for (const p of files) read(p, "sed");
         break;
       }
       case "rg":
@@ -222,32 +266,44 @@ export function parseBash(command: string, cwd: string | null): BashFinding[] {
       case "egrep":
       case "fgrep": {
         const tool = name === "rg" ? "rg" : "grep";
-        const { pos, optVals } = positionals(args, VALUE_OPTS[tool]);
+        const { pos, opts, optVals } = positionals(args, VALUE_OPTS[tool]);
+        const filesMode = tool === "rg" && opts.includes("--files");
+        const listFiles = filesMode || opts.some((o) => o === "--files-with-matches" || o === "-L" || /^-[a-zA-Z]*l[a-zA-Z]*$/.test(o));
         const e = optVals.get("-e") ?? optVals.get("--regexp");
-        const pattern = e ? e.join("|") : (pos[0] ?? "");
-        const targets = (e ? pos : pos.slice(1)).filter((p) => !p.includes("$"));
-        if (pattern) found.push({ kind: "search", tool, pattern, targets, base });
+        const pattern = filesMode ? "--files" : e ? e.join("|") : (pos[0] ?? "");
+        const targets = (filesMode || e ? pos : pos.slice(1)).filter((p) => pathLike(p) && !(lost && !isAbs(p)));
+        if (pattern) found.push({ kind: "search", tool, pattern, targets, base, listFiles });
         break;
       }
       case "git": {
         const sub = args.findIndex((a) => !a.startsWith("-"));
         if (sub < 0) break;
         const verb = args[sub];
+        if (verb === "ls-files") {
+          const targets = args.slice(sub + 1).filter((a) => !a.startsWith("-") && pathLike(a));
+          if (!lost) found.push({ kind: "search", tool: "git", pattern: ["ls-files", ...targets].join(" "), targets, base, listFiles: true });
+          break;
+        }
         if (verb !== "show" && verb !== "cat-file") break;
         for (const a of args.slice(sub + 1)) {
           if (a.startsWith("-")) continue;
           const m = /^[^:\s]*:(.+)$/.exec(a);
           // `rev:chemin`, chemin relatif à la racine du dépôt (supposée = cwd) ;
           // `rev:./chemin` est relatif au dossier courant.
-          if (m && !/^[a-zA-Z]:[\\/]/.test(a)) found.push({ kind: "read", path: m[1], base: m[1].startsWith("./") ? base : cwd, via: "git show" });
+          if (m && !/^[a-zA-Z]:[\\/]/.test(a) && pathLike(m[1])) {
+            const rel = m[1].startsWith("./");
+            if (rel && lost) continue;
+            found.push({ kind: "read", path: m[1], base: rel ? base : cwd, via: "git show" });
+          }
         }
         break;
       }
       case "ls":
       case "dir": {
         const { pos } = positionals(args, new Set(["-w", "--width", "-I", "--ignore", "--sort", "--format", "--time-style"]));
-        const targets = pos.filter((p) => !p.includes("$"));
-        found.push({ kind: "search", tool: "ls", pattern: targets.join(" ") || ".", targets, base });
+        if (pos.some((p) => !pathLike(p))) break;
+        if (lost && (pos.length === 0 || pos.some((p) => !isAbs(p)))) break;
+        found.push({ kind: "search", tool: "ls", pattern: pos.join(" ") || ".", targets: pos, base, listFiles: true });
         break;
       }
       default:
@@ -257,13 +313,29 @@ export function parseBash(command: string, cwd: string | null): BashFinding[] {
   return found;
 }
 
+/**
+ * La sortie dit-elle que `path` n'a pas pu être lu ? (`cat x; echo ok` réussit
+ * quand même.) Messages de `cat`/`head`/`tail`/`sed`, de PowerShell et de git.
+ */
+export function readFailed(text: string, path: string): boolean {
+  if (!text) return false;
+  const name = path.replace(/\\/g, "/").split("/").pop() ?? path;
+  const head = text.length > 64 * 1024 ? text.slice(0, 64 * 1024) : text;
+  for (const line of head.split(/\r?\n/, 2000)) {
+    if (!line.includes(name)) continue;
+    if (/No such file|cannot open|Cannot find path|does not exist|Is a directory|not found|fatal:|cannot access/i.test(line)) return true;
+  }
+  return false;
+}
+
 const LS_LONG = /^[-dlcbps][-rwxsStT@+.]{9}/;
 
 /** Entrées d'une sortie `ls` (une par ligne, format long accepté), avec le dossier de chaque bloc. */
 export function parseLsOutput(text: string, dirs: string[]): { dir: string | null; name: string }[] {
   const out: { dir: string | null; name: string }[] = [];
   let dir: string | null = dirs.length === 1 ? dirs[0] : null;
-  for (const raw of text.split(/\r?\n/)) {
+  const head = text.length > 256 * 1024 ? text.slice(0, 256 * 1024) : text;
+  for (const raw of head.split(/\r?\n/, 5000)) {
     const line = raw.trimEnd();
     if (!line || /^total \d+/.test(line)) continue;
     if (line.endsWith(":") && !line.includes(" ")) {

@@ -38,6 +38,7 @@ export class SessionGraphFeed implements GraphFeed {
   #x: GraphExtractor;
   readonly #opts: ExtractOptions;
   readonly #subs = new Set<Listener>();
+  readonly #rebuildSubs = new Set<() => void>();
 
   constructor(opts: ExtractOptions = {}) {
     this.#opts = opts;
@@ -80,9 +81,10 @@ export class SessionGraphFeed implements GraphFeed {
   }
 
   /**
-   * Reconstruit le graphe depuis zéro avec `events` (sans notifier) ; les
-   * abonnés doivent relire `snapshot()`. Rarement utile : chaque reprise a un
-   * magasin, donc un flux, neuf.
+   * Reconstruit le graphe depuis zéro avec `events`. Les abonnés de
+   * `subscribe` ne reçoivent pas ces événements un par un : ils sont
+   * prévenus par `onRebuild` et doivent relire `snapshot()`. Rarement
+   * utile : chaque reprise a un magasin, donc un flux, neuf.
    */
   rebuild(events: readonly CoreEvent[]): void {
     this.#x = new GraphExtractor(this.#opts);
@@ -93,18 +95,39 @@ export class SessionGraphFeed implements GraphFeed {
     } finally {
       for (const s of subs) this.#subs.add(s);
     }
+    for (const fn of [...this.#rebuildSubs]) {
+      try {
+        fn();
+      } catch (err) {
+        console.error("graphe : abonné de reconstruction en erreur", err);
+      }
+    }
+  }
+
+  /** Prévenu après chaque `rebuild` (relire `snapshot()`). */
+  onRebuild(fn: () => void): () => void {
+    this.#rebuildSubs.add(fn);
+    return () => {
+      this.#rebuildSubs.delete(fn);
+    };
   }
 
   /**
    * Se branche sur un magasin de session (`SessionStore.onEvents`) : chaque
    * lot appliqué (direct, historique, rattachement) alimente le graphe.
-   * Les visites d'avant le branchement sont marquées `replay`. Renvoie le
-   * débranchement (l'accroche précédente est rétablie).
+   * Les visites d'avant le branchement sont marquées `replay`. Brancher
+   * **avant** d'appliquer l'historique, et passer `cwd` au constructeur quand
+   * il est connu (reprise). Renvoie le débranchement (l'accroche précédente
+   * est rétablie). Une erreur de l'accroche précédente n'empêche pas le graphe.
    */
   attach(store: EventSource, liveSince: number = Date.now()): () => void {
     const prev = store.onEvents;
     const hook = (events: CoreEvent[]) => {
-      prev?.(events);
+      try {
+        prev?.(events);
+      } catch (err) {
+        console.error("graphe : accroche précédente en erreur", err);
+      }
       this.push(events, { liveSince });
     };
     store.onEvents = hook;
@@ -129,12 +152,22 @@ export class SessionGraphFeed implements GraphFeed {
   }
 }
 
+export type MultiOptions = {
+  /** Nœuds de l'union au-delà desquels les nouveaux nœuds (et leurs liens et visites) sont ignorés. Défaut : 20 000. */
+  maxNodes?: number;
+  /** Liens de l'union au-delà desquels les nouveaux liens sont ignorés. Défaut : 80 000. */
+  maxLinks?: number;
+};
+
 /**
  * Vue agrégée de plusieurs sessions. Les nœuds sont partagés (leur `id` est
  * fondé sur le chemin absolu quand le cwd est connu : deux sessions du même
  * dépôt tombent sur les mêmes nœuds) ; les agents sont préfixés par la clé de
  * session (`<clé>/main`, `<clé>/<tool_use_id>`). Retirer une session termine
- * ses agents (`agent_end`, y compris son agent principal) ; ses nœuds restent.
+ * ses agents (`agent_end`, y compris son agent principal) et oublie leur
+ * état : la même clé peut être ajoutée de nouveau (agents réémis). Ses nœuds
+ * restent. L'union est bornée (`MultiOptions`) ; un lien ou une visite vers
+ * un nœud écarté par la borne est ignoré.
  */
 export class MultiSessionGraphFeed implements GraphFeed {
   readonly #subs = new Set<Listener>();
@@ -143,16 +176,36 @@ export class MultiSessionGraphFeed implements GraphFeed {
   readonly #nodes = new Map<string, GraphNode>();
   readonly #links = new Map<string, GraphLink>();
   readonly #ended = new Set<string>();
+  readonly #maxNodes: number;
+  readonly #maxLinks: number;
+  /** Éléments écartés par les bornes de l'union. */
+  readonly dropped = { nodes: 0, links: 0, visits: 0 };
+
+  constructor(opts: MultiOptions = {}) {
+    this.#maxNodes = opts.maxNodes ?? 20_000;
+    this.#maxLinks = opts.maxLinks ?? 80_000;
+  }
 
   /** Ajoute une session (son état courant est fusionné tout de suite, sans visites). */
   add(key: string, feed: SessionGraphFeed, label: string = key): void {
     this.remove(key);
-    const snap = feed.snapshot();
-    for (const a of snap.agents) this.#onEvent(key, label, { type: "agent", agent: a });
-    for (const n of snap.nodes) this.#onEvent(key, label, { type: "node", node: n });
-    for (const l of snap.links) this.#onEvent(key, label, { type: "link", link: l });
-    const off = feed.subscribe((ev) => this.#onEvent(key, label, ev));
-    this.#sessions.set(key, { feed, label, off });
+    const merge = () => {
+      const snap = feed.snapshot();
+      for (const a of snap.agents) this.#onEvent(key, label, { type: "agent", agent: a });
+      for (const n of snap.nodes) this.#onEvent(key, label, { type: "node", node: n });
+      for (const l of snap.links) this.#onEvent(key, label, { type: "link", link: l });
+    };
+    merge();
+    const off1 = feed.subscribe((ev) => this.#onEvent(key, label, ev));
+    const off2 = feed.onRebuild(merge);
+    this.#sessions.set(key, {
+      feed,
+      label,
+      off: () => {
+        off1();
+        off2();
+      },
+    });
   }
 
   remove(key: string): void {
@@ -160,11 +213,11 @@ export class MultiSessionGraphFeed implements GraphFeed {
     if (!s) return;
     s.off();
     this.#sessions.delete(key);
-    for (const id of this.#agents.keys()) {
-      if (id.startsWith(key + "/") && !this.#ended.has(id)) {
-        this.#ended.add(id);
-        emitTo(this.#subs, { type: "agent_end", agent: id });
-      }
+    for (const id of [...this.#agents.keys()]) {
+      if (!id.startsWith(key + "/")) continue;
+      if (!this.#ended.has(id)) emitTo(this.#subs, { type: "agent_end", agent: id });
+      this.#agents.delete(id);
+      this.#ended.delete(id);
     }
   }
 
@@ -184,23 +237,35 @@ export class MultiSessionGraphFeed implements GraphFeed {
         return;
       }
       case "agent_end":
-        if (this.#ended.has(aid(ev.agent))) return;
+        if (this.#ended.has(aid(ev.agent)) || !this.#agents.has(aid(ev.agent))) return;
         this.#ended.add(aid(ev.agent));
         emitTo(this.#subs, { type: "agent_end", agent: aid(ev.agent) });
         return;
       case "node":
         if (this.#nodes.has(ev.node.id)) return;
+        if (this.#nodes.size >= this.#maxNodes) {
+          this.dropped.nodes++;
+          return;
+        }
         this.#nodes.set(ev.node.id, ev.node);
         emitTo(this.#subs, ev);
         return;
       case "link": {
         const id = `${ev.link.kind}|${ev.link.source}|${ev.link.target}`;
         if (this.#links.has(id)) return;
+        if (this.#links.size >= this.#maxLinks || !this.#nodes.has(ev.link.source) || !this.#nodes.has(ev.link.target)) {
+          this.dropped.links++;
+          return;
+        }
         this.#links.set(id, ev.link);
         emitTo(this.#subs, ev);
         return;
       }
       case "visit":
+        if (!this.#nodes.has(ev.visit.node)) {
+          this.dropped.visits++;
+          return;
+        }
         emitTo(this.#subs, { type: "visit", visit: { ...ev.visit, agent: aid(ev.visit.agent) } });
         return;
     }

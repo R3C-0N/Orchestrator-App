@@ -56,9 +56,15 @@ function jsCandidates(base: string): string[] {
 
 function jsImports(text: string, file: string): ImportRef[] {
   const specs: string[] = [];
-  const reFrom = /(?:^|[;\s}])(?:import|export)\s+(?:type\s+)?(?:[^;"'`]{0,800}?\sfrom\s*)?["']([^"'\n]+)["']/g;
+  // Motifs linéaires (pas de quantificateur paresseux sur une longue plage) :
+  // `… from "x"` (import ou export, multi-lignes compris), `import "x"` (effet
+  // de bord), `require("x")` / `import("x")`. Seuls les chemins relatifs
+  // servent : un `from "./x"` dans une chaîne coûte au pire un lien en trop
+  // vers un fichier déjà vu.
+  const reFrom = /\bfrom\s*["']([^"'\n]+)["']/g;
+  const reSide = /(?:^|[;\s])import\s*["']([^"'\n]+)["']/g;
   const reCall = /\b(?:require|import)\s*\(\s*["']([^"'\n]+)["']\s*\)/g;
-  for (const re of [reFrom, reCall]) {
+  for (const re of [reFrom, reSide, reCall]) {
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) && specs.length < MAX_IMPORTS_PER_FILE * 2) specs.push(m[1]);
   }
