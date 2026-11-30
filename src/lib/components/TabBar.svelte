@@ -8,7 +8,12 @@
   // (« tour 1 », « tests · 1/3 », « en attente », « fusionné »…) ; sa croix
   // passe par l'app (confirmation dans la page pendant un cycle).
   // J18 : antenne de l'accès mobile après le nom (`TabView.remote`).
-  import type { TabView } from "../state/tabs";
+  // Aperçu global (2026-11-30) : bouton à quatre carrés avant les onglets
+  // (`Overview.svelte`). Réorganisation : un onglet se glisse à sa place
+  // (pointeur : le glisser HTML5 est pris par le dépôt de fichiers de Tauri),
+  // ou se déplace au clavier par Ctrl+Maj+← / →.
+  import { tick } from "svelte";
+  import { dropIndex, type TabView } from "../state/tabs";
 
   let {
     tabs,
@@ -16,13 +21,80 @@
     onselect,
     onnew,
     onclose,
+    overview = false,
+    onoverview = () => {},
+    onmove = () => {},
   }: {
     tabs: TabView[];
     active: number;
     onselect: (id: number) => void;
     onnew: () => void;
     onclose: (id: number) => void;
+    /** Aperçu global affiché. */
+    overview?: boolean;
+    onoverview?: () => void;
+    /** Déplace l'onglet `id` à la position `to` de la barre. */
+    onmove?: (id: number, to: number) => void;
   } = $props();
+
+  /** Distance (px) avant qu'un appui sur un onglet devienne un glisser. */
+  const DRAG_THRESHOLD = 5;
+
+  let tabsEl: HTMLDivElement | undefined = $state();
+  /** Glisser en cours (ou appui pas encore assez déplacé : `moved` faux). */
+  let drag: { id: number; from: number; x0: number; dx: number; mids: number[]; to: number; moved: boolean; pointer: number } | null =
+    $state(null);
+  /** Un glisser vient de finir : le clic qui suit ne sélectionne pas. */
+  let swallowClick = false;
+
+  function onpointerdown(e: PointerEvent, id: number, index: number): void {
+    if (e.button !== 0 || !tabsEl) return;
+    if (e.target instanceof Element && e.target.closest(".close")) return;
+    const mids = Array.from(tabsEl.querySelectorAll<HTMLElement>("[data-testid='tab']")).map((el) => {
+      const r = el.getBoundingClientRect();
+      return r.left + r.width / 2;
+    });
+    drag = { id, from: index, x0: e.clientX, dx: 0, mids, to: index, moved: false, pointer: e.pointerId };
+  }
+
+  function onpointermove(e: PointerEvent): void {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    const dx = e.clientX - drag.x0;
+    if (!drag.moved) {
+      if (Math.abs(dx) < DRAG_THRESHOLD) return;
+      drag.moved = true;
+      (e.currentTarget as Element | null)?.setPointerCapture?.(e.pointerId);
+    }
+    drag.dx = dx;
+    drag.to = dropIndex(drag.mids, drag.from, drag.mids[drag.from] + dx);
+  }
+
+  function onpointerup(e: PointerEvent): void {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    const d = drag;
+    drag = null;
+    if (!d.moved) return;
+    swallowClick = true;
+    setTimeout(() => (swallowClick = false), 0);
+    if (d.to !== d.from) onmove(d.id, d.to);
+  }
+
+  function pick(id: number): void {
+    if (swallowClick) return;
+    onselect(id);
+  }
+
+  /** Ctrl+Maj+← / → sur un onglet : le déplace d'une place. */
+  function onmovekey(e: KeyboardEvent, id: number, index: number): boolean {
+    if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey) return false;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return false;
+    e.preventDefault();
+    e.stopPropagation();
+    onmove(id, index + (e.key === "ArrowLeft" ? -1 : 1));
+    // Le nœud déplacé perd le focus : il le reprend pour enchaîner.
+    void tick().then(() => tabsEl?.querySelector<HTMLElement>(`[data-tab-id="${id}"] .pick`)?.focus());
+    return true;
+  }
 
   /**
    * Entrée et Espace agissent ici : le gestionnaire global renverrait la
@@ -38,13 +110,41 @@
 </script>
 
 <nav class="tab-bar" data-testid="tab-bar" aria-label="Conversations">
-  <div class="tabs" role="tablist">
-    {#each tabs as t (t.id)}
+  <button
+    type="button"
+    class="overview"
+    class:on={overview}
+    aria-pressed={overview}
+    aria-label="Aperçu global"
+    title="Aperçu global"
+    data-testid="tab-overview"
+    onclick={onoverview}
+    onkeydown={(e) => onkeydown(e, onoverview)}
+  >
+    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+      <rect x="1" y="1" width="4" height="4" rx="1" /><rect x="7" y="1" width="4" height="4" rx="1" />
+      <rect x="1" y="7" width="4" height="4" rx="1" /><rect x="7" y="7" width="4" height="4" rx="1" />
+    </svg>
+  </button>
+  <div class="tabs" role="tablist" bind:this={tabsEl}>
+    {#each tabs as t, i (t.id)}
+      {@const dragged = drag?.moved && drag.id === t.id}
+      <!-- Le glisser se prend sur tout l'onglet ; au clavier : Ctrl+Maj+← / → sur son bouton. -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         class="tab"
-        class:active={t.id === active}
+        class:active={t.id === active && !overview}
         class:improve={!!t.improve}
+        class:dragging={dragged}
+        class:drop-before={drag?.moved && !dragged && drag.to === i && drag.to < drag.from}
+        class:drop-after={drag?.moved && !dragged && drag.to === i && drag.to > drag.from}
+        style:transform={dragged ? `translateX(${drag?.dx ?? 0}px)` : null}
+        onpointerdown={(e) => onpointerdown(e, t.id, i)}
+        onpointermove={onpointermove}
+        onpointerup={onpointerup}
+        onpointercancel={() => (drag = null)}
         data-testid="tab"
+        data-tab-id={t.id}
         data-kind={t.improve ? "improve" : "conversation"}
         data-step={t.improve?.step ?? null}
       >
@@ -52,10 +152,10 @@
           type="button"
           class="pick"
           role="tab"
-          aria-selected={t.id === active}
+          aria-selected={t.id === active && !overview}
           title={t.title}
-          onclick={() => onselect(t.id)}
-          onkeydown={(e) => onkeydown(e, () => onselect(t.id))}
+          onclick={() => pick(t.id)}
+          onkeydown={(e) => onmovekey(e, t.id, i) || onkeydown(e, () => onselect(t.id))}
         >
           {#if t.waiting}
             <span class="dot waiting" aria-label="question en attente"></span>
@@ -128,6 +228,43 @@
     display: flex;
     min-width: 0;
     overflow: hidden;
+  }
+  .overview {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    padding: 0 10px;
+    border-right: 1px solid var(--rule);
+    color: var(--muted);
+  }
+  .overview svg {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.3;
+  }
+  .overview:hover,
+  .overview.on {
+    color: var(--fg);
+  }
+  .overview.on {
+    background: var(--surface);
+    box-shadow: inset 0 -2px 0 var(--accent);
+  }
+  .tab {
+    touch-action: none;
+  }
+  .tab.dragging {
+    position: relative;
+    z-index: 1;
+    background: var(--surface);
+    opacity: 0.85;
+    cursor: grabbing;
+  }
+  .tab.drop-before {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .tab.drop-after {
+    box-shadow: inset -2px 0 0 var(--accent);
   }
   .tab {
     display: flex;

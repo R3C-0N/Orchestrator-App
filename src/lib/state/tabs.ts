@@ -115,3 +115,31 @@ export function snapshotTab<T extends { id: number; kind: TabKind }>(
     null
   );
 }
+
+/**
+ * Réorganisation des onglets (demande de l'utilisateur, 2026-11-30) : la
+ * liste avec l'onglet `id` déplacé à la position `to` (bornée), les autres
+ * dans le même ordre. Liste inchangée (même tableau) si `id` est absent ou
+ * déjà à cette place.
+ */
+export function moveTab<T extends { id: number }>(tabs: readonly T[], id: number, to: number): readonly T[] {
+  const from = tabs.findIndex((t) => t.id === id);
+  if (from < 0) return tabs;
+  const dest = Math.max(0, Math.min(tabs.length - 1, to));
+  if (dest === from) return tabs;
+  const out = tabs.slice();
+  const [moved] = out.splice(from, 1);
+  out.splice(dest, 0, moved);
+  return out;
+}
+
+/**
+ * Place visée pendant un glisser : le nombre d'autres onglets dont le
+ * milieu est à gauche du pointeur. `mids` : milieux des onglets dans l'ordre
+ * de la barre, l'onglet glissé (à l'index `from`) compris.
+ */
+export function dropIndex(mids: readonly number[], from: number, x: number): number {
+  let to = 0;
+  for (let i = 0; i < mids.length; i++) if (i !== from && mids[i] < x) to++;
+  return to;
+}
