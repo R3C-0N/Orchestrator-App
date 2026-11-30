@@ -311,9 +311,10 @@ export class SessionRouter {
   #tails = new Map<SessionKey, CoreEvent[]>();
   #buffer: CoreEvent[][] | null = [];
   #disposed = false;
-  readonly #make: (key: SessionKey, role: SessionRole) => SessionStore | null;
+  readonly #make: (key: SessionKey, role: SessionRole, cwd?: string | null) => SessionStore | null;
 
-  constructor(make: (key: SessionKey, role: SessionRole) => SessionStore | null) {
+  /** `make` reçoit le cwd de la session quand il est connu (J20 : graphe des fichiers vus). */
+  constructor(make: (key: SessionKey, role: SessionRole, cwd?: string | null) => SessionStore | null) {
     this.#make = make;
   }
 
@@ -344,7 +345,7 @@ export class SessionRouter {
   /** Reconstruit chaque session, puis applique les lots gardés depuis l'appel. */
   resync(list: SessionResync[]): void {
     for (const r of list) {
-      const s = this.#make(r.session, r.role);
+      const s = this.#make(r.session, r.role, r.cwd);
       if (s) {
         resyncStore(s, r);
         this.stores.set(r.session, s);

@@ -35,6 +35,14 @@ export interface OrbOptions {
   reducedMotion?: boolean;
   /** Clic sur un nœud. */
   onNodeClick?: (node: GraphNode) => void;
+  /**
+   * Animation continue (rotation, nébuleuse). Faux par défaut en `mini` :
+   * la vue ne dessine que pendant quelques secondes après un événement du
+   * flux (visite, nœud) ou un redimensionnement, puis reste figée ; aucune
+   * image n'est calculée au repos (coût nul pendant un défilement ou un flux
+   * de texte de la conversation). Vrai par défaut en `full`.
+   */
+  continuous?: boolean;
 }
 
 export interface OrbStats {
@@ -80,6 +88,8 @@ interface Ribbon {
 export class OrbView {
   private readonly host: HTMLElement;
   private readonly opts: Required<Omit<OrbOptions, "onNodeClick" | "reducedMotion">> & Pick<OrbOptions, "onNodeClick">;
+  /** Durée (ms) d'animation après un réveil (événement, interaction). */
+  private readonly wakeMs: number;
   private readonly mini: boolean;
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -166,8 +176,11 @@ export class OrbView {
       bloom: options.bloom ?? DEFAULT_BLOOM,
       labels: options.labels ?? !this.mini,
       interactive: options.interactive ?? !this.mini,
+      continuous: options.continuous ?? !this.mini,
       onNodeClick: options.onNodeClick,
     };
+    // Une visite : trajet (650 ms) puis lueur qui retombe (demi-vie 900 ms).
+    this.wakeMs = this.opts.continuous ? 1200 : 3500;
     this.forcedReduced = options.reducedMotion;
     this.mq = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
     this.reduced = this.forcedReduced ?? this.mq?.matches ?? false;
@@ -394,8 +407,12 @@ export class OrbView {
     const snap = feed.snapshot();
     for (const n of snap.nodes) this.layout.addNode(n.id, n.kind === "search" ? null : n.group);
     for (const l of snap.links) this.layout.addLink(l.source, l.target, l.kind);
-    this.layout.settle(300);
+    // Au plus ~60 ms bloquées à l'ouverture ; la suite se fait image par image.
+    this.layout.settle(300, 60);
     this.state.load(snap, this.clock);
+    // Visites déjà passées (journal du flux) : état de fond, sans éclat ni trajet.
+    const past = feed.visits?.() ?? [];
+    for (const v of past) this.state.apply({ type: "visit", visit: v.replay ? v : { ...v, replay: true } }, this.clock);
     this.unsub = feed.subscribe(this.onEvent);
     this.wake();
   }
@@ -465,7 +482,7 @@ export class OrbView {
   // ---------------------------------------------------------------- boucle
 
   private wake = (): void => {
-    this.wakeUntil = performance.now() + 1200;
+    this.wakeUntil = performance.now() + this.wakeMs;
     this.schedule();
   };
 
@@ -541,7 +558,8 @@ export class OrbView {
       this.fpsStart = t;
     }
     // En pause, on ne continue que le temps d'une interaction.
-    if (!this.paused || performance.now() < this.wakeUntil) this.schedule();
+    // Vue non continue (petite orbe) : de même, figée hors des réveils.
+    if ((!this.paused && this.opts.continuous) || performance.now() < this.wakeUntil) this.schedule();
   };
 
   private resize(): void {
@@ -607,8 +625,10 @@ export class OrbView {
       const gl = Math.min(s.glow, 1.6);
       const el = editLevel(s);
       const search = s.node.kind === "search";
+      const agg = s.node.aggregate === true;
       // Base lilas froide, blanchit avec la chaleur ; éclat à la couleur de l'agent.
-      const b = 0.32 + 0.75 * hl;
+      // Nœud vu seulement par des commandes (visites `probable`) : base atténuée.
+      const b = (0.32 + 0.75 * hl) * (s.probableOnly ? 0.55 : 1);
       const gc = lin(s.glowColor, gl * 1.5);
       const ec = lin(s.editColor, el);
       C[i * 3] = (search ? 0.25 : 0.62) * b + gc[0] + ec[0] * 0.35;
@@ -617,8 +637,9 @@ export class OrbView {
       E[i * 3] = ec[0];
       E[i * 3 + 1] = ec[1];
       E[i * 3 + 2] = ec[2];
-      Z[i] = 0.042 + 0.03 * hl + 0.05 * gl + 0.025 * el;
-      K[i] = search ? 1 : 0;
+      // Nœud regroupé (dossier au-delà des bornes) : plus gros, dessiné en anneau.
+      Z[i] = (agg ? 0.075 : 0.042) + 0.03 * hl + 0.05 * gl + 0.025 * el;
+      K[i] = agg ? 2 : search ? 1 : 0;
     }
     pos.needsUpdate = col.needsUpdate = edt.needsUpdate = siz.needsUpdate = knd.needsUpdate = true;
     g.setDrawRange(0, n);
@@ -977,7 +998,8 @@ export class OrbView {
     }
     const p = this.layout.position(s.node.id)!;
     const sc = this.toScreen(p, this.tmp2);
-    const detail = s.node.kind === "search" ? "recherche" : `${s.reads} lecture${s.reads > 1 ? "s" : ""}${s.edits ? ` · ${s.edits} modif.` : ""}`;
+    const visits = `${s.reads} lecture${s.reads > 1 ? "s" : ""}${s.edits ? ` · ${s.edits} modif.` : ""}`;
+    const detail = s.node.kind === "search" ? "recherche" : s.node.aggregate ? `dossier regroupé · ${visits}` : visits;
     const text = `${s.node.path}  —  ${detail}`;
     if (this.tooltip.textContent !== text) this.tooltip.textContent = text;
     this.tooltip.style.display = "block";

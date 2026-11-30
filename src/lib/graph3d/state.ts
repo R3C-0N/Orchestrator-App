@@ -39,6 +39,8 @@ export interface NodeState {
   edit: number;
   editColor: Rgb;
   lastAgent: string | null;
+  /** Visites `probable` seulement (déduites d'une commande) : nœud atténué. */
+  probableOnly: boolean;
 }
 
 export type Action = GraphVisit["action"];
@@ -53,7 +55,9 @@ export interface AgentState {
   action: Action;
   moveStart: number;
   moveDur: number;
-  queue: { node: string; action: Action }[];
+  queue: { node: string; action: Action; weight: number }[];
+  /** Poids de la visite en cours de trajet. */
+  weight: number;
   endedAt: number | null;
   /** Instant d'apparition (pour un fondu d'entrée). */
   bornAt: number;
@@ -100,6 +104,13 @@ export function editLevel(n: NodeState): number {
   if (n.edits === 0) return 0;
   return Math.max(n.edit, DECAY.editFloor);
 }
+
+/**
+ * Poids d'une visite vécue en direct : 1, ou `PROBABLE_WEIGHT` pour une
+ * visite déduite d'une commande Bash/PowerShell (la commande a pu ne pas
+ * tourner) : éclat et chaleur atténués.
+ */
+export const PROBABLE_WEIGHT = 0.35;
 
 /** Lissage d'un déplacement (accélère puis freine). */
 export function ease(t: number): number {
@@ -155,21 +166,47 @@ export class OrbState {
         break;
       case "visit": {
         const v = ev.visit;
-        if (!this.nodes.has(v.node)) return;
+        const n = this.nodes.get(v.node);
+        if (!n) return;
+        const weight = v.probable ? PROBABLE_WEIGHT : 1;
+        if (!v.probable) n.probableOnly = false;
+        else if (n.reads + n.edits === 0) n.probableOnly = true;
+        // Visite rejouée (historique, rattachement) : état de fond seulement,
+        // ni éclat, ni trajet d'agent, ni activité du cœur.
+        if (v.replay) {
+          this.background(n, v, weight);
+          return;
+        }
         this.visits++;
         let a = this.agents.get(v.agent);
         if (!a) a = this.addAgent({ id: v.agent, label: v.agent, color: FALLBACK }, now);
-        a.queue.push({ node: v.node, action: v.action });
+        a.queue.push({ node: v.node, action: v.action, weight });
         // Trop de retard : les visites les plus anciennes arrivent sans trajet.
         while (a.queue.length > this.maxQueue) {
           const q = a.queue.shift()!;
-          this.arrive(a, q.node, q.action, now);
+          this.arrive(a, q.node, q.action, now, q.weight);
           a.at = q.node;
         }
         if (a.to === null) this.startNext(a, now);
         break;
       }
     }
+  }
+
+  /** Visite passée : chaleur et trace de modification, sans éclat. */
+  private background(n: NodeState, v: GraphVisit, weight: number): void {
+    const a = this.agents.get(v.agent);
+    const rgb = a ? a.rgb : hexToRgb(FALLBACK);
+    if (v.action === "edit" || v.action === "write") {
+      n.edits++;
+      n.edit = Math.max(n.edit, DECAY.editFloor);
+      n.editColor = rgb;
+      n.heat += weight;
+    } else {
+      n.reads++;
+      if (v.action !== "search") n.heat += weight;
+    }
+    n.lastAgent = v.agent;
   }
 
   /** Avance l'animation jusqu'à `now`. */
@@ -191,7 +228,7 @@ export class OrbState {
         a.at = to;
         a.from = null;
         a.to = null;
-        this.arrive(a, to, a.action, now);
+        this.arrive(a, to, a.action, now, a.weight);
         this.startNext(a, now);
       }
       if (a.endedAt !== null && now - a.endedAt > DECAY.agentFade && a.to === null) {
@@ -247,6 +284,7 @@ export class OrbState {
       edit: 0,
       editColor: [1, 1, 1],
       lastAgent: null,
+      probableOnly: false,
     };
     this.nodes.set(node.id, s);
     return s;
@@ -284,6 +322,7 @@ export class OrbState {
       queue: [],
       endedAt: null,
       bornAt: now,
+      weight: 1,
     };
     this.agents.set(ref.id, a);
     return a;
@@ -295,6 +334,7 @@ export class OrbState {
     a.from = a.at;
     a.to = q.node;
     a.action = q.action;
+    a.weight = q.weight;
     a.moveStart = now;
     // Premier nœud (pas de départ) ou même nœud : pas de trajet.
     a.moveDur = a.at === null || a.at === q.node ? 0 : this.moveMs / (1 + a.queue.length);
@@ -302,30 +342,30 @@ export class OrbState {
       a.at = q.node;
       a.from = null;
       a.to = null;
-      this.arrive(a, q.node, q.action, now);
+      this.arrive(a, q.node, q.action, now, q.weight);
       this.startNext(a, now);
     }
   }
 
-  private arrive(a: AgentState, id: string, action: Action, now: number): void {
+  private arrive(a: AgentState, id: string, action: Action, now: number, weight = 1): void {
     const n = this.nodes.get(id);
     if (!n) return;
     n.lastAgent = a.ref.id;
     n.glowColor = a.rgb;
     if (action === "edit" || action === "write") {
-      n.glow = Math.max(n.glow, 1.5);
-      n.edit = 1;
+      n.glow = Math.max(n.glow, 1.5 * weight);
+      n.edit = Math.max(n.edit, weight);
       n.edits++;
       n.editColor = a.rgb;
-      n.heat += 1;
+      n.heat += weight;
     } else if (action === "search") {
-      n.glow = Math.max(n.glow, 1.1);
+      n.glow = Math.max(n.glow, 1.1 * weight);
       n.reads++;
-      for (const t of this.targets(id)) this.sparks.push({ from: id, to: t, start: now, rgb: a.rgb });
+      if (weight >= 1) for (const t of this.targets(id)) this.sparks.push({ from: id, to: t, start: now, rgb: a.rgb });
     } else {
-      n.glow = Math.max(n.glow, 1);
+      n.glow = Math.max(n.glow, weight);
       n.reads++;
-      n.heat += 1;
+      n.heat += weight;
     }
   }
 }

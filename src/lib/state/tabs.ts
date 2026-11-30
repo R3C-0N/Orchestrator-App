@@ -65,6 +65,8 @@ export type TabView = {
   improve?: { badge: ImproveBadge | null; step: ImproveStep | null } | null;
   /** J18 : antenne de l'accès mobile (`null` : pont jamais activé, ou coupé). */
   remote?: TabAntenna | null;
+  /** J20 : onglet « Orbe » des fichiers vus (hors des onglets de conversation). */
+  orb?: boolean;
 };
 
 /** Antenne de l'accès mobile dans l'onglet : couleur et infobulle. */

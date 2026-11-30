@@ -15,6 +15,7 @@
     paused = false,
     label = "Graphe des fichiers lus par les agents",
     onNodeClick,
+    onerror,
   }: {
     feed?: GraphFeed | null;
     size?: "mini" | "full";
@@ -22,13 +23,22 @@
     paused?: boolean;
     label?: string;
     onNodeClick?: (node: GraphNode) => void;
+    /** Moteur impossible à créer (WebGL indisponible) : la vue reste vide. */
+    onerror?: (err: unknown) => void;
   } = $props();
 
   let host: HTMLDivElement;
   let view: OrbView | null = $state(null);
 
   onMount(() => {
-    const v = new OrbView(host, { size, bloom, onNodeClick: (n) => onNodeClick?.(n) });
+    let v: OrbView;
+    try {
+      v = new OrbView(host, { size, bloom, onNodeClick: (n) => onNodeClick?.(n) });
+    } catch (err) {
+      console.warn("orbe : rendu 3D indisponible", err);
+      onerror?.(err);
+      return;
+    }
     view = v;
     return () => {
       v.dispose();

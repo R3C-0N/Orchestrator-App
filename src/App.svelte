@@ -43,6 +43,12 @@
   // mieux (2 s) avant la fermeture de l'onglet ou un changement de
   // conversation ; reconnexion à la même session claude.ai après chaque
   // reprise `--resume` d'une conversation exposée (`state/remoteControl.ts`).
+  // J20 (étape B, décision 29) : orbe des fichiers vus. Un flux du graphe par
+  // magasin de conversation, branché dès `newStore` (`state/orb.ts`) ; petite
+  // orbe au pied de la colonne des agents ; onglet « Orbe » (un seul, hors de
+  // `tabs`, jamais gardé pour le lancement suivant) qui suit la conversation
+  // de l'onglet actif (`orbScope`) ; fiche d'un fichier au clic (Échap la
+  // ferme), ouverture dans l'éditeur ou l'Explorateur (`open_path`).
   import { onMount, tick } from "svelte";
   import AgentColumn from "./lib/components/agents/AgentColumn.svelte";
   import Conversation from "./lib/components/Conversation.svelte";
@@ -62,6 +68,16 @@
   import TitleBar from "./lib/components/TitleBar.svelte";
   import TabBar from "./lib/components/TabBar.svelte";
   import Overview from "./lib/components/Overview.svelte";
+  import OrbTab from "./lib/components/orb/OrbTab.svelte";
+  import {
+    attachGraph,
+    copyablePath,
+    disposeGraph,
+    graphOf,
+    orbScope,
+    setGraphCwd,
+    type FileCard,
+  } from "./lib/state/orb";
   import { overviewCard, type OverviewCard } from "./lib/state/overview";
   import ThemeToggle from "./lib/components/ThemeToggle.svelte";
   // Applique le thème mémorisé dès le démarrage.
@@ -74,6 +90,7 @@
     getLaunchInfo,
     interrupt,
     listSessions,
+    openPath,
     openUrl,
     remoteControl,
     sendMessage,
@@ -212,6 +229,8 @@
    */
   function newStore(): SessionStore {
     const s = new SessionStore();
+    // J20 : flux du graphe des fichiers vus, branché avant tout lot (historique compris).
+    attachGraph(s);
     const push = s.push;
     s.push = (batch) => {
       // Lot d'un ancien magasin (session remplacée) : ses noms ne vont pas
@@ -608,6 +627,15 @@
       closeOverview();
       return;
     }
+    // J20 : onglet « Orbe » affiché : Échap ferme la fiche ; les autres touches
+    // ne vont ni à la saisie ni aux raccourcis de la conversation (cachée).
+    if (orbActive && !overviewOpen) {
+      if (e.key === "Escape" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && orbSelected !== null) {
+        e.preventDefault();
+        orbSelected = null;
+      }
+      return;
+    }
     // J19 : touches d'un encart de formulaire ou de son agrandissement : à eux
     // (chiffres, flèches, saisie), sans raccourci de l'app ni saut vers la saisie.
     if (!e.ctrlKey && !e.altKey && !e.metaKey && e.target instanceof Element && e.target.closest("[data-form-encart], [data-testid='form-overlay']"))
@@ -928,6 +956,15 @@
       restartState,
       // J18 : pont de l'onglet actif, bulle ouverte, table de reconnexion.
       remote: () => ({ bridge: store.bridge, open: remoteOpen, available: store.remoteAvailable, table: loadRemoteTable() }),
+      // J20 : onglet « Orbe » (ouvert, affiché, fiche), nœuds suivis, sélection sans WebGL.
+      orb: () => ({
+        open: orbOpen,
+        active: orbActive,
+        selected: orbSelected,
+        followed: orbFollowed?.id ?? null,
+        nodes: orbFollowed?.graph?.log.snapshot().nodes ?? [],
+        select: orbSelect,
+      }),
     };
   }
 
@@ -1255,9 +1292,13 @@
    */
   async function resumeTab(tabId: number, path: string, id: string): Promise<void> {
     const s = newStore();
+    setGraphCwd(s, path);
     const old = tabId === activeTab ? session : (tabs.find((t) => t.id === tabId)?.session ?? null);
     const oldStore = tabId === activeTab ? store : tabs.find((t) => t.id === tabId)?.store;
-    if (oldStore) stoppedStores.add(oldStore);
+    if (oldStore) {
+      stoppedStores.add(oldStore);
+      disposeGraph(oldStore);
+    }
     if (tabId === activeTab) {
       store = s;
       session = null;
@@ -1553,6 +1594,10 @@
 
   /** Croix d'un onglet : directe pour une conversation ; selon l'état du cycle pour une amélioration. */
   function requestClose(id: number): void {
+    if (id === ORB_TAB_ID) {
+      closeOrb();
+      return;
+    }
     const t = id === activeTab ? captureTab() : tabs.find((x) => x.id === id);
     if (!t) return;
     if (t.kind !== "improve") {
@@ -1765,8 +1810,13 @@
    * l'attend s'il est encore vide, sinon un neuf (adopté par l'onglet quand
    * l'état de l'amélioration nomme la session).
    */
-  function routedStore(key: SessionKey, role: "main" | "improve"): SessionStore | null {
-    if (role === "main") return newStore();
+  function routedStore(key: SessionKey, role: "main" | "improve", cwd: string | null = null): SessionStore | null {
+    if (role === "main") {
+      const s = newStore();
+      // J20 : cwd posé avant le rejeu de l'historique et du journal (`resyncStore`).
+      setGraphCwd(s, cwd);
+      return s;
+    }
     const waiting = [
       ...(tabKind === "improve" ? [{ improveId, store }] : []),
       ...tabs.filter((t) => t.kind === "improve" && t.id !== activeTab),
@@ -2113,7 +2163,10 @@
   function switchStore(path: string): SessionStore {
     phase = "start";
     cwd = path;
+    // J20 : le graphe du magasin quitté n'est plus montré.
+    disposeGraph(store);
     const s = newStore();
+    setGraphCwd(s, path);
     store = s;
     draft = "";
     sent.length = 0;
@@ -2216,7 +2269,7 @@
   let nextTabId = 1;
   let activeTab = $state(0);
   /** Dernier onglet de conversation affiché (état gardé quand l'onglet d'amélioration est actif). */
-  let lastConversationTab: number | null = 0;
+  let lastConversationTab: number | null = $state(0);
   /** Onglets dans l'ordre de la barre ; l'entrée de l'onglet actif n'est relue qu'en le quittant. */
   let tabs: Tab[] = $state.raw([blankTab(0, { store: firstStore })]);
 
@@ -2326,6 +2379,11 @@
 
   function selectTab(id: number): void {
     overviewOpen = false;
+    if (id === ORB_TAB_ID) {
+      openOrb();
+      return;
+    }
+    orbActive = false;
     if (id === activeTab) {
       prompt?.focus();
       return;
@@ -2340,6 +2398,7 @@
   /** « + » : nouvel onglet sur le sélecteur des projets. */
   function newTab(): void {
     overviewOpen = false;
+    orbActive = false;
     const current = captureTab();
     const t = blankTab(nextTabId++);
     tabs = [...tabs.map((x) => (x.id === current.id ? current : x)), t];
@@ -2370,7 +2429,10 @@
       if (target) loadTab(target);
     }
     tabs = tabs.filter((t) => t.id !== id);
-    if (closing) stoppedStores.add(closing.store);
+    if (closing) {
+      stoppedStores.add(closing.store);
+      disposeGraph(closing.store);
+    }
     if (!closing || closing.kind === "improve") return;
     const key = closing.session;
     // J18 : pont actif : `enabled:false` au mieux (2 s), puis l'arrêt.
@@ -2389,11 +2451,108 @@
     void tick().then(() => prompt?.focus());
   }
 
+  // --- J20 étape B : orbe des fichiers vus ---------------------------------------
+
+  /** Id de l'onglet « Orbe » dans la barre (hors de `tabs`, jamais gardé au lancement suivant). */
+  const ORB_TAB_ID = -1;
+  /** Onglet « Orbe » ouvert (un seul à la fois). */
+  let orbOpen = $state(false);
+  /** Onglet « Orbe » affiché : l'onglet de conversation courant (`activeTab`) reste celui d'avant. */
+  let orbActive = $state(false);
+  /** Nœud dont la fiche est ouverte dans l'onglet « Orbe ». */
+  let orbSelected: string | null = $state(null);
+  /** Message bref de l'onglet « Orbe » (chemin copié, ouverture refusée). */
+  let orbNotice: string | null = $state(null);
+  let orbNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const isBusyStatus = (st: SessionStore["status"]) => st === "Requesting" || st === "Streaming" || st === "Interrupting";
+
+  /** Conversation suivie par l'orbe (règle : `orbScope`), avec son nom et son flux. */
+  const orbFollowed = $derived.by(() => {
+    const list = tabs.map((t) =>
+      t.id === activeTab
+        ? { id: t.id, kind: tabKind, store, phase, cwd, projectPath }
+        : { id: t.id, kind: t.kind, store: t.store, phase: t.phase, cwd: t.cwd, projectPath: t.projectPath },
+    );
+    const t = orbScope(list, activeTab, lastConversationTab);
+    if (!t) return null;
+    return {
+      id: t.id,
+      label: tabLabel(t),
+      title: tabTitle(t),
+      busy: isBusyStatus(t.store.status),
+      graph: t.phase === "start" ? graphOf(t.store) : null,
+    };
+  });
+
+  /** Ouvre l'onglet « Orbe » (ou le fait passer au premier plan). */
+  function openOrb(): void {
+    overviewOpen = false;
+    orbOpen = true;
+    orbActive = true;
+  }
+
+  function closeOrb(): void {
+    orbOpen = false;
+    orbActive = false;
+    orbSelected = null;
+    void tick().then(() => prompt?.focus());
+  }
+
+  function showOrbNotice(text: string): void {
+    orbNotice = text;
+    if (orbNoticeTimer) clearTimeout(orbNoticeTimer);
+    orbNoticeTimer = setTimeout(() => (orbNotice = null), 4000);
+  }
+
+  /** Actions de la fiche : éditeur associé, Explorateur (`open_path`), presse-papiers. */
+  async function orbAction(mode: "open" | "reveal" | "copy", card: FileCard): Promise<void> {
+    if (mode === "copy") {
+      const text = card.kind === "search" ? card.path : copyablePath(card);
+      try {
+        await navigator.clipboard.writeText(text);
+        showOrbNotice("Chemin copié");
+      } catch {
+        showOrbNotice("Copie impossible");
+      }
+      return;
+    }
+    if (!card.abs) return;
+    if (mockMode) {
+      mockCalls.push({ cmd: "open_path", args: { path: card.abs, mode } });
+      showOrbNotice(mode === "open" ? "Ouvert dans l'éditeur (simulé)" : "Affiché dans l'Explorateur (simulé)");
+      return;
+    }
+    try {
+      await openPath(card.abs, mode);
+    } catch (err) {
+      showOrbNotice(
+        mode === "open"
+          ? `Ouverture impossible : ${describeError(err)} — essayez « Afficher dans l'Explorateur »`
+          : `Affichage impossible : ${describeError(err)}`,
+      );
+    }
+  }
+
+  /**
+   * Crochet de test (mode simulé, `__orch.orb`) : sélectionne un nœud de la
+   * conversation suivie par son id ou son chemin, sans clic dans la vue 3D.
+   */
+  function orbSelect(q: string): boolean {
+    const log = orbFollowed?.graph?.log;
+    const n = log?.snapshot().nodes.find((x) => x.id === q || x.path === q || x.abs === q);
+    if (!n) return false;
+    orbSelected = n.id;
+    return true;
+  }
+
   /**
    * Déplace un onglet dans la barre (glisser ou Ctrl+Maj+← / →). L'ordre de
    * `tabs` est celui gardé pour le lancement suivant (`openTabs.ts`).
    */
   function reorderTab(id: number, to: number): void {
+    // L'onglet « Orbe » reste en fin de barre.
+    if (id === ORB_TAB_ID) return;
     tabs = moveTab(tabs, id, to) as Tab[];
   }
 
@@ -2424,6 +2583,23 @@
         remote: tabAntenna(s.bridge),
       };
     }),
+  );
+
+  /** Barre affichée : les onglets, puis l'onglet « Orbe » s'il est ouvert (J20). */
+  const barViews: TabView[] = $derived(
+    orbOpen
+      ? [
+          ...tabViews,
+          {
+            id: ORB_TAB_ID,
+            label: "Orbe",
+            title: orbFollowed ? `Orbe des fichiers vus : ${orbFollowed.label}` : "Orbe des fichiers vus",
+            busy: orbFollowed?.busy ?? false,
+            waiting: false,
+            orb: true,
+          },
+        ]
+      : tabViews,
   );
 
   /** Cartes de l'aperçu, dans l'ordre de la barre. */
@@ -2687,8 +2863,8 @@
 <main>
   <TitleBar version={store.meta.version} />
   <TabBar
-    tabs={tabViews}
-    active={activeTab}
+    tabs={barViews}
+    active={orbActive ? ORB_TAB_ID : activeTab}
     onselect={selectTab}
     onnew={newTab}
     onclose={requestClose}
@@ -2735,6 +2911,19 @@
   <div class="split">
     {#if overviewOpen}
       <Overview cards={overviewCards} onopen={selectTab} />
+    {/if}
+    {#if orbOpen}
+      <!-- J20 : onglet « Orbe », par-dessus la conversation (gardée montée), sous l'aperçu global. -->
+      <OrbTab
+        feed={orbFollowed?.graph?.log ?? null}
+        label={orbFollowed?.label ?? "Aucune conversation"}
+        title={orbFollowed?.title ?? ""}
+        busy={orbFollowed?.busy ?? false}
+        shown={orbActive}
+        notice={orbNotice}
+        bind:selected={orbSelected}
+        onaction={(mode, card) => void orbAction(mode, card)}
+      />
     {/if}
     <div class="left">
       {#if phase === "projects"}
@@ -2840,6 +3029,9 @@
       {/if}
     </div>
     <AgentColumn {store} width="430px" detail bind:selected={agentDetail} bind:open={agentsOpen}
+      orb={tabKind === "conversation" && phase === "start"
+        ? { feed: graphOf(store)?.log ?? null, busy, paused: orbActive, onopen: openOrb }
+        : null}
       bind:doneOpen={agentsDoneOpen}
       bind:waitingOpen={agentsWaitingOpen}
       bind:runningOpen={agentsRunningOpen}

@@ -180,11 +180,17 @@ varying float vKind;
 varying float vFade;
 void main() {
   vec2 q = gl_PointCoord * 2.0 - 1.0;
-  float d = vKind > 0.5 ? (abs(q.x) + abs(q.y)) * 0.85 : length(q);
+  // vKind : 0 fichier (disque), 1 recherche (losange), 2 dossier regroupé (anneaux).
+  float d = vKind > 0.5 && vKind < 1.5 ? (abs(q.x) + abs(q.y)) * 0.85 : length(q);
   if (d > 1.0) discard;
   float core = smoothstep(0.30, 0.05, d);
   float aura = exp(-d * d * 6.0) * 0.55;
   float ring = smoothstep(0.12, 0.0, abs(d - 0.62));
+  if (vKind > 1.5) {
+    // Amas : petit cœur et deux anneaux fins, sans disque plein.
+    core = smoothstep(0.16, 0.04, d) * 0.8 + smoothstep(0.07, 0.0, abs(d - 0.45)) + smoothstep(0.07, 0.0, abs(d - 0.8)) * 0.7;
+    aura *= 0.6;
+  }
   vec3 col = vColor * (core * 1.4 + aura) + vec3(1.0) * core * 0.25 * length(vColor);
   col += vEdit * (ring * 1.6 + aura * 0.6);
   gl_FragColor = vec4(col * vFade, 1.0);

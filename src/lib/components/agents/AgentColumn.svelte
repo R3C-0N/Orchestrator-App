@@ -26,6 +26,9 @@
   // - `detail` : clic sur un agent → sa conversation à la place de la liste
   //   (maquette J15, vue détaillée), faux par défaut (fil déroulé sur place).
   // - `selected` (bindable) : `tool_use_id` de l'agent affiché en détail.
+  // - `orb` (J20 étape B) : petite orbe des fichiers vus, au pied de la
+  //   colonne (flux, tour en cours, pause, ouverture de l'onglet « Orbe ») ;
+  //   absente si `null` (onglet d'amélioration, sélecteurs).
   //
   // Coût : l'horloge d'une seconde (`render/clock`) n'est lue que tant qu'un
   // agent tourne ; une colonne d'agents finis ne se redessine plus.
@@ -36,6 +39,8 @@
   import type { SessionStore } from "../../state/session.svelte";
   import AgentCard from "./AgentCard.svelte";
   import AgentDetail from "./AgentDetail.svelte";
+  import MiniOrb from "../orb/MiniOrb.svelte";
+  import type { GraphFeed } from "../../graph/feed";
   import { WAITING_GLYPH, agentSummary, groupAgents, isLive, waitingIds } from "./agentView";
 
   let {
@@ -48,6 +53,7 @@
     runningOpen = $bindable(true),
     detail = false,
     selected = $bindable(null),
+    orb = null,
   }: {
     store: SessionStore;
     width?: string;
@@ -58,6 +64,7 @@
     runningOpen?: boolean;
     detail?: boolean;
     selected?: string | null;
+    orb?: { feed: GraphFeed | null; busy: boolean; paused: boolean; onopen: () => void } | null;
   } = $props();
 
   const agents = $derived(store.agents);
@@ -259,7 +266,12 @@
     {@render group("done", "Terminés", BULLET, "ok", over, doneOpen, toggleDone, "Aucun agent terminé", false)}
   </div>
   {/if}
-  <div class="foot" data-testid="agent-count">{summary}</div>
+  <div class="foot">
+    {#if orb}
+      <MiniOrb feed={orb.feed} busy={orb.busy || anyLive} paused={orb.paused} onopen={orb.onopen} />
+    {/if}
+    <span class="summary" data-testid="agent-count">{summary}</span>
+  </div>
 </aside>
 
 <style>
@@ -357,8 +369,14 @@
   }
   .foot {
     flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 12px;
     padding: 8px 16px;
     color: var(--fg);
+    min-width: 0;
+  }
+  .summary {
     white-space: pre;
     overflow: hidden;
     text-overflow: ellipsis;

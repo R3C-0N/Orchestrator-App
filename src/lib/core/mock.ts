@@ -330,7 +330,33 @@ export type MockOptions = {
   form?: MockFormScenario | null;
   /** J19 : délai (ms) des remises et accusés simulés (`formMs=`, 300 par défaut). */
   formMs?: number;
+  /** J20 : scénario de l'orbe des fichiers vus (`?orb=`, `MockOrbScenario`). */
+  orb?: MockOrbScenario | null;
+  /** J20 : intervalle (ms) des visites de `?orb=live` (`orbMs=`, 700 par défaut). */
+  orbMs?: number;
 };
+
+/**
+ * J20 : scénarios de l'orbe (`?orb=`) :
+ * - `basic` : au démarrage, en direct, une suite fixe d'appels d'outils
+ *   (`MOCK_ORB_FILES`) : Read, Grep (deux fichiers trouvés), Edit, un
+ *   sous-agent (Read, Glob) puis terminé, et un `cat` en Bash (visite
+ *   `probable`) ;
+ * - `live` : `basic`, puis une lecture ou une modification toutes les
+ *   `orbMs` (40 visites, tour en cours pendant ce temps).
+ */
+export type MockOrbScenario = "basic" | "live";
+export const MOCK_ORB_SCENARIOS: readonly MockOrbScenario[] = ["basic", "live"];
+/** Fichiers du scénario `basic` (relatifs au cwd simulé `C:\projet`). */
+export const MOCK_ORB_FILES = {
+  read: "src/lib/graph/feed.ts",
+  found: "src/lib/graph3d/engine.ts",
+  edited: "src/App.svelte",
+  agentRead: "src/lib/graph3d/state.ts",
+  probable: "README.md",
+} as const;
+/** Sous-agent du scénario `basic`. */
+export const MOCK_ORB_AGENT = { id: "toolu_orb_agent", label: "Explorer le moteur de l'orbe", color: "green" } as const;
 
 /** Faux cœur : même forme d'API que `client.ts` côté événements. */
 export class MockCore {
@@ -369,6 +395,8 @@ export class MockCore {
       rcMs: opts.rcMs ?? (rc === "slow" ? 6000 : 60),
       form: opts.form ?? null,
       formMs: opts.formMs ?? 300,
+      orb: opts.orb ?? null,
+      orbMs: opts.orbMs ?? 700,
     };
     this.#r = rng(this.opts.seed + 1);
   }
@@ -417,6 +445,75 @@ export class MockCore {
     }
     onEvents([f.make({ kind: "status", state: "Idle" })]);
     if (this.opts.form) this.formScenario(this.opts.form);
+    if (this.opts.orb) this.orbScenario(this.opts.orb);
+  }
+
+  // --- J20 : orbe des fichiers vus ---------------------------------------------
+
+  #orbN = 0;
+  #orbTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Un appel d'outil terminé (bloc, puis résultat) dans le fil `thread`. */
+  #orbTool(name: string, input: Record<string, unknown>, result: string, thread = "main"): void {
+    const id = `toolu_orb_${this.#orbN++}`;
+    const msg = `msg_orb_${thread}`;
+    this.#emit({ kind: "block_start", thread, msg, index: 0, block: { type: "ToolUse", tool_use_id: id, name } });
+    this.#emit({ kind: "block_done", thread, msg, index: 0, block: { type: "ToolUse", tool_use_id: id, name, input } as never });
+    this.#emit({ kind: "tool_result", thread, tool_use_id: id, content: [{ type: "Text", text: result }], is_error: false, meta: null });
+  }
+
+  /** Lance un scénario de `?orb=` (aussi appelé par les e2e). */
+  orbScenario(sc: MockOrbScenario): void {
+    const F = MOCK_ORB_FILES;
+    const win = (p: string) => "C:\\projet\\" + p.replace(/\//g, "\\");
+    this.#orbTool("Read", { file_path: win(F.read) }, "     1\texport type GraphEvent = {};\n");
+    this.#orbTool("Grep", { pattern: "GraphFeed", path: "src" }, `Found 2 files\n${F.read}\n${F.found}`);
+    this.#orbTool("Edit", { file_path: win(F.edited), old_string: "a", new_string: "b" }, `The file ${win(F.edited)} has been updated successfully.`);
+    const agent: AgentEvent = {
+      tool_use_id: MOCK_ORB_AGENT.id,
+      task_id: "task_orb",
+      agent_type: "Explore",
+      color: MOCK_ORB_AGENT.color,
+      description: MOCK_ORB_AGENT.label,
+      status: "Running",
+      background: false,
+      started_at: Date.now(),
+      ended_at: null,
+      last_tool: null,
+      tokens: null,
+      tool_uses: null,
+      summary: null,
+    };
+    this.#emit({ kind: "agent", ...agent });
+    this.#orbTool("Read", { file_path: win(F.agentRead) }, '     1\timport type { GraphEvent } from "../graph/feed";\n', MOCK_ORB_AGENT.id);
+    this.#orbTool("Glob", { pattern: "src/lib/graph3d/*.ts" }, `${F.found}\n${F.agentRead}`, MOCK_ORB_AGENT.id);
+    this.#emit({ kind: "agent", ...agent, status: "Completed", ended_at: Date.now(), tokens: 1200, tool_uses: 2 });
+    this.#orbTool("Bash", { command: `cat ${F.probable}`, description: "Lire le README" }, "# Projet\n");
+    if (sc !== "live") return;
+    const files = [
+      F.read,
+      F.found,
+      F.edited,
+      F.agentRead,
+      "src/lib/graph/extract.ts",
+      "src/lib/graph/sessionFeed.ts",
+      "src/lib/state/orb.ts",
+      "src/lib/components/orb/OrbTab.svelte",
+    ];
+    let left = 40;
+    this.#emit({ kind: "status", state: "Requesting" });
+    const step = () => {
+      if (left-- <= 0) {
+        this.#orbTimer = null;
+        this.#emit({ kind: "status", state: "Idle" });
+        return;
+      }
+      const f = files[Math.floor(this.#r() * files.length)];
+      if (this.#r() < 0.2) this.#orbTool("Edit", { file_path: win(f), old_string: "a", new_string: "b" }, "ok");
+      else this.#orbTool("Read", { file_path: win(f) }, "     1\t// …\n");
+      this.#orbTimer = setTimeout(step, this.opts.orbMs);
+    };
+    this.#orbTimer = setTimeout(step, this.opts.orbMs);
   }
 
   /**
@@ -1111,6 +1208,8 @@ export function mockOptionsFromUrl(search: string): (MockOptions & { name: strin
   const scenarios: readonly string[] = ["ok", "refuse", "unavailable", "slow", "failed", "drop", "mobile", "badurl"];
   // J19 : `form=main|agent|live|cancel|evil|both`, `formMs=<ms>`.
   const form = p.get("form");
+  // J20 : `orb=basic|live`, `orbMs=<ms>`.
+  const orb = p.get("orb");
   return {
     name: name || "long",
     rows: num("rows") ?? (name === "demo" ? 60 : 3000),
@@ -1120,6 +1219,8 @@ export function mockOptionsFromUrl(search: string): (MockOptions & { name: strin
     rcMs: num("rcMs"),
     form: form !== null && (MOCK_FORM_SCENARIOS as readonly string[]).includes(form) ? (form as MockFormScenario) : null,
     formMs: num("formMs"),
+    orb: orb !== null && (MOCK_ORB_SCENARIOS as readonly string[]).includes(orb) ? (orb as MockOrbScenario) : null,
+    orbMs: num("orbMs"),
   };
 }
 

@@ -36,7 +36,7 @@ export type PushOptions = {
 
 export class SessionGraphFeed implements GraphFeed {
   #x: GraphExtractor;
-  readonly #opts: ExtractOptions;
+  #opts: ExtractOptions;
   readonly #subs = new Set<Listener>();
   readonly #rebuildSubs = new Set<() => void>();
 
@@ -58,6 +58,17 @@ export class SessionGraphFeed implements GraphFeed {
 
   get cwd(): string | null {
     return this.#x.cwd;
+  }
+
+  /**
+   * cwd de la session, connu après la création du flux (dossier choisi dans
+   * le sélecteur, reprise) : à poser avant l'historique. Gardé pour une
+   * reconstruction (`rebuild`).
+   */
+  setCwd(cwd: string): void {
+    if (!cwd.trim()) return;
+    this.#opts = { ...this.#opts, cwd };
+    this.#x.setCwd(cwd);
   }
 
   /** Événements de la session (direct ou rejoués) ; renvoie les `GraphEvent` émis. */

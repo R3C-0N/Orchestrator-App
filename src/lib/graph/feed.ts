@@ -85,4 +85,10 @@ export type GraphEvent =
 export interface GraphFeed {
   snapshot(): { agents: AgentRef[]; nodes: GraphNode[]; links: GraphLink[] };
   subscribe(fn: (ev: GraphEvent) => void): () => void;
+  /**
+   * Optionnel (J20 étape B) : visites déjà passées, gardées par le flux
+   * (`graph/record.ts`). Une vue branchée après coup les applique comme
+   * état de fond (chaleur, traces de modification), sans éclat ni trajet.
+   */
+  visits?(): readonly GraphVisit[];
 }

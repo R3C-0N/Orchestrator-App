@@ -1,6 +1,9 @@
 // Disposition 3D par forces, contrainte dans une boule (implémentation maison,
 // sans dépendance : ~300 nœuds, répulsion en O(n²) = 45 000 paires par pas,
-// bien moins d'une milliseconde).
+// bien moins d'une milliseconde). Au-delà de `EXACT_MAX` nœuds (une longue
+// session en compte des milliers, jusqu'à 5 000), la répulsion passe par une
+// grille et ne s'exerce qu'en deçà d'une portée qui diminue avec le nombre de
+// nœuds : de l'ordre de quelques dizaines de voisins par nœud, au lieu de n².
 //
 // Forces : répulsion entre nœuds, ressorts sur les liens, attraction vers
 // l'« ancre » du dossier (amas par dossier), confinement dans la boule.
@@ -31,6 +34,9 @@ const TOP_DIRS: Vec3[] = (
     [0.55, 0.1, -0.8],
   ] as Vec3[]
 ).map(norm);
+
+/** Nœuds jusqu'auxquels la répulsion est calculée paire par paire. */
+export const EXACT_MAX = 400;
 
 export class ForceLayout {
   readonly radius: number;
@@ -179,34 +185,10 @@ export class ForceLayout {
     const v = this.vel;
     const alpha = this.alpha;
     // Répulsion (inverse du carré, bornée).
-    const rep = 0.0004;
-    for (let i = 0; i < n; i++) {
-      const ix = i * 3;
-      for (let j = i + 1; j < n; j++) {
-        const jx = j * 3;
-        let dx = p[ix] - p[jx];
-        let dy = p[ix + 1] - p[jx + 1];
-        let dz = p[ix + 2] - p[jx + 2];
-        let d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 < 1e-8) {
-          dx = (((i * 7 + j * 13) % 11) - 5) * 1e-3;
-          dy = (((i * 3 + j * 5) % 7) - 3) * 1e-3;
-          dz = 1e-3;
-          d2 = dx * dx + dy * dy + dz * dz;
-        }
-        if (d2 > 0.25) continue; // au-delà de 0,5 : négligeable
-        const f = (rep * alpha) / Math.max(d2, 0.0009);
-        const inv = 1 / Math.sqrt(d2);
-        dx *= f * inv;
-        dy *= f * inv;
-        dz *= f * inv;
-        v[ix] += dx;
-        v[ix + 1] += dy;
-        v[ix + 2] += dz;
-        v[jx] -= dx;
-        v[jx + 1] -= dy;
-        v[jx + 2] -= dz;
-      }
+    if (n <= EXACT_MAX) {
+      for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) this.repel(i, j, 0.25, alpha);
+    } else {
+      this.repelGrid(n, alpha);
     }
     // Ressorts.
     for (const l of this.links) {
@@ -244,10 +226,91 @@ export class ForceLayout {
     return true;
   }
 
-  /** Fait tourner la simulation jusqu'au repos (ou `max` pas). */
-  settle(max = 400): number {
+  /** Répulsion entre `i` et `j` si leur distance au carré est sous `cut2`. */
+  private repel(i: number, j: number, cut2: number, alpha: number): void {
+    const p = this.pos;
+    const v = this.vel;
+    const ix = i * 3;
+    const jx = j * 3;
+    let dx = p[ix] - p[jx];
+    let dy = p[ix + 1] - p[jx + 1];
+    let dz = p[ix + 2] - p[jx + 2];
+    let d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < 1e-8) {
+      dx = (((i * 7 + j * 13) % 11) - 5) * 1e-3;
+      dy = (((i * 3 + j * 5) % 7) - 3) * 1e-3;
+      dz = 1e-3;
+      d2 = dx * dx + dy * dy + dz * dz;
+    }
+    if (d2 > cut2) return; // au-delà de la portée : négligeable
+    const f = (0.0004 * alpha) / Math.max(d2, 0.0009);
+    const inv = 1 / Math.sqrt(d2);
+    dx *= f * inv;
+    dy *= f * inv;
+    dz *= f * inv;
+    v[ix] += dx;
+    v[ix + 1] += dy;
+    v[ix + 2] += dz;
+    v[jx] -= dx;
+    v[jx + 1] -= dy;
+    v[jx + 2] -= dz;
+  }
+
+  /**
+   * Répulsion d'un grand graphe : grille de cellules de la taille de la
+   * portée (0,5 × √(EXACT_MAX / n), au moins 0,08), chaque paire vue une fois
+   * (cellules voisines « en avant » seulement).
+   */
+  private repelGrid(n: number, alpha: number): void {
+    const p = this.pos;
+    const cut = Math.max(0.08, 0.5 * Math.sqrt(EXACT_MAX / n));
+    const side = Math.max(1, Math.ceil((2 * this.radius + 1e-3) / cut));
+    const cellOf = (x: number) => Math.min(side - 1, Math.max(0, Math.floor((x + this.radius) / cut)));
+    const head = new Int32Array(side * side * side).fill(-1);
+    const next = new Int32Array(n);
+    const cell = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const c = (cellOf(p[i * 3]) * side + cellOf(p[i * 3 + 1])) * side + cellOf(p[i * 3 + 2]);
+      cell[i] = c;
+      next[i] = head[c];
+      head[c] = i;
+    }
+    const cut2 = cut * cut;
+    for (let i = 0; i < n; i++) {
+      const c = cell[i];
+      const cz = c % side;
+      const cy = Math.floor(c / side) % side;
+      const cx = Math.floor(c / (side * side));
+      for (let ox = -1; ox <= 1; ox++) {
+        const x = cx + ox;
+        if (x < 0 || x >= side) continue;
+        for (let oy = -1; oy <= 1; oy++) {
+          const y = cy + oy;
+          if (y < 0 || y >= side) continue;
+          for (let oz = -1; oz <= 1; oz++) {
+            const z = cz + oz;
+            if (z < 0 || z >= side) continue;
+            const d = (x * side + y) * side + z;
+            // Chaque paire une fois : dans la même cellule, j > i ; sinon, cellule d'indice plus grand.
+            if (d < c) continue;
+            for (let j = head[d]; j >= 0; j = next[j]) if (d !== c || j > i) this.repel(i, j, cut2, alpha);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Fait tourner la simulation jusqu'au repos, ou `max` pas, ou `budgetMs`
+   * millisecondes (le reste se fait image par image).
+   */
+  settle(max = 400, budgetMs = Infinity): number {
     let k = 0;
-    while (k < max && this.step()) k++;
+    const t0 = performance.now();
+    while (k < max && this.step()) {
+      k++;
+      if (performance.now() - t0 > budgetMs) break;
+    }
     return k;
   }
 

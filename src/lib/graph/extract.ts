@@ -229,6 +229,14 @@ export class GraphExtractor {
     return this.#ctx.cwd;
   }
 
+  /**
+   * cwd connu après la création (onglet dont le dossier est choisi plus
+   * tard) : même effet qu'un événement `starting` (nœuds relatifs rattachés).
+   */
+  setCwd(cwd: string): void {
+    if (cwd.trim()) this.#setCwd(cwd);
+  }
+
   feed(ev: CoreEvent): GraphEvent[] {
     const out: GraphEvent[] = [];
     switch (ev.kind) {

@@ -12,6 +12,8 @@
   // (`Overview.svelte`). Réorganisation : un onglet se glisse à sa place
   // (pointeur : le glisser HTML5 est pris par le dépôt de fichiers de Tauri),
   // ou se déplace au clavier par Ctrl+Maj+← / →.
+  // J20 : onglet « Orbe » (`TabView.orb`), en fin de barre, toujours fermable,
+  // ni glissé ni déplacé au clavier ; il ne compte pas pour la croix des autres.
   import { tick } from "svelte";
   import { dropIndex, type TabView } from "../state/tabs";
 
@@ -36,6 +38,9 @@
     /** Déplace l'onglet `id` à la position `to` de la barre. */
     onmove?: (id: number, to: number) => void;
   } = $props();
+
+  /** Onglets de conversation (l'onglet « Orbe » ne compte pas pour la croix). */
+  const conversations = $derived(tabs.filter((t) => !t.orb).length);
 
   /** Distance (px) avant qu'un appui sur un onglet devienne un glisser. */
   const DRAG_THRESHOLD = 5;
@@ -135,17 +140,18 @@
         class="tab"
         class:active={t.id === active && !overview}
         class:improve={!!t.improve}
+        class:orb={!!t.orb}
         class:dragging={dragged}
         class:drop-before={drag?.moved && !dragged && drag.to === i && drag.to < drag.from}
         class:drop-after={drag?.moved && !dragged && drag.to === i && drag.to > drag.from}
         style:transform={dragged ? `translateX(${drag?.dx ?? 0}px)` : null}
-        onpointerdown={(e) => onpointerdown(e, t.id, i)}
+        onpointerdown={(e) => !t.orb && onpointerdown(e, t.id, i)}
         onpointermove={onpointermove}
         onpointerup={onpointerup}
         onpointercancel={() => (drag = null)}
         data-testid="tab"
         data-tab-id={t.id}
-        data-kind={t.improve ? "improve" : "conversation"}
+        data-kind={t.orb ? "orb" : t.improve ? "improve" : "conversation"}
         data-step={t.improve?.step ?? null}
       >
         <button
@@ -155,9 +161,12 @@
           aria-selected={t.id === active && !overview}
           title={t.title}
           onclick={() => pick(t.id)}
-          onkeydown={(e) => onmovekey(e, t.id, i) || onkeydown(e, () => onselect(t.id))}
+          onkeydown={(e) => (!t.orb && onmovekey(e, t.id, i)) || onkeydown(e, () => onselect(t.id))}
         >
-          {#if t.waiting}
+          {#if t.orb}
+            <!-- J20 : petite sphère, qui respire pendant un tour de la conversation suivie. -->
+            <span class="orb-dot" class:busy={t.busy} aria-hidden="true"></span>
+          {:else if t.waiting}
             <span class="dot waiting" aria-label="question en attente"></span>
           {:else if t.busy}
             <span class="dot busy" aria-label="tour en cours"></span>
@@ -184,7 +193,7 @@
             <span class="badge {t.improve.badge.tone}" data-testid="tab-badge">{t.improve.badge.text}</span>
           {/if}
         </button>
-        {#if tabs.length > 1 || t.improve}
+        {#if conversations > 1 || t.improve || t.orb}
           <button
             type="button"
             class="close"
@@ -344,6 +353,28 @@
   }
   .dot.waiting {
     background: var(--t-lavender);
+  }
+  /* J20 : onglet « Orbe ». */
+  .orb-dot {
+    width: 9px;
+    height: 9px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #e9dcff 0, #9a7bff 45%, #2a1a63 100%);
+  }
+  .orb-dot.busy {
+    animation: orb-dot 1.8s ease-in-out infinite;
+  }
+  @keyframes orb-dot {
+    50% {
+      box-shadow: 0 0 6px 1px rgba(185, 140, 255, 0.8);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .orb-dot.busy {
+      animation: none;
+      box-shadow: 0 0 5px 1px rgba(185, 140, 255, 0.7);
+    }
   }
   /* J18 : antenne de l'accès mobile. */
   .antenna {
