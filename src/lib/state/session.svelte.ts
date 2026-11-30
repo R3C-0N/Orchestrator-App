@@ -253,6 +253,11 @@ export class SessionStore {
 
   /** Appelé après chaque application, avec le `t` de chaque `text_delta` du fil principal. */
   onApplied: ((info: { deltaTs: number[]; count: number }) => void) | null = null;
+  /**
+   * J20 : reçoit chaque lot appliqué (direct, historique, rattachement), après
+   * son application : source du graphe des fichiers vus (`graph/sessionFeed.ts`).
+   */
+  onEvents: ((events: CoreEvent[]) => void) | null = null;
 
   #queue: CoreEvent[] = [];
   #scheduled = false;
@@ -334,6 +339,7 @@ export class SessionStore {
       if (threadTouched) this.threadsRev++;
     }
     this.onApplied?.({ deltaTs, count: events.length });
+    this.onEvents?.(events);
   }
 
   /** Ligne grise de l'app à la suite du fil (`PlainTextRow`), hors application d'un lot. */
