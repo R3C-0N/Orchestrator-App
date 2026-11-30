@@ -200,3 +200,17 @@ Préparation :
 | 8 | Réouverture après fermeture, deux onglets, refus | (a) Exposer une conversation, fermer l'app normalement, la rouvrir et rouvrir la conversation par le sélecteur : reconnexion à la même session claude.ai. (b) Fermer un onglet exposé : `enabled:false` envoyé avant l'arrêt (journal), session « déconnectée » sur le téléphone. (c) Deux onglets exposés en même temps : deux sessions distinctes sur claude.ai, chaque message du mobile va au bon onglet, couper l'un ne coupe pas l'autre. (d) Refus : relancer l'hôte avec `ANTHROPIC_API_KEY` posé (fermer l'app, `tasklist` sans hôte, poser la variable, relancer) | (a) même `session_url` ; (b) ordre « coupure puis arrêt » dans le journal ; (c) indicateurs indépendants ; (d) bouton grisé (`remote_control_available` faux) ou refus affiché lisiblement dans l'onglet, sans boîte de dialogue ; retirer la variable et relancer l'hôte ensuite | à faire |
 
 Après la recette : supprimer sur claude.ai les sessions de test restées « déconnectées » ; supprimer les transcripts de `~/.claude/projects` du dossier jetable ; reporter ici les mesures, la version du CLI et les écarts.
+
+## J19. Formulaire dynamique natif : recette réelle (2026-11-30)
+
+Faite avec l'utilisateur. Exe compilé sur `0323c64` (`PROTOCOL_VERSION` 3, `host_fp` `6e9d12769f98dd4b`), **installé à la main** (décision 18).
+
+Démarrage : premier lancement avec l'ancien hôte proto 2 encore vivant, donc repli « sessions dans l'app » et bandeau d'incompatibilité ; l'ancien hôte s'est arrêté de lui-même. Après relance, le nouvel hôte proto 3 s'est connecté et la session de la conversation tournait sous l'hôte.
+
+| # | Point | Résultat |
+| - | - | - |
+| 1 | Fil principal, formulaire f1 (3 questions : unique avec visuels HTML maquette et SVG animé, multiple, échelle avec `{{v}}`) | Encart affiché dans la conversation ; agrandir, superposition et rejouer / ralenti essayés par l'utilisateur. Messages reçus par Claude au repos, un par réponse : `[CHOIX] rendu : A (Maquette HTML). Détail : ç ·m:m1`, `[CHOIX] fonctions : A (Agrandir), B (Superposition), C (Rejouer / Ralenti), D (Remarque libre) ·m:m2`, `[CHOIX] note : 10 ·m:m3`, `[FIN] 3/3 décisions validées ·m:m4`. Accusés envoyés par `formulaire_modifier`. OK |
+| 2 | Sous-agent (haiku), formulaire f2 | `formulaire_ouvrir` a répondu « Formulaire f2 ouvert (1 question(s)). Réponses : formulaire_attendre avec l'id f2. » ; un seul `formulaire_attendre`, bloquant jusqu'au clic, puis `[CHOIX] couleur : B (Vert) ·m:m5`. Agent affiché « en attente » dans la colonne des agents (confirmé par l'utilisateur). Numérotation des messages continue entre formulaires. OK |
+| 3 | `[FIN]` de f2 validé après la fin du sous-agent | Reversé au fil principal avec l'en-tête « ouvert par le sous-agent agent-vert … (terminé) », `·m:m6`. OK |
+
+Non essayés en réel (décision de l'utilisateur : jalon considéré comme bon) : isolation du cadre sous WebView2, reprise d'un formulaire interrompu, état « absent » avec Remote Control. Ils figurent dans « Reste à faire » du plan (J19).
