@@ -180,6 +180,8 @@ Limites :
 
 ## J18. Accès mobile (Remote Control) : procédure de recette réelle
 
+> **Note (2026-11-30)** : jalon J18 clos par décision de l'utilisateur, sans dérouler cette procédure. La colonne « Mesure » reste « à faire » pour les points non déroulés (aucune mesure n'est revendiquée). La procédure reste utilisable pour une revalidation (nouvelle version du CLI, décision 12). Il n'existe pas de procédure J17 dans ce fichier : le jalon J17 est clos de la même façon, voir le plan.
+
 À faire **avec l'utilisateur** (téléphone en main, compte claude.ai connecté), sur l'exe recompilé et réinstallé après les étapes A à E (le contrat et l'empreinte de l'hôte ont changé : la première installation se fait à la main, plan J17). Spec, décision 26 ; plan, J18 (critère 7). Ce qui est déjà couvert sans le téléphone : mode simulé (`?mock=demo&rc=…`, `e2e/remoteControl.spec.ts`) et faux CLI (`--fake-rc`, étape A).
 
 Préparation :
