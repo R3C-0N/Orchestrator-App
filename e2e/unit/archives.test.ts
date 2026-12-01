@@ -27,6 +27,7 @@ const fp = (o: Partial<SessionFootprint> = {}): SessionFootprint => ({
   archived_agents: 0,
   archive_bytes: 0,
   archives: 0,
+  pending_archives: 0,
   purge_at: null,
   blocked: null,
   ...o,

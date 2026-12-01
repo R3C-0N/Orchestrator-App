@@ -175,6 +175,7 @@ test.describe("archivage des fils d'agents", () => {
     archived_agents: 0,
     archive_bytes: 0,
     archives: 0,
+    pending_archives: 0,
     purge_at: Date.now() + 20 * DAY,
     blocked: null,
     ...o,
@@ -182,13 +183,16 @@ test.describe("archivage des fils d'agents", () => {
   const footprint = () => ({
     sessions: [
       fp(0, { archivable_bytes: 38 * MB, archivable_agents: 9 }),
-      fp(1, { archivable_bytes: 5 * MB, archivable_agents: 2, blocked: "session ouverte dans un onglet", purge_at: Date.now() + 2 * DAY }),
+      // Bloquée parce qu'ouverte dans un onglet : calculé par le faux cœur d'après `openSessions`.
+      fp(1, { archivable_bytes: 5 * MB, archivable_agents: 2, purge_at: Date.now() + 2 * DAY }),
       fp(2),
+      // Session purgée par Claude Code : absente de la liste, son archive reste.
+      fp(9, { main_bytes: 0, subagents_bytes: 0, tool_results_bytes: 0, archives: 1, archived_agents: 4, archived_bytes: 8 * MB, archive_bytes: 2 * MB, purge_at: null }),
     ],
     cleanup_period_days: 30,
     cleanup_from_settings: false,
-    project_archive_bytes: 0,
-    all_archive_bytes: 0,
+    project_archive_bytes: 2 * MB,
+    all_archive_bytes: 2 * MB,
   });
   type Calls = { cmd: string; args: unknown }[];
   const calls = (page: Page) =>
@@ -232,6 +236,13 @@ test.describe("archivage des fils d'agents", () => {
     // Confirmation : rien n'est appelé avant « Archiver » ; Annuler ferme.
     await page.getByTestId("archive-button").click();
     const confirm = page.getByTestId("archive-confirm");
+    // Focus par défaut sur « Annuler » : Entrée n'archive pas.
+    await expect(page.getByTestId("archive-confirm-cancel")).toBeFocused();
+    await expect(confirm).toContainText("autre instance de l'app ne sont pas détectées");
+    await page.keyboard.press("Enter");
+    await expect(confirm).toHaveCount(0);
+    expect(await cmds(page)).not.toContain("archive_subagents");
+    await page.getByTestId("archive-button").click();
     await expect(confirm).toContainText("9 fils d'agents");
     await expect(confirm).toContainText("SendMessage vers ces agents échoue");
     await expect(confirm).toContainText("claude.ai");
@@ -267,6 +278,11 @@ test.describe("archivage des fils d'agents", () => {
     await page.keyboard.press("ArrowDown");
     await expect(page.getByTestId("archive-button")).toBeDisabled();
     await expect(page.getByTestId("archive-blocked")).toHaveText("(session ouverte dans un onglet)");
+    // Badge atténué, raison au survol.
+    const badge = page.getByTestId("session-row").nth(1).getByTestId("archivable-badge");
+    await expect(badge).toHaveClass(/muted/);
+    await expect(badge).toHaveAttribute("title", "session ouverte dans un onglet");
+    await expect(page.getByTestId("session-row").nth(0).getByTestId("archivable-badge")).not.toHaveClass(/muted/);
     await expect(page.getByTestId("purge-date")).toHaveClass(/soon/);
     // Sans rien d'archivable : pas de bouton.
     await page.keyboard.press("ArrowDown");
@@ -280,15 +296,17 @@ test.describe("archivage des fils d'agents", () => {
     await page.getByTestId("archive-button").click();
     await page.getByTestId("archive-confirm-ok").click();
     await expect(page.getByTestId("archived-mark")).toHaveCount(1);
+    await expect(page.getByTestId("purged-archives")).toContainText("1 archive de sessions purgées par Claude Code (2,0 Mo)");
     await page.getByTestId("clear-archives").click();
     await expect(page.getByTestId("archive-confirm")).toContainText("ne pourront plus être restaurés");
+    await expect(page.getByTestId("archive-confirm-cancel")).toBeFocused();
     // Échap annule.
     await page.keyboard.press("Escape");
     await expect(page.getByTestId("archive-confirm")).toHaveCount(0);
     expect(await cmds(page)).not.toContain("clear_archives");
     await page.getByTestId("clear-archives").click();
     await page.getByTestId("archive-confirm-ok").click();
-    await expect(page.getByTestId("archive-message")).toContainText("1 archive supprimée");
+    await expect(page.getByTestId("archive-message")).toContainText("2 archives supprimées");
     expect((await calls(page)).find((c) => c.cmd === "clear_archives")?.args).toEqual({ cwd: "C:\\demo" });
     await expect(page.getByTestId("archived-mark")).toHaveCount(0);
     await expect(page.getByTestId("clear-archives")).toHaveCount(0);

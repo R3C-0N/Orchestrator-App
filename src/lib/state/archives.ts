@@ -47,6 +47,7 @@ export function archiveConfirmText(f: SessionFootprint): string[] {
     "La session se reprend normalement : le fil principal et la liste des agents restent.",
     "Tant que l'archive n'est pas restaurée : SendMessage vers ces agents échoue, et leur détail n'est plus visible sur claude.ai.",
     "« Restaurer » remet les fichiers à l'identique.",
+    "Les sessions ouvertes dans une autre fenêtre ou une autre instance de l'app ne sont pas détectées (seulement si elles ont écrit depuis 10 min) : fermez-les avant.",
   ];
 }
 

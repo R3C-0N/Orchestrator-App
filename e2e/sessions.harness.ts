@@ -79,9 +79,18 @@ const h: Harness = {
       if (fp) {
         const a = args as { sessionId?: string; cwd?: string | null };
         const s = fp.sessions.find((x) => x.session_id === a.sessionId);
-        if (cmd === "session_footprint") return structuredClone(fp);
+        // Blocage calculé comme le cœur : session parmi les onglets ouverts.
+        const open = (args as { openSessions?: string[] }).openSessions ?? [];
+        const blockedOf = (x: { session_id: string; blocked: string | null }) =>
+          open.some((o) => o.toLowerCase() === x.session_id.toLowerCase()) ? "session ouverte dans un onglet" : x.blocked;
+        if (cmd === "session_footprint") {
+          const c = structuredClone(fp);
+          for (const x of c.sessions) x.blocked = x.archivable_agents > 0 ? blockedOf(x) : null;
+          return c;
+        }
         if (cmd === "archive_subagents" && s) {
-          if (s.blocked) throw { kind: "invalid_argument", message: s.blocked };
+          const why = blockedOf(s);
+          if (why) throw { kind: "invalid_argument", message: why };
           const r = { agents: s.archivable_agents, tool_results: 1, bytes: s.archivable_bytes, zip_bytes: Math.round(s.archivable_bytes / 3) };
           s.archived_agents += s.archivable_agents;
           s.archived_bytes += s.archivable_bytes;

@@ -58,6 +58,12 @@
   const selectedSession = $derived(cursor >= 0 ? (list.visible[cursor] ?? null) : null);
   const fp = $derived(selectedSession ? archives.get(selectedSession.id) : undefined);
   const purge = $derived(fp && archives.data ? purgeText(fp.purge_at, archives.data.cleanup_period_days) : null);
+  /** Archives de sessions déjà purgées par le CLI (absentes de la liste) : seulement visibles ici. */
+  const purged = $derived.by(() => {
+    const ids = new Set(list.items.map((s) => s.id));
+    const gone = (archives.data?.sessions ?? []).filter((s) => s.archives > 0 && !ids.has(s.session_id));
+    return { count: gone.reduce((t, s) => t + s.archives, 0), bytes: gone.reduce((t, s) => t + s.archive_bytes, 0) };
+  });
 
   async function doConfirm() {
     const c = confirm;
@@ -180,9 +186,12 @@
         <span class="label" class:untitled={!s.title}>{sessionLabel(s)}</span>
         <span class="info"
           ><span data-testid="session-size">{relativeTime(s.modified)} · {formatSize(f ? diskBytes(f) : s.size_bytes)}</span
-          >{s.entrypoint && s.entrypoint !== "cli" ? ` · ${s.entrypoint}` : ""}{#if badge}<span class="badge" data-testid="archivable-badge"
-              >{` · ${badge}`}</span
-            >{/if}{#if f && f.archives > 0}<span class="archived" data-testid="archived-mark">{" · archivé"}</span>{/if}</span
+          >{s.entrypoint && s.entrypoint !== "cli" ? ` · ${s.entrypoint}` : ""}{#if badge}<span
+              class="badge"
+              class:muted={f?.blocked != null}
+              title={f?.blocked ?? undefined}
+              data-testid="archivable-badge">{` · ${badge}`}</span
+            >{/if}{#if f && f.pending_archives > 0}<span class="badge" data-testid="pending-mark">{" · archivage à terminer"}</span>{/if}{#if f && f.archives > 0}<span class="archived" data-testid="archived-mark">{" · archivé"}</span>{/if}</span
         >
       </li>
     {/each}
@@ -218,11 +227,12 @@
         </div>
       {/if}
       <div class="actions">
-        <!-- svelte-ignore a11y_autofocus -->
-        <button data-testid="archive-confirm-ok" autofocus onclick={() => void doConfirm()}
+        <button data-testid="archive-confirm-ok" onclick={() => void doConfirm()}
           >{confirm.kind === "archive" ? "Archiver" : "Supprimer les archives"}</button
         >
-        <button data-testid="archive-confirm-cancel" onclick={cancelConfirm}>Annuler</button>
+        <!-- Focus par défaut sur « Annuler » : Entrée ne détruit rien. -->
+        <!-- svelte-ignore a11y_autofocus -->
+        <button data-testid="archive-confirm-cancel" autofocus onclick={cancelConfirm}>Annuler</button>
       </div>
     </div>
   {:else if selectedSession && fp}
@@ -235,13 +245,17 @@
           : ""}</span
       >
       {#if purge}<span class:soon={purge.soon} data-testid="purge-date">{` · ${purge.text}`}</span>{/if}
+      {#if fp.pending_archives > 0}<span class="soon" data-testid="pending-detail"
+          >{" · archivage à terminer (suppression interrompue) : « Terminer l'archivage » ou « Restaurer »"}</span
+        >{/if}
       <span class="actions">
-        {#if fp.archivable_agents > 0}
+        {#if fp.archivable_agents > 0 || fp.pending_archives > 0}
           <button
             data-testid="archive-button"
             disabled={archives.busy !== null || fp.blocked !== null}
             title={fp.blocked ?? "Archiver les fils des agents terminés depuis plus de 7 jours"}
-            onclick={() => (confirm = { kind: "archive", id: fp.session_id })}>Archiver les anciens agents</button
+            onclick={() => (confirm = { kind: "archive", id: fp.session_id })}
+            >{fp.archivable_agents === 0 ? "Terminer l'archivage" : "Archiver les anciens agents"}</button
           >
           {#if fp.blocked}<span class="dim" data-testid="archive-blocked">({fp.blocked})</span>{/if}
         {/if}
@@ -264,6 +278,9 @@
     ↑/↓ naviguer · Entrée {cursor === -1 ? "démarrer" : "reprendre"}{oncancel ? " · Échap annuler" : ""}
     {#if list.loadMs !== null}· {list.items.length} sessions · {list.loadMs} ms{/if}
     {#if archives.data && archives.data.all_archive_bytes > 0 && !confirm}
+      {#if purged.count > 0}<span class="dim" data-testid="purged-archives"
+          >{` · ${purged.count} archive${purged.count > 1 ? "s" : ""} de sessions purgées par Claude Code (${megabytes(purged.bytes)})`}</span
+        >{/if}
       <span class="actions">
         {#if archives.data.project_archive_bytes > 0}
           <button data-testid="clear-archives" disabled={archives.busy !== null} onclick={() => (confirm = { kind: "clear", all: false })}
@@ -363,6 +380,10 @@
   /* J21 : tailles et archivage. */
   .badge {
     color: var(--warn);
+  }
+  /* Session bloquée (ouverte, active) : badge atténué, raison au survol. */
+  .badge.muted {
+    color: var(--t-dim);
   }
   .detail,
   .confirm {
