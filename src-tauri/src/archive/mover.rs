@@ -24,6 +24,36 @@ const MAX_SCAN: u64 = 1 << 30;
 /// Plafond de la taille d'origine d'une archive (pas de Zip64).
 const MAX_ARCHIVE: u64 = 3 * (1 << 30);
 
+/// Étapes où les tests simulent un incident (autre instance, fichier
+/// modifié) : appelées sur le fil de l'opération.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Zip vérifié, avant le contrôle des originaux.
+    Verified,
+    /// Manifeste `verified` écrit, avant le dernier contrôle du zip.
+    BeforeDelete,
+}
+
+#[cfg(test)]
+pub(crate) type Hook = Box<dyn Fn(Stage, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn hook(stage: Stage, zip: &Path) {
+    HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(stage, zip)
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn hook(_stage: Stage, _zip: &Path) {}
+
 fn sha_hex(data: &[u8]) -> String {
     let d = Sha256::digest(data);
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -137,10 +167,16 @@ pub fn plan(sp: &SessionPaths) -> Res<Plan> {
                 elsewhere.extend(candidates.iter().cloned());
                 break;
             }
-            if let Ok(d) = std::fs::read(&p) {
-                elsewhere.extend(cited_txt(&d));
-            } else if p == sp.main && p.exists() {
-                return Err(ArchiveError::Io("fil principal illisible".into()));
+            match std::fs::read(&p) {
+                Ok(d) => elsewhere.extend(cited_txt(&d)),
+                Err(_) if p == sp.main && !p.exists() => {}
+                Err(e) => {
+                    // Ses citations de résultats d'outils seraient perdues.
+                    return refused(format!(
+                        "{} illisible ({e}) : archivage refusé, rien n'a été touché",
+                        p.strip_prefix(&sp.project_dir).unwrap_or(&p).display()
+                    ));
+                }
             }
         }
         for n in candidates {
@@ -235,6 +271,23 @@ fn verify_zip(zip_path: &Path, m: &Manifest) -> Res<Vec<zip::ZipEntry>> {
     Ok(entries)
 }
 
+/// Zip d'un manifeste : nom `*.zip` sans séparateur, dans le dossier du
+/// manifeste.
+pub(crate) fn zip_of(man_path: &Path, m: &Manifest) -> Res<PathBuf> {
+    if !m.zip.ends_with(".zip") || m.zip.contains(['/', '\\', ':']) || m.zip.starts_with('.') {
+        return refused(format!("nom de zip refusé dans le manifeste : {:?}", m.zip));
+    }
+    Ok(man_path.with_file_name(&m.zip))
+}
+
+/// Le zip est toujours celui qui a été vérifié : présent, même taille, même
+/// SHA-256 (une autre instance aurait pu le supprimer).
+fn zip_unchanged(zip_path: &Path, m: &Manifest) -> bool {
+    std::fs::read(zip_path).is_ok_and(|b| {
+        b.len() as u64 == m.zip_bytes && !m.zip_sha256.is_empty() && sha_hex(&b) == m.zip_sha256
+    })
+}
+
 /// Chemin d'origine d'un fichier du manifeste (relatif, vérifié).
 fn target_of(session_dir: &Path, rel: &str) -> Res<PathBuf> {
     let ok = match rel.split_once('/') {
@@ -262,8 +315,24 @@ pub fn archive(roots: &Roots, cwd: &str, session_id: &str, open: &[String]) -> R
     if let Some(why) = super::blocked(roots, &sp, open) {
         return refused(why);
     }
+    let _lock = super::ProcessLock::acquire(roots)?;
+    // Archives vérifiées dont la suppression n'a pas abouti : terminées
+    // d'abord (mêmes garde-fous, déjà vérifiés ci-dessus).
+    let mut finished = Archived::default();
+    for (p, m) in manifest::list(&sp.archive_dir) {
+        if m.state == ArchiveState::Verified {
+            finish_verified(roots, &sp, &p, &m)?;
+            finished.agents += m.agents();
+            finished.tool_results += m.files.len() as u32 - m.agents();
+            finished.bytes += m.original_bytes();
+            finished.zip_bytes += m.zip_bytes;
+        }
+    }
     let plan = plan(&sp)?;
     if plan.agents == 0 {
+        if finished.agents > 0 {
+            return Ok(finished);
+        }
         return refused("aucun fil d'agent archivable (terminé, plus vieux que 7 jours)");
     }
 
@@ -312,6 +381,7 @@ pub fn archive(roots: &Roots, cwd: &str, session_id: &str, open: &[String]) -> R
         zip: zip_name,
         created_ms: ms(SystemTime::now()),
         zip_bytes: 0,
+        zip_sha256: String::new(),
         files: read
             .iter()
             .map(|r| {
@@ -351,7 +421,11 @@ pub fn archive(roots: &Roots, cwd: &str, session_id: &str, open: &[String]) -> R
     std::fs::rename(&tmp, &zip_path).map_err(|e| cancel(io_err("écriture du zip", e)))?;
     drop(bytes);
     verify_zip(&zip_path, &m).map_err(cancel)?;
-    m.zip_bytes = std::fs::metadata(&zip_path).map(|x| x.len()).unwrap_or(0);
+    let zip_bytes = std::fs::read(&zip_path).map_err(|e| cancel(io_err("relecture du zip", e)))?;
+    m.zip_bytes = zip_bytes.len() as u64;
+    m.zip_sha256 = sha_hex(&zip_bytes);
+    drop(zip_bytes);
+    hook(Stage::Verified, &zip_path);
 
     // Originaux inchangés depuis leur lecture ?
     for r in &read {
@@ -365,8 +439,26 @@ pub fn archive(roots: &Roots, cwd: &str, session_id: &str, open: &[String]) -> R
     }
     m.state = ArchiveState::Verified;
     manifest::write(&man_path, &m).map_err(|e| cancel(io_err("manifeste", e)))?;
+    hook(Stage::BeforeDelete, &zip_path);
+    // Dernier contrôle du zip avant de supprimer quoi que ce soit.
+    if !zip_unchanged(&zip_path, &m) {
+        return Err(cancel(ArchiveError::Io(
+            "le zip a disparu ou changé après sa vérification : archivage annulé, rien n'a été supprimé".into(),
+        )));
+    }
     for r in &read {
-        std::fs::remove_file(&r.path).map_err(|e| io_err("suppression d'un original", e))?;
+        // Taille et date revérifiées juste avant chaque suppression ; un
+        // fichier modifié arrête tout (archive « à terminer », restaurable).
+        let same = std::fs::metadata(&r.path)
+            .is_ok_and(|md| md.len() == r.len && md.modified().ok() == Some(r.mtime));
+        if !same {
+            return Err(ArchiveError::Io(format!(
+                "{} modifié pendant la suppression : archive à terminer (ou à restaurer)",
+                r.rel
+            )));
+        }
+        std::fs::remove_file(&r.path)
+            .map_err(|e| io_err(&format!("suppression de {} (archive à terminer)", r.rel), e))?;
     }
     m.state = ArchiveState::Done;
     manifest::write(&man_path, &m).map_err(|e| io_err("manifeste", e))?;
@@ -384,6 +476,28 @@ pub fn archive(roots: &Roots, cwd: &str, session_id: &str, open: &[String]) -> R
         bytes: m.original_bytes(),
         zip_bytes: m.zip_bytes,
     })
+}
+
+/// Termine une archive `verified` : supprime chaque original encore
+/// identique (taille, SHA-256) au contenu archivé, après revérification du
+/// zip. Garde-fous de la session à vérifier par l'appelant.
+fn finish_verified(roots: &Roots, sp: &SessionPaths, man_path: &Path, m: &Manifest) -> Res<()> {
+    let zip_path = zip_of(man_path, m)?;
+    verify_zip(&zip_path, m)?;
+    if sp.session_dir.exists() {
+        guard::checked_under(&roots.projects, &sp.session_dir).map_err(ArchiveError::Refused)?;
+    }
+    for f in &m.files {
+        let t = target_of(&sp.session_dir, &f.path)?;
+        if t.exists() && guard::is_plain_file(&t) && file_matches(&t, f) {
+            std::fs::remove_file(&t).map_err(|e| io_err("suppression d'un original", e))?;
+        }
+    }
+    let mut m = m.clone();
+    m.state = ArchiveState::Done;
+    manifest::write(man_path, &m).map_err(|e| io_err("manifeste", e))?;
+    tracing::info!("archives : archivage terminé ({})", m.session_id);
+    Ok(())
 }
 
 /// Bilan d'une restauration.
@@ -407,9 +521,10 @@ fn restore_one(
     man_path: &Path,
     mut m: Manifest,
 ) -> Res<(u32, u64)> {
-    let zip_path = man_path.with_file_name(&m.zip);
+    let zip_path = zip_of(man_path, &m)?;
     let entries = verify_zip(&zip_path, &m)?;
-    let resume = m.state == ArchiveState::Restoring;
+    // `verified` : suppression interrompue, des originaux peuvent rester.
+    let resume = matches!(m.state, ArchiveState::Restoring | ArchiveState::Verified);
     let targets: Vec<PathBuf> = m
         .files
         .iter()
@@ -463,9 +578,15 @@ pub fn restore(roots: &Roots, cwd: &str, session_id: &str) -> Res<Restored> {
         return refused("aucune archive pour cette session");
     }
     guard::checked_under(&roots.archives, &sp.archive_dir).map_err(ArchiveError::Refused)?;
+    let _lock = super::ProcessLock::acquire(roots)?;
     let list: Vec<(PathBuf, Manifest)> = manifest::list(&sp.archive_dir)
         .into_iter()
-        .filter(|(_, m)| matches!(m.state, ArchiveState::Done | ArchiveState::Restoring))
+        .filter(|(_, m)| {
+            matches!(
+                m.state,
+                ArchiveState::Done | ArchiveState::Restoring | ArchiveState::Verified
+            )
+        })
         .collect();
     if list.is_empty() {
         return refused("aucune archive terminée pour cette session");
@@ -476,9 +597,15 @@ pub fn restore(roots: &Roots, cwd: &str, session_id: &str) -> Res<Restored> {
         for f in &m.files {
             let t = target_of(&sp.session_dir, &f.path)?;
             if !names.insert(f.path.clone()) {
-                return refused(format!("{} présent dans deux archives", f.path));
+                return refused(format!(
+                    "{} présent dans deux archives de cette session (archivée deux fois ?) : \
+                     supprimez l'archive en double (zip et manifeste de même horodatage) dans {}, puis réessayez",
+                    f.path,
+                    sp.archive_dir.display()
+                ));
             }
-            if t.exists() && !(m.state == ArchiveState::Restoring && file_matches(&t, f)) {
+            let resumable = matches!(m.state, ArchiveState::Restoring | ArchiveState::Verified);
+            if t.exists() && !(resumable && file_matches(&t, f)) {
                 return refused(format!(
                     "{} existe déjà : restauration refusée, rien n'a été écrit",
                     f.path
@@ -509,10 +636,21 @@ pub fn recover_one(roots: &Roots, man_path: &Path, m: &Manifest) -> Res<()> {
     }
     let project = roots.projects.join(&m.project_dir);
     let session_dir = project.join(&m.session_id);
-    let zip_path = man_path.with_file_name(&m.zip);
+    let zip_path = zip_of(man_path, m)?;
     match m.state {
         ArchiveState::Done => Ok(()),
         ArchiveState::Writing => {
+            // Une autre instance peut être en train d'écrire (le verrou
+            // l'exclut déjà) : seulement un manifeste ancien.
+            let recent = |p: &Path| p.exists() && guard::age(p) < guard::QUIET;
+            let age_ms = ms(SystemTime::now()).saturating_sub(m.created_ms);
+            if age_ms < guard::QUIET.as_millis() as u64
+                || recent(man_path)
+                || recent(&zip_path)
+                || recent(&zip_path.with_extension("zip.tmp"))
+            {
+                return refused("archivage en cours d'écriture depuis moins de 10 min : laissé");
+            }
             // Originaux intacts : on annule.
             let _ = std::fs::remove_file(&zip_path);
             let _ = std::fs::remove_file(zip_path.with_extension("zip.tmp"));
@@ -522,23 +660,21 @@ pub fn recover_one(roots: &Roots, man_path: &Path, m: &Manifest) -> Res<()> {
         }
         ArchiveState::Verified => {
             // Zip vérifié : on termine la suppression des originaux encore
-            // identiques au contenu archivé.
-            verify_zip(&zip_path, m)?;
-            if session_dir.exists() {
-                guard::checked_under(&roots.projects, &session_dir)
-                    .map_err(ArchiveError::Refused)?;
+            // identiques, avec les garde-fous (session vivante ou récente ;
+            // aucun onglet n'est encore ouvert au démarrage).
+            let sp = SessionPaths {
+                session_id: m.session_id.clone(),
+                cwd: String::new(),
+                project_name: m.project_dir.clone(),
+                main: project.join(format!("{}.jsonl", m.session_id)),
+                session_dir,
+                archive_dir: man_path.parent().unwrap_or(Path::new("")).to_path_buf(),
+                project_dir: project,
+            };
+            if let Some(why) = super::blocked(roots, &sp, &[]) {
+                return refused(format!("archive à terminer plus tard : {why}"));
             }
-            for f in &m.files {
-                let t = target_of(&session_dir, &f.path)?;
-                if t.exists() && guard::is_plain_file(&t) && file_matches(&t, f) {
-                    std::fs::remove_file(&t).map_err(|e| io_err("suppression d'un original", e))?;
-                }
-            }
-            let mut m = m.clone();
-            m.state = ArchiveState::Done;
-            manifest::write(man_path, &m).map_err(|e| io_err("manifeste", e))?;
-            tracing::info!("archives : archivage interrompu terminé ({})", m.session_id);
-            Ok(())
+            finish_verified(roots, &sp, man_path, m)
         }
         ArchiveState::Restoring => {
             if !project.is_dir() {

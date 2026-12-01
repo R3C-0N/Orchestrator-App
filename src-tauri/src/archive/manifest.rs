@@ -57,6 +57,10 @@ pub struct Manifest {
     pub created_ms: u64,
     /// Taille du zip (0 tant qu'il n'est pas écrit).
     pub zip_bytes: u64,
+    /// SHA-256 du zip une fois vérifié (vide avant) : revérifié juste avant
+    /// la suppression des originaux.
+    #[serde(default)]
+    pub zip_sha256: String,
     pub files: Vec<ManifestFile>,
 }
 
@@ -150,6 +154,7 @@ mod tests {
             zip: "20261201T120000Z.zip".into(),
             created_ms: 1,
             zip_bytes: 10,
+            zip_sha256: String::new(),
             files: vec![ManifestFile {
                 path: "subagents/agent-a1.jsonl".into(),
                 size: 3,

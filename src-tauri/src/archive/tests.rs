@@ -432,6 +432,19 @@ fn interrupted_writing_is_cancelled() {
     m.state = ArchiveState::Writing;
     manifest::write(&p, &m).unwrap();
     std::fs::write(p.with_file_name(&m.zip), b"PK\x03\x04 tronque").unwrap();
+    // Récent : peut-être une autre instance en train d'écrire, laissé.
+    assert_eq!(recover(&fx.roots), 1);
+    assert_eq!(
+        manifest::list(p.parent().unwrap()).len(),
+        1,
+        "récent : gardé"
+    );
+    assert!(p.with_file_name(&m.zip).exists());
+    // Ancien (plus de 10 min) : annulé.
+    m.created_ms = 0;
+    manifest::write(&p, &m).unwrap();
+    set_age(&p, Duration::from_secs(3600));
+    set_age(&p.with_file_name(&m.zip), Duration::from_secs(3600));
     assert_eq!(recover(&fx.roots), 1);
     assert!(manifest::list(p.parent().unwrap()).is_empty());
     assert!(!p.with_file_name(&m.zip).exists());
@@ -451,12 +464,24 @@ fn interrupted_deletion_is_finished() {
     for e in entries.iter().skip(1) {
         let t = sd.join(&e.name);
         std::fs::write(&t, &e.data).unwrap();
+        set_age(&t, DAY);
     }
     m.state = ArchiveState::Verified;
     manifest::write(&p, &m).unwrap();
     // Un original modifié depuis : gardé.
     let changed = sd.join(&entries[2].name);
     std::fs::write(&changed, "modifié").unwrap();
+    // Modifié il y a moins de 10 min : la reprise attend (garde-fou).
+    assert_eq!(recover(&fx.roots), 1);
+    assert_eq!(only_manifest(&fx).1.state, ArchiveState::Verified);
+    let fp = project_footprint(&fx.roots, CWD, &[], 30).unwrap();
+    assert_eq!(
+        (fp[0].pending_archives, fp[0].archives),
+        (1, 1),
+        "à terminer, visible"
+    );
+    assert!(fp[0].blocked.is_some());
+    set_age(&changed, DAY);
     assert_eq!(recover(&fx.roots), 1);
     let (_, m2) = only_manifest(&fx);
     assert_eq!(m2.state, ArchiveState::Done);
@@ -549,4 +574,282 @@ fn cleanup_days_from_settings() {
 fn stamp_format() {
     let t = std::time::UNIX_EPOCH + Duration::from_millis(1_796_140_621_042);
     assert_eq!(mover::stamp_for_test(t), "20261201T155701042Z");
+}
+
+/// Point 1 de la relecture : deux instances de l'app. Le verrou entre
+/// processus refuse l'archivage, la restauration et le vidage, et remet la
+/// reprise à plus tard.
+#[test]
+fn process_lock_excludes_another_instance() {
+    let fx = fixture("lock");
+    let before = snapshot(&fx.project);
+    let other = ProcessLock::acquire(&fx.roots).unwrap();
+    for r in [
+        mover::archive(&fx.roots, CWD, SID, &[]).map(|_| ()),
+        clear(&fx.roots, Some(CWD)).map(|_| ()),
+    ] {
+        assert!(matches!(r, Err(ArchiveError::Refused(m)) if m.contains("autre instance")));
+    }
+    assert_eq!(recover(&fx.roots), 0);
+    assert_eq!(snapshot(&fx.project), before);
+    drop(other);
+    mover::archive(&fx.roots, CWD, SID, &[]).unwrap();
+    let other = ProcessLock::acquire(&fx.roots).unwrap();
+    assert!(matches!(
+        mover::restore(&fx.roots, CWD, SID),
+        Err(ArchiveError::Refused(m)) if m.contains("autre instance")
+    ));
+    drop(other);
+    mover::restore(&fx.roots, CWD, SID).unwrap();
+    assert_eq!(snapshot(&fx.project), before);
+}
+
+fn with_hook<T>(f: impl Fn(mover::Stage, &Path) + 'static, run: impl FnOnce() -> T) -> T {
+    mover::HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    let r = run();
+    mover::HOOK.with(|h| *h.borrow_mut() = None);
+    r
+}
+
+/// Le zip disparaît (autre instance) entre sa vérification et la
+/// suppression des originaux : rien n'est supprimé.
+#[test]
+fn zip_vanishing_before_deletion_deletes_nothing() {
+    let fx = fixture("vanish");
+    let before = snapshot(&fx.project);
+    let r = with_hook(
+        |st, zip| {
+            if st == mover::Stage::BeforeDelete {
+                std::fs::remove_file(zip).unwrap();
+            }
+        },
+        || mover::archive(&fx.roots, CWD, SID, &[]),
+    );
+    assert!(matches!(r, Err(ArchiveError::Io(m)) if m.contains("rien n'a été supprimé")));
+    assert_eq!(snapshot(&fx.project), before);
+    let ad = fx.roots.archives.join(encode_project_dir(CWD)).join(SID);
+    assert!(manifest::list(&ad).is_empty(), "manifeste retiré");
+    // Zip remplacé par un autre de même nom : même refus.
+    let r = with_hook(
+        |st, zip| {
+            if st == mover::Stage::BeforeDelete {
+                std::fs::write(zip, b"autre").unwrap();
+            }
+        },
+        || mover::archive(&fx.roots, CWD, SID, &[]),
+    );
+    assert!(r.is_err());
+    assert_eq!(snapshot(&fx.project), before);
+}
+
+/// Point 2 : un original modifié entre sa lecture et la fin de la
+/// vérification du zip : refus, rien de supprimé, aucune archive.
+#[test]
+fn original_modified_during_archiving_is_kept() {
+    let fx = fixture("modified");
+    let a2 = fx.project.join(SID).join("subagents/agent-a2.jsonl");
+    let target = a2.clone();
+    let r = with_hook(
+        move |st, _| {
+            if st == mover::Stage::Verified {
+                std::fs::write(&target, "écrit pendant l'archivage").unwrap();
+            }
+        },
+        || mover::archive(&fx.roots, CWD, SID, &[]),
+    );
+    assert!(
+        matches!(r, Err(ArchiveError::Refused(m)) if m.contains("modifié pendant l'archivage"))
+    );
+    assert!(fx
+        .project
+        .join(SID)
+        .join("subagents/agent-a1.jsonl")
+        .exists());
+    assert_eq!(
+        std::fs::read_to_string(&a2).unwrap(),
+        "écrit pendant l'archivage"
+    );
+    let ad = fx.roots.archives.join(encode_project_dir(CWD)).join(SID);
+    assert!(manifest::list(&ad).is_empty());
+    // Modifié après le manifeste `verified`, juste avant sa suppression :
+    // arrêt, archive « à terminer », le fichier modifié reste.
+    set_age(&a2, 9 * DAY);
+    let target = a2.clone();
+    let r = with_hook(
+        move |st, _| {
+            if st == mover::Stage::BeforeDelete {
+                std::fs::write(&target, "encore").unwrap();
+            }
+        },
+        || mover::archive(&fx.roots, CWD, SID, &[]),
+    );
+    assert!(
+        matches!(&r, Err(ArchiveError::Io(m)) if m.contains("à terminer")),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&a2).unwrap(), "encore");
+    let fp = project_footprint(&fx.roots, CWD, &[], 30).unwrap();
+    assert_eq!(fp[0].pending_archives, 1);
+}
+
+/// Point 3 : suppression refusée par le système (fichier ouvert sans
+/// partage de suppression) : archive « à terminer », visible, terminée par
+/// un nouvel archivage, puis restaurable à l'identique.
+#[cfg(windows)]
+#[test]
+fn failed_deletion_is_pending_then_finished() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fx = fixture("pending");
+    let before = snapshot(&fx.project);
+    let a2 = fx.project.join(SID).join("subagents/agent-a2.jsonl");
+    let held: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>> = Default::default();
+    let (h2, t2) = (held.clone(), a2.clone());
+    let r = with_hook(
+        move |st, _| {
+            if st == mover::Stage::BeforeDelete {
+                // FILE_SHARE_READ seul : la suppression échoue.
+                let f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&t2)
+                    .unwrap();
+                *h2.borrow_mut() = Some(f);
+            }
+        },
+        || mover::archive(&fx.roots, CWD, SID, &[]),
+    );
+    assert!(
+        matches!(&r, Err(ArchiveError::Io(m)) if m.contains("à terminer")),
+        "{r:?}"
+    );
+    let fp = project_footprint(&fx.roots, CWD, &[], 30).unwrap();
+    assert_eq!((fp[0].pending_archives, fp[0].archives), (1, 1));
+    assert!(
+        archives_bytes(&fx.roots, None) > 0,
+        "visible dans « Vider les archives »"
+    );
+    held.borrow_mut().take();
+    // « Terminer » : le bouton d'archivage reprend l'archive vérifiée.
+    let done = mover::archive(&fx.roots, CWD, SID, &[]).unwrap();
+    assert_eq!(done.agents, 2);
+    assert!(!a2.exists());
+    let fp = project_footprint(&fx.roots, CWD, &[], 30).unwrap();
+    assert_eq!((fp[0].pending_archives, fp[0].archives), (0, 1));
+    mover::restore(&fx.roots, CWD, SID).unwrap();
+    assert_eq!(snapshot(&fx.project), before);
+}
+
+/// Restaurer une archive restée `verified` (originaux en partie là).
+#[test]
+fn verified_archive_can_be_restored() {
+    let fx = fixture("verified-restore");
+    let before = snapshot(&fx.project);
+    let a2 = fx.project.join(SID).join("subagents/agent-a2.jsonl");
+    let t2 = a2.clone();
+    let _ = with_hook(
+        move |st, _| {
+            if st == mover::Stage::BeforeDelete {
+                std::fs::write(&t2, "x").unwrap();
+            }
+        },
+        || mover::archive(&fx.roots, CWD, SID, &[]),
+    );
+    // a1 supprimé, a2 modifié : on remet le contenu d'origine de a2.
+    let orig = before
+        .iter()
+        .find(|(n, _, _)| n.ends_with("agent-a2.jsonl"))
+        .unwrap();
+    std::fs::write(&a2, &orig.1).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&a2)
+        .unwrap()
+        .set_modified(orig.2)
+        .unwrap();
+    mover::restore(&fx.roots, CWD, SID).unwrap();
+    assert_eq!(snapshot(&fx.project), before);
+}
+
+/// Point 4 : un fichier de la session illisible : ses citations ne sont pas
+/// connues, archivage refusé.
+#[cfg(windows)]
+#[test]
+fn unreadable_session_file_refuses() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fx = fixture("unreadable");
+    let before = snapshot(&fx.project);
+    let a3 = fx.project.join(SID).join("subagents/agent-a3.jsonl");
+    let _held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&a3)
+        .unwrap();
+    let r = mover::archive(&fx.roots, CWD, SID, &[]);
+    assert!(
+        matches!(&r, Err(ArchiveError::Refused(m)) if m.contains("illisible")),
+        "{r:?}"
+    );
+    drop(_held);
+    assert_eq!(snapshot(&fx.project), before);
+}
+
+/// Point 7 : nom de zip hostile dans un manifeste : la reprise ne supprime rien.
+#[test]
+fn hostile_zip_name_is_refused() {
+    let fx = fixture("zipname");
+    mover::archive(&fx.roots, CWD, SID, &[]).unwrap();
+    let (p, mut m) = only_manifest(&fx);
+    let victim = p.parent().unwrap().parent().unwrap().join("victime.zip");
+    std::fs::write(&victim, "x").unwrap();
+    for bad in [
+        "..\\victime.zip",
+        "../victime.zip",
+        "C:victime.zip",
+        "x.exe",
+    ] {
+        m.zip = bad.into();
+        m.state = ArchiveState::Writing;
+        m.created_ms = 0;
+        manifest::write(&p, &m).unwrap();
+        set_age(&p, Duration::from_secs(3600));
+        assert!(
+            matches!(
+                mover::recover_one(&fx.roots, &p, &m),
+                Err(ArchiveError::Refused(_))
+            ),
+            "{bad}"
+        );
+        assert!(victim.exists(), "{bad}");
+        assert!(p.exists(), "{bad}");
+    }
+}
+
+/// Point 5 : les sessions des cycles d'amélioration ne sont jamais archivées.
+#[test]
+fn app_work_sessions_are_blocked() {
+    let mut fx = fixture("appwork");
+    fx.roots.app_work = Some(PathBuf::from(r"C:\demo"));
+    assert!(fx.roots.is_app_work(r"c:/DEMO/projet-j21"));
+    assert!(!fx.roots.is_app_work(r"C:\demonstration"));
+    let r = mover::archive(&fx.roots, CWD, SID, &[]);
+    assert!(matches!(r, Err(ArchiveError::Refused(m)) if m.contains("amélioration")));
+}
+
+/// Point 6 : deux archives de la même session qui se recouvrent : message
+/// qui dit quoi faire.
+#[test]
+fn duplicate_archives_message_says_what_to_do() {
+    let fx = fixture("dup");
+    mover::archive(&fx.roots, CWD, SID, &[]).unwrap();
+    let (p, m) = only_manifest(&fx);
+    let dup = p.with_file_name(format!("zzz{}", manifest::MANIFEST_SUFFIX));
+    let mut m2 = m.clone();
+    m2.zip = "zzz.zip".into();
+    std::fs::copy(p.with_file_name(&m.zip), p.with_file_name("zzz.zip")).unwrap();
+    manifest::write(&dup, &m2).unwrap();
+    let r = mover::restore(&fx.roots, CWD, SID);
+    assert!(
+        matches!(&r, Err(ArchiveError::Refused(m)) if m.contains("supprimez l'archive en double")),
+        "{r:?}"
+    );
 }

@@ -91,6 +91,9 @@ pub struct Roots {
     pub sessions: PathBuf,
     /// `%LOCALAPPDATA%\orchestrator\archives`.
     pub archives: PathBuf,
+    /// `%LOCALAPPDATA%\orchestrator\work` : dossiers de travail des cycles
+    /// d'amélioration (sessions dédiées), jamais archivés.
+    pub app_work: Option<PathBuf>,
 }
 
 impl Roots {
@@ -98,8 +101,10 @@ impl Roots {
     /// données de l'app.
     pub fn system() -> Option<Roots> {
         let config = crate::sessions::paths::claude_config_dir()?;
-        let archives = crate::selfupdate::data_dir()?.join("archives");
-        Some(Roots::under(config, archives))
+        let data = crate::selfupdate::data_dir()?;
+        let mut r = Roots::under(config, data.join("archives"));
+        r.app_work = Some(data.join("work"));
+        Some(r)
     }
 
     pub fn under(config: PathBuf, archives: PathBuf) -> Roots {
@@ -108,6 +113,52 @@ impl Roots {
             sessions: config.join("sessions"),
             config,
             archives,
+            app_work: None,
+        }
+    }
+
+    /// `cwd` est sous le dossier de travail de l'app (cycle d'amélioration).
+    pub fn is_app_work(&self, cwd: &str) -> bool {
+        let Some(w) = &self.app_work else {
+            return false;
+        };
+        let norm = |p: &str| {
+            p.replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let (c, w) = (norm(cwd), norm(&w.to_string_lossy()));
+        c == w || c.starts_with(&format!("{w}\\"))
+    }
+}
+
+/// Verrou entre processus (deux instances de l'app : exe installé et
+/// `tauri dev`, sans instance unique, partagent `%LOCALAPPDATA%`) :
+/// `archives\.lock` verrouillé en exclusif (`File::try_lock`) pendant
+/// l'archivage, la restauration, le vidage et la reprise. Libéré à la
+/// destruction, ou par le système si le processus meurt.
+pub struct ProcessLock {
+    _file: std::fs::File,
+}
+
+impl ProcessLock {
+    /// Prend le verrou, ou refuse tout de suite s'il est tenu ailleurs.
+    pub fn acquire(roots: &Roots) -> Res<ProcessLock> {
+        std::fs::create_dir_all(&roots.archives).map_err(|e| io_err("dossier des archives", e))?;
+        let p = roots.archives.join(".lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&p)
+            .map_err(|e| io_err("verrou des archives", e))?;
+        match file.try_lock() {
+            Ok(()) => Ok(ProcessLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => refused(
+                "une autre instance de l'app archive ou restaure en ce moment : réessayez dans un instant",
+            ),
+            Err(std::fs::TryLockError::Error(e)) => Err(io_err("verrou des archives", e)),
         }
     }
 }
@@ -116,6 +167,8 @@ impl Roots {
 #[derive(Debug, Clone)]
 pub struct SessionPaths {
     pub session_id: String,
+    /// Dossier de travail donné (pour le refus des cycles d'amélioration).
+    pub cwd: String,
     /// Nom du dossier du projet (encodé).
     pub project_name: String,
     /// Dossier du projet (sous `projects`, vérifié : ni lien ni sortie).
@@ -157,6 +210,7 @@ pub fn session_paths(roots: &Roots, cwd: &str, session_id: &str) -> Res<SessionP
     }
     Ok(SessionPaths {
         session_id: session_id.to_string(),
+        cwd: cwd.to_string(),
         main: dir.join(format!("{session_id}.jsonl")),
         session_dir,
         archive_dir: roots.archives.join(&name).join(session_id),
@@ -170,6 +224,9 @@ pub fn session_paths(roots: &Roots, cwd: &str, session_id: &str) -> Res<SessionP
 pub fn blocked(roots: &Roots, sp: &SessionPaths, open: &[String]) -> Option<String> {
     if open.iter().any(|o| o.eq_ignore_ascii_case(&sp.session_id)) {
         return Some("session ouverte dans un onglet".into());
+    }
+    if roots.is_app_work(&sp.cwd) {
+        return Some("session d'un cycle d'amélioration de l'app".into());
     }
     if guard::session_is_live(&roots.sessions, &sp.session_id) {
         return Some("session en cours dans un autre processus de Claude Code".into());
@@ -334,6 +391,9 @@ pub struct Footprint {
     /// Taille des zip.
     pub archive_bytes: u64,
     pub archives: u32,
+    /// Archives vérifiées dont la suppression des originaux n'a pas abouti
+    /// (manifeste `verified`) : « à terminer ».
+    pub pending_archives: u32,
     /// Date (ms) à partir de laquelle le CLI risque de purger la session.
     pub purge_at: Option<u64>,
     pub blocked: Option<String>,
@@ -397,7 +457,10 @@ pub fn project_footprint(
         f.archivable_bytes = th.archivable.iter().map(|a| a.size).sum();
         f.tool_results_bytes = dir_bytes(&sp.session_dir.join("tool-results"));
         for (p, m) in manifest::list(&sp.archive_dir) {
-            if m.state == ArchiveState::Done {
+            if m.state == ArchiveState::Verified {
+                f.pending_archives += 1;
+            }
+            if matches!(m.state, ArchiveState::Done | ArchiveState::Verified) {
                 f.archives += 1;
                 f.archived_bytes += m.original_bytes();
                 f.archived_agents += m.agents();
@@ -406,7 +469,7 @@ pub fn project_footprint(
                     .unwrap_or(0);
             }
         }
-        if f.archivable_agents > 0 {
+        if f.archivable_agents > 0 || f.pending_archives > 0 {
             f.blocked = blocked(roots, &sp, open);
         }
         out.push(f);
@@ -426,7 +489,7 @@ pub fn archived_threads(roots: &Roots, cwd: &str, session_id: &str) -> Res<Vec<S
 pub fn archives_bytes(roots: &Roots, project: Option<&str>) -> u64 {
     let mut total = 0;
     for_each_manifest(roots, project, |p, m| {
-        if m.state == ArchiveState::Done {
+        if matches!(m.state, ArchiveState::Done | ArchiveState::Verified) {
             total += std::fs::metadata(p.with_file_name(&m.zip))
                 .map(|m| m.len())
                 .unwrap_or(0);
@@ -506,6 +569,7 @@ pub fn clear(roots: &Roots, cwd: Option<&str>) -> Res<Cleared> {
     if !roots.archives.exists() {
         return Ok(Cleared::default());
     }
+    let _lock = ProcessLock::acquire(roots)?;
     let mut done = Vec::new();
     for_each_manifest(roots, project.as_deref(), |p, m| {
         if m.state == ArchiveState::Done {
@@ -538,6 +602,10 @@ pub fn clear(roots: &Roots, cwd: Option<&str>) -> Res<Cleared> {
 /// Reprise au démarrage des opérations interrompues (tous les projets).
 /// Renvoie le nombre de manifestes traités.
 pub fn recover(roots: &Roots) -> usize {
+    let Ok(_lock) = ProcessLock::acquire(roots) else {
+        tracing::info!("archives : verrou tenu par une autre instance, reprise remise à plus tard");
+        return 0;
+    };
     let mut pending = Vec::new();
     for_each_manifest(roots, None, |p, m| {
         if m.state != ArchiveState::Done {

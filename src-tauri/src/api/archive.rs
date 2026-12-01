@@ -18,8 +18,26 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::commands::AppState;
 use super::types::CoreError;
 use crate::archive::{self, ArchiveError, Roots};
+
+/// Onglets ouverts (donnés par l'interface) et sessions vivantes de cette
+/// app reprises par `--resume` (dont les tours d'un cycle d'amélioration).
+/// Limite : les sessions de l'hôte ou d'une autre instance ne sont pas
+/// listées ; la règle des 10 min les protège tant qu'elles écrivent.
+fn open_with_live(state: &AppState, mut open: Vec<String>) -> Vec<String> {
+    if let Ok(map) = state.sessions.lock() {
+        for s in map.values() {
+            if s.is_running() {
+                if let Some(id) = &s.resumed_from {
+                    open.push(id.clone());
+                }
+            }
+        }
+    }
+    open
+}
 
 /// Empreinte disque d'une session (entrée de [`ProjectFootprint`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -48,6 +66,9 @@ pub struct SessionFootprint {
     #[ts(type = "number")]
     pub archive_bytes: u64,
     pub archives: u32,
+    /// Archives vérifiées dont la suppression des originaux n'a pas abouti :
+    /// « à terminer » (bouton d'archivage) ou à restaurer.
+    pub pending_archives: u32,
     /// Date (ms) à partir de laquelle Claude Code risque de purger la session
     /// (date du fil principal + `cleanupPeriodDays`).
     #[ts(type = "number | null")]
@@ -151,6 +172,7 @@ pub fn footprint_of(roots: &Roots, cwd: &str, open: &[String]) -> archive::Res<P
                 archived_agents: f.archived_agents,
                 archive_bytes: f.archive_bytes,
                 archives: f.archives,
+                pending_archives: f.pending_archives,
                 purge_at: f.purge_at,
                 blocked: f.blocked,
             })
@@ -166,18 +188,22 @@ pub fn footprint_of(roots: &Roots, cwd: &str, open: &[String]) -> archive::Res<P
 
 #[tauri::command]
 pub async fn session_footprint(
+    state: tauri::State<'_, AppState>,
     cwd: String,
     open_sessions: Vec<String>,
 ) -> Result<ProjectFootprint, CoreError> {
+    let open_sessions = open_with_live(&state, open_sessions);
     blocking(move |r| footprint_of(r, &cwd, &open_sessions)).await
 }
 
 #[tauri::command]
 pub async fn archive_subagents(
+    state: tauri::State<'_, AppState>,
     cwd: String,
     session_id: String,
     open_sessions: Vec<String>,
 ) -> Result<ArchiveReport, CoreError> {
+    let open_sessions = open_with_live(&state, open_sessions);
     blocking(move |r| {
         archive::mover::archive(r, &cwd, &session_id, &open_sessions).map(|a| ArchiveReport {
             agents: a.agents,

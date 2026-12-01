@@ -29,6 +29,11 @@ archived_bytes: number, archived_agents: number,
  */
 archive_bytes: number, archives: number, 
 /**
+ * Archives vérifiées dont la suppression des originaux n'a pas abouti :
+ * « à terminer » (bouton d'archivage) ou à restaurer.
+ */
+pending_archives: number, 
+/**
  * Date (ms) à partir de laquelle Claude Code risque de purger la session
  * (date du fil principal + `cleanupPeriodDays`).
  */
