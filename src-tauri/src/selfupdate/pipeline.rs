@@ -1068,6 +1068,81 @@ pub fn clone_deps_fresh(clone: &Path) -> bool {
         .is_ok_and(|s| s.trim() == lock_print(clone))
 }
 
+/// Écrit le témoin `DEPS_STAMP` du clone pour son `package-lock.json` actuel
+/// (après un `npm ci` réussi dans le clone).
+pub fn mark_clone_deps(clone: &Path) -> std::io::Result<()> {
+    let nm = clone.join("node_modules");
+    std::fs::create_dir_all(&nm)?;
+    std::fs::write(nm.join(DEPS_STAMP), lock_print(clone))
+}
+
+/// Clones dont le `node_modules` est relié, hors d'un cycle, à un worktree
+/// qui s'en sert encore (compilation du cœur en arrière-plan) : un bail par
+/// utilisateur. Sous ce verrou, le bail n'est pris que si le témoin est à
+/// jour, et le `npm ci` du clone n'est lancé qu'en l'absence de bail, après
+/// avoir retiré le témoin : jamais de `node_modules` effacé sous une
+/// compilation, jamais de jonction vers un `node_modules` en cours
+/// d'installation.
+static CLONE_DEPS_USERS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn clone_key(clone: &Path) -> PathBuf {
+    std::fs::canonicalize(clone).unwrap_or_else(|_| clone.to_path_buf())
+}
+
+fn clone_deps_users() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    CLONE_DEPS_USERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Bail sur le `node_modules` du clone (voir [`lease_clone_deps`]), rendu à
+/// la destruction.
+#[derive(Debug)]
+pub struct CloneDepsLease(PathBuf);
+
+impl Drop for CloneDepsLease {
+    fn drop(&mut self) {
+        let mut users = clone_deps_users();
+        if let Some(i) = users.iter().position(|u| *u == self.0) {
+            users.swap_remove(i);
+        }
+    }
+}
+
+/// Bail sur le `node_modules` du clone s'il est à jour (`clone_deps_fresh`),
+/// à garder tant qu'un worktree y est relié et s'en sert ; `None` sinon
+/// (dépendances à installer ailleurs).
+pub fn lease_clone_deps(clone: &Path) -> Option<CloneDepsLease> {
+    let mut users = clone_deps_users();
+    if !clone_deps_fresh(clone) {
+        return None;
+    }
+    let key = clone_key(clone);
+    users.push(key.clone());
+    Some(CloneDepsLease(key))
+}
+
+/// Un bail est en cours sur le `node_modules` du clone.
+pub fn clone_deps_in_use(clone: &Path) -> bool {
+    let key = clone_key(clone);
+    clone_deps_users().contains(&key)
+}
+
+/// Avant le `npm ci` du clone : refusé si une compilation s'en sert ; sinon
+/// témoin retiré (sous le verrou des baux), pour qu'aucune compilation ne
+/// relie ce `node_modules` avant le nouveau témoin.
+fn begin_clone_install(clone: &Path) -> Result<(), String> {
+    let users = clone_deps_users();
+    if users.contains(&clone_key(clone)) {
+        return Err(
+            "compilation du cœur en cours (elle utilise les dépendances du clone) :              réessayez après"
+                .into(),
+        );
+    }
+    let _ = std::fs::remove_file(clone.join("node_modules").join(DEPS_STAMP));
+    Ok(())
+}
+
 fn sha256_file(p: &Path) -> Option<Vec<u8>> {
     std::fs::read(p).ok().map(|b| Sha256::digest(&b).to_vec())
 }
@@ -2210,11 +2285,11 @@ impl Pipeline {
         let lock = |d: &Path| std::fs::read(d.join("package-lock.json")).ok();
         let same = lock(clone) == lock(wt);
         if !clone_nm.is_dir() || (same && !clone_deps_fresh(clone)) {
+            begin_clone_install(clone).map_err(&failed)?;
             guarded(cancel, self.toolchain.install_deps(clone))
                 .await?
                 .map_err(|e| failed(format!("dépendances du clone : {e}")))?;
-            std::fs::create_dir_all(&clone_nm)
-                .and_then(|()| std::fs::write(clone_nm.join(DEPS_STAMP), lock_print(clone)))
+            mark_clone_deps(clone)
                 .map_err(|e| failed(format!("témoin des dépendances du clone : {e}")))?;
         }
         if clone_nm.is_dir() && same {

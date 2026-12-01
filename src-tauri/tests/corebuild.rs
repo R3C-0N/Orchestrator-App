@@ -17,6 +17,7 @@ use orchestrator_lib::selfupdate::corebuild::{
     BuildRecord, CoreBuilder, CorePaths, CoreUpdater, HostIdentity, RestartHost, MIN_FREE_BYTES,
     RESTART_MAX_AGE, RESTART_MAX_BYTES,
 };
+use orchestrator_lib::selfupdate::pipeline::{clone_deps_in_use, mark_clone_deps};
 use orchestrator_lib::selfupdate::BoxFut;
 
 // --- Outils de test -----------------------------------------------------------
@@ -102,6 +103,9 @@ struct FakeBuilder {
     slow: Mutex<Option<String>>,
     /// Builds dont le futur a été abandonné avant sa fin.
     aborted: Arc<AtomicUsize>,
+    /// Clone observé à chaque build : bail tenu sur son `node_modules`.
+    watch_clone: Mutex<Option<PathBuf>>,
+    leased: Mutex<Vec<bool>>,
 }
 
 /// Compte un abandon si le futur du build est détruit avant sa fin.
@@ -147,6 +151,9 @@ impl CoreBuilder for FakeBuilder {
                 tree.join("marker.txt").is_file(),
                 is_reparse(&tree.join("node_modules")),
             ));
+            if let Some(c) = self.watch_clone.lock().unwrap().clone() {
+                self.leased.lock().unwrap().push(clone_deps_in_use(&c));
+            }
             let mut flag = AbortFlag(self.aborted.clone(), true);
             if self.delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
@@ -319,13 +326,16 @@ fn sample_state(draft: &str) -> RestartState {
 #[tokio::test(flavor = "multi_thread")]
 async fn build_success_copies_exe_with_sha_and_removes_worktree() {
     let s = setup("ok", true, FakeBuilder::default());
-    // `node_modules` du clone, relié au worktree (même package-lock.json).
+    // `node_modules` du clone, à jour (témoin du dernier `npm ci`), relié au
+    // worktree (même package-lock.json), sous bail pendant le build.
     std::fs::create_dir_all(s.paths.clone.join("node_modules").join("pkg")).unwrap();
     std::fs::write(
         s.paths.clone.join("node_modules").join("pkg").join("a.js"),
         "1",
     )
     .unwrap();
+    mark_clone_deps(&s.paths.clone).unwrap();
+    *s.builder.watch_clone.lock().unwrap() = Some(s.paths.clone.clone());
     // Ancienne version de `update\` : supprimée après le succès.
     let old = s.paths.update_dir().join("abcdef1234567");
     std::fs::create_dir_all(&old).unwrap();
@@ -352,6 +362,12 @@ async fn build_success_copies_exe_with_sha_and_removes_worktree() {
     );
     let seen = s.builder.seen.lock().unwrap().clone();
     assert_eq!(seen, vec![(true, true)], "worktree sur le commit, jonction");
+    assert_eq!(
+        *s.builder.leased.lock().unwrap(),
+        [true],
+        "bail pendant le build"
+    );
+    assert!(!clone_deps_in_use(&s.paths.clone), "bail rendu");
 
     let exe = s.paths.exe_for(&s.commit);
     assert!(exe.is_file());
@@ -376,6 +392,32 @@ async fn build_success_copies_exe_with_sha_and_removes_worktree() {
         .join("a.js")
         .is_file());
     assert!(!old.exists(), "ancienne version de update\\ supprimée");
+}
+
+/// `node_modules` du clone périmé (installé pour un autre `package-lock.json`,
+/// ou sans témoin) : pas de jonction, `npm ci` dans le worktree de build.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_clone_deps_are_not_linked_into_build() {
+    let s = setup("stale-deps", true, FakeBuilder::default());
+    std::fs::create_dir_all(s.paths.clone.join("node_modules").join("pkg")).unwrap();
+    *s.builder.watch_clone.lock().unwrap() = Some(s.paths.clone.clone());
+    let core = s.arc();
+    assert!(core.request(&s.commit));
+    assert!(matches!(
+        settled(&core).await,
+        CoreUpdateStatus::Ready { .. }
+    ));
+    assert_eq!(
+        s.builder.deps.load(Ordering::SeqCst),
+        1,
+        "npm ci du worktree"
+    );
+    assert_eq!(
+        *s.builder.seen.lock().unwrap(),
+        [(true, false)],
+        "pas de jonction"
+    );
+    assert_eq!(*s.builder.leased.lock().unwrap(), [false], "pas de bail");
 }
 
 #[tokio::test(flavor = "multi_thread")]

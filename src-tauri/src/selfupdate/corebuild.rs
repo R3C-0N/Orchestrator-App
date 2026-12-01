@@ -1029,11 +1029,19 @@ impl CoreUpdater {
     async fn compile_in(&self, wt: &Path, commit: &str) -> Result<BuiltExe, String> {
         let p = &self.paths;
         // `node_modules` : jonction vers celui du clone si les dépendances
-        // sont les mêmes, sinon `npm ci` (comme le pipeline).
+        // sont les mêmes et que le clone est à jour (témoin du dernier
+        // `npm ci`), avec un bail tenu jusqu'à la fin du build (le pipeline
+        // ne relance pas `npm ci` dans le clone pendant ce temps) ; sinon
+        // `npm ci` dans le worktree de build.
         let clone_nm = p.clone.join("node_modules");
         let lock = |d: &Path| std::fs::read(d.join("package-lock.json")).ok();
         let wt_lock = lock(wt);
-        if clone_nm.is_dir() && wt_lock.is_some() && lock(&p.clone) == wt_lock {
+        let lease = if clone_nm.is_dir() && wt_lock.is_some() && lock(&p.clone) == wt_lock {
+            super::pipeline::lease_clone_deps(&p.clone)
+        } else {
+            None
+        };
+        if lease.is_some() {
             super::pipeline::link_dir(&wt.join("node_modules"), &clone_nm).await?;
         } else {
             self.builder

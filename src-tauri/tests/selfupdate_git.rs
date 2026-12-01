@@ -368,8 +368,22 @@ fn list_rel(root: &Path, sub: &str) -> Vec<String> {
 impl Toolchain for FakeToolchain {
     fn install_deps<'a>(&'a self, dir: &'a Path) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            self.installs.lock().unwrap().push(dir.to_path_buf());
+            // Comme `npm ci` : `node_modules` effacé puis réécrit (un témoin
+            // écrit avant disparaîtrait), lockfile caché propre à chaque
+            // installation (un instantané de la garde pris avant elle
+            // verrait les dépendances « modifiées pendant la session »).
+            let n = {
+                let mut v = self.installs.lock().unwrap();
+                v.push(dir.to_path_buf());
+                v.len()
+            };
+            let _ = std::fs::remove_dir_all(dir.join("node_modules"));
             write(dir, "node_modules/marker.txt", "deps");
+            write(
+                dir,
+                "node_modules/.package-lock.json",
+                &format!("{{\"installation\":{n}}}"),
+            );
             Ok(())
         })
     }
@@ -857,6 +871,9 @@ async fn dependency_added_to_base_reinstalls_clone_deps_before_session() {
     assert!(cfg.dir.join("node_modules").join(DEPS_STAMP).is_file());
     assert_eq!(sh(&cfg.dir, &["rev-parse", "main~1"]), base);
 
+    // `old/` effacé par `npm ci` ; installation avant l'instantané de la garde
+    // (sinon le nouveau `.package-lock.json` aurait fait refuser le cycle).
+    assert!(!cfg.dir.join("node_modules/old").exists());
     // Cycle suivant, même `package-lock.json` : pas de nouvelle installation.
     let host = Arc::new(success_host(vec![commit_src(
         vec![("src/b.txt", "b\n")],
@@ -866,6 +883,69 @@ async fn dependency_added_to_base_reinstalls_clone_deps_before_session() {
     let (out, _) = run(&p, "encore").await;
     assert!(matches!(out, ImproveOutcome::Merged { .. }), "{out:?}");
     assert_eq!(tc.installs.lock().unwrap().len(), 1);
+    assert!(clone_deps_fresh(&cfg.dir));
+}
+
+/// Compilation du cœur en arrière-plan reliée au `node_modules` du clone
+/// (bail tenu) : le `npm ci` du clone qu'exigerait un nouveau lockfile est
+/// refusé, avec une raison lisible, sans toucher au `node_modules` ; le cycle
+/// suivant, bail rendu, l'installe.
+#[tokio::test]
+async fn clone_deps_install_refused_while_core_build_uses_them() {
+    use orchestrator_lib::selfupdate::pipeline::{clone_deps_fresh, lease_clone_deps};
+    let root = TempRoot::new("deps-lease");
+    let (cfg, _, _) = ready_clone(&root).await;
+    let tc = Arc::new(FakeToolchain::new());
+    // Premier cycle : `npm ci` du clone, témoin écrit.
+    let host = Arc::new(success_host(vec![commit_src(
+        vec![("src/a.txt", "a\n")],
+        "a",
+    )]));
+    let p = pipeline(&root, cfg.clone(), host, tc.clone());
+    let (out, _) = run(&p, "premier").await;
+    assert!(matches!(out, ImproveOutcome::Merged { .. }), "{out:?}");
+    assert!(clone_deps_fresh(&cfg.dir));
+    let lease = lease_clone_deps(&cfg.dir).expect("bail sur des dépendances à jour");
+    // Nouvelle dépendance sur `main` pendant la compilation.
+    write(&cfg.dir, "package-lock.json", "{\"three\":1}\n");
+    sh(&cfg.dir, &["add", "--", "package-lock.json"]);
+    sh(
+        &cfg.dir,
+        &["commit", "-q", "-m", "three", "--", "package-lock.json"],
+    );
+    std::fs::remove_file(cfg.dir.join("package-lock.json")).unwrap();
+    sh(&cfg.dir, &["checkout", "--", "package-lock.json"]);
+    let main_before = main_of(&cfg);
+    let host = Arc::new(success_host(vec![commit_src(
+        vec![("src/b.txt", "b\n")],
+        "b",
+    )]));
+    let p = pipeline(&root, cfg.clone(), host.clone(), tc.clone());
+    let (out, _) = run(&p, "pendant la compilation").await;
+    match &out {
+        ImproveOutcome::Failed {
+            step: ImproveStep::Preparing,
+            reason,
+        } => assert!(
+            reason.contains("compilation du cœur en cours") && reason.contains("réessayez après"),
+            "{reason}"
+        ),
+        other => panic!("refus attendu : {other:?}"),
+    }
+    assert_eq!(tc.installs.lock().unwrap().len(), 1, "pas de npm ci");
+    assert!(cfg.dir.join("node_modules/marker.txt").is_file());
+    assert!(host.prompts.lock().unwrap().is_empty(), "pas de session");
+    assert_eq!(main_of(&cfg), main_before);
+    // Bail rendu (compilation finie) : le cycle suivant installe.
+    drop(lease);
+    let host = Arc::new(success_host(vec![commit_src(
+        vec![("src/c.txt", "c\n")],
+        "c",
+    )]));
+    let p = pipeline(&root, cfg.clone(), host, tc.clone());
+    let (out, _) = run(&p, "après la compilation").await;
+    assert!(matches!(out, ImproveOutcome::Merged { .. }), "{out:?}");
+    assert_eq!(tc.installs.lock().unwrap().len(), 2);
     assert!(clone_deps_fresh(&cfg.dir));
 }
 
