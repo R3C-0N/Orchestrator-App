@@ -240,7 +240,7 @@ test("grande orbe sans visite en direct : rendu 3D chargé après le démarrage,
 test("grande orbe : dessin continu discret, sans se figer ; silence pendant la frappe", async ({ page }) => {
   // Demande du 2026-12-01 : « l'orbe a tendance à se figer au bout de quelques
   // secondes, il faut repasser la souris dessus pour la relancer ».
-  await page.goto("/?mock=demo&rows=40");
+  await page.goto("/?mock=demo&rows=40&orbMs=100"); // `orbScenario("live")` : 40 visites en 4 s
   const orb = page.getByTestId("orb-slot").getByTestId("mini-orb");
   await expect(orb).toHaveAttribute("data-size", "large");
   await expect(orb.getByTestId("mini-orb-gl")).toHaveAttribute("data-active", "true", { timeout: 15_000 });
@@ -264,6 +264,41 @@ test("grande orbe : dessin continu discret, sans se figer ; silence pendant la f
     await page.waitForTimeout(150);
   }
   expect(await frames()).toBe(c);
+  // Afflux d'événements du flux pendant la frappe : la lueur attend la fin de la frappe.
+  await page.evaluate(() => (window as unknown as { __orch: { mock: { orbScenario: (s: string) => void } } }).__orch.mock.orbScenario("live"));
+  const d = await frames();
+  for (let i = 0; i < 12; i++) {
+    await page.keyboard.type("c");
+    await page.waitForTimeout(150);
+  }
+  expect(await frames()).toBe(d);
+  // Puis elle reprend (réveil reporté à la fin du silence).
+  await expect.poll(frames, { timeout: 5000 }).toBeGreaterThan(d + 10);
+  // Fenêtre qui perd le focus : plus d'image au repos ; reprise au retour du focus.
+  await page.waitForTimeout(6000); // fin du flux et des réveils
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await page.waitForTimeout(1200);
+  const e = await frames();
+  await page.waitForTimeout(2500);
+  expect(await frames()).toBe(e);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect.poll(frames, { timeout: 5000 }).toBeGreaterThan(e + 10);
+});
+
+test("grande orbe : tourne au lancement même si `document.hasFocus()` est faux (WebView2 sans clic)", async ({ page }) => {
+  await page.addInitScript(() => {
+    Document.prototype.hasFocus = () => false;
+  });
+  await page.goto("/?mock=demo&rows=40");
+  const orb = page.getByTestId("orb-slot").getByTestId("mini-orb");
+  await expect(orb.getByTestId("mini-orb-gl")).toHaveAttribute("data-active", "true", { timeout: 15_000 });
+  expect(await page.evaluate(() => document.hasFocus())).toBe(false);
+  const view = orb.locator(".orb");
+  const frames = async () => Number((await view.getAttribute("data-frames")) ?? "0");
+  await page.waitForTimeout(5000);
+  const a = await frames();
+  await page.waitForTimeout(3000);
+  expect((await frames()) - a).toBeGreaterThan(15);
 });
 
 test("motif des requêtes du rendu 3D : développement et build de production", () => {

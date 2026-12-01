@@ -444,7 +444,33 @@ test("latence : message visible < 50 ms après Entrée (1.11)", async ({ page })
 test("latence : frappe peinte < 25 ms en moyenne, < 50 ms au pire, pendant un flux", async ({ page }) => {
   await open(page, 60);
   await startTurn(page);
-  const res = await page.evaluate(async () => {
+  const res = await typingLatency(page);
+  await page.evaluate(() => (window as unknown as W).__orch.mock.stopStream());
+  const avg = res.reduce((a, b) => a + b, 0) / res.length;
+  report("frappe-peinte-ms", { avg: +avg.toFixed(1), max: Math.max(...res) });
+  expect(avg).toBeLessThan(25);
+  expect(Math.max(...res)).toBeLessThan(50);
+});
+
+test("latence : frappe peinte < 25 ms en moyenne, < 50 ms au pire, grande orbe active pendant un afflux de visites", async ({ page }) => {
+  // Décision 29 : la grande orbe de la colonne tourne au repos ; pendant la
+  // frappe, ni rotation ni réveil du flux (40 visites, une toutes les 50 ms).
+  await page.goto("/?mock=demo&rows=40&rate=200&orbMs=50");
+  await page.waitForFunction(() => (window as unknown as W).__orch?.store.status === "Idle");
+  const orb = page.getByTestId("orb-slot").getByTestId("mini-orb");
+  await expect(orb.getByTestId("mini-orb-gl")).toHaveAttribute("data-active", "true", { timeout: 15_000 });
+  await page.locator(PROMPT).focus();
+  await page.evaluate(() => (window as unknown as { __orch: { mock: { orbScenario: (s: string) => void } } }).__orch.mock.orbScenario("live"));
+  const res = await typingLatency(page);
+  const avg = res.reduce((a, b) => a + b, 0) / res.length;
+  report("frappe-peinte-orbe-ms", { avg: +avg.toFixed(1), max: Math.max(...res) });
+  expect(avg).toBeLessThan(25);
+  expect(Math.max(...res)).toBeLessThan(50);
+});
+
+/** 30 frappes simulées dans la saisie : délai (ms) entre l'événement et la peinture suivante. */
+function typingLatency(page: Page): Promise<number[]> {
+  return page.evaluate(async () => {
     const ta = document.querySelector("textarea")!;
     const out: number[] = [];
     for (let i = 0; i < 30; i++) {
@@ -469,9 +495,4 @@ test("latence : frappe peinte < 25 ms en moyenne, < 50 ms au pire, pendant un fl
     }
     return out;
   });
-  await page.evaluate(() => (window as unknown as W).__orch.mock.stopStream());
-  const avg = res.reduce((a, b) => a + b, 0) / res.length;
-  report("frappe-peinte-ms", { avg: +avg.toFixed(1), max: Math.max(...res) });
-  expect(avg).toBeLessThan(25);
-  expect(Math.max(...res)).toBeLessThan(50);
-});
+}

@@ -48,9 +48,11 @@ export interface OrbOptions {
   continuous?: boolean;
   /**
    * Dessin continu discret (avec `continuous`) : hors des réveils, au plus
-   * `fps` images par seconde, aucune pendant `yieldMs` après une frappe, une
-   * molette ou un défilement, ni quand la fenêtre n'a pas le focus ou en
-   * mouvement réduit. Sans cette option, le dessin continu suit l'écran.
+   * `fps` images par seconde ; aucune pendant `yieldMs` après une frappe, une
+   * saisie, une molette ou un clic ailleurs que sur l'orbe (les réveils
+   * attendent aussi la fin de ce silence) ; pas de rotation au repos quand
+   * la fenêtre n'a pas le focus (`blur` / `focus`) ou en mouvement réduit.
+   * Sans cette option, le dessin continu suit l'écran.
    */
   idle?: IdlePace;
 }
@@ -75,8 +77,13 @@ const REF_HEIGHT = 720;
 
 const TRAIL_SAMPLES = 120;
 
-/** Saisies qui suspendent le dessin continu discret (`OrbOptions.idle`). */
-const INPUT_EVENTS = ["keydown", "input", "wheel", "scroll"] as const;
+/**
+ * Saisies qui suspendent le dessin continu discret (`OrbOptions.idle`).
+ * Pas `scroll` : le fil qui reste collé en bas pendant un tour défile tout
+ * seul, et l'orbe ne dessinerait plus rien pendant un tour ; un défilement de
+ * l'utilisateur passe par la molette, une touche ou un clic (barre).
+ */
+const INPUT_EVENTS = ["keydown", "input", "wheel", "pointerdown"] as const;
 const MAX_SPARKS = 160;
 
 /** sRGB 0..1 → linéaire (approximation gamma 2,2, suffisante ici). */
@@ -162,7 +169,11 @@ export class OrbView {
   private idleTimer: ReturnType<typeof setTimeout> | 0 = 0;
   /** Dernière frappe, molette ou défilement (dessin continu discret). */
   private lastInput = -Infinity;
-  /** Images dessinées (crochet de test : `data-frames` de la vue, relu chaque seconde). */
+  /** Fenêtre active (dessin continu discret) : vrai au départ, `blur` / `focus` ensuite. */
+  private focused = true;
+  /** La disposition bougeait encore à la dernière image. */
+  private settling = false;
+  /** Images dessinées (crochet des e2e : `data-frames` de la vue, relu chaque seconde, en mode simulé seulement). */
   private frames = 0;
   private reduced: boolean;
   private forcedReduced: boolean | undefined;
@@ -417,6 +428,7 @@ export class OrbView {
     if (this.idle) {
       for (const t of INPUT_EVENTS) window.addEventListener(t, this.onInput, { capture: true, passive: true });
       window.addEventListener("focus", this.onFocus);
+      window.addEventListener("blur", this.onBlur);
     }
     this.resize();
     this.schedule();
@@ -488,6 +500,7 @@ export class OrbView {
     if (this.idle) {
       for (const t of INPUT_EVENTS) window.removeEventListener(t, this.onInput, { capture: true });
       window.removeEventListener("focus", this.onFocus);
+      window.removeEventListener("blur", this.onBlur);
     }
     this.mq?.removeEventListener("change", this.onMotionPref);
     this.io?.disconnect();
@@ -533,21 +546,45 @@ export class OrbView {
 
   // ---------------------------------------------------------------- boucle
 
+  /**
+   * Réveil (événement du flux, interaction, redimensionnement) : pleine
+   * cadence pendant `wakeMs`. En dessin discret, pendant le silence qui suit
+   * une saisie, le réveil est reporté à la fin de ce silence (la lueur d'une
+   * visite attend la fin de la frappe).
+   */
   private wake = (): void => {
-    this.wakeUntil = performance.now() + this.wakeMs;
-    this.schedule();
+    const now = performance.now();
+    const from = this.idle && this.yielding(now) ? this.lastInput + this.idle.yieldMs : now;
+    this.wakeUntil = Math.max(this.wakeUntil, from + this.wakeMs);
+    if (from > now) this.scheduleContinuous();
+    else this.schedule();
   };
+
+  /** Silence du dessin discret après une saisie (frappe, molette, défilement). */
+  private yielding(now: number): boolean {
+    return !!this.idle && now < this.lastInput + this.idle.yieldMs;
+  }
 
   private onVisibility = (): void => {
     this.docVisible = document.visibilityState !== "hidden";
     this.schedule();
   };
 
-  private onInput = (): void => {
+  private onInput = (e: Event): void => {
+    // Glisser sur l'orbe elle-même : rotation à pleine cadence, pas un silence.
+    if (e.target === this.renderer.domElement) return;
     this.lastInput = performance.now();
   };
 
+  // Focus de la fenêtre : suivi par `blur` / `focus`, en partant de « actif »
+  // (sous WebView2, `document.hasFocus()` peut être faux au lancement tant
+  // qu'aucun clic n'a eu lieu : l'orbe ne tournerait pas).
+  private onBlur = (): void => {
+    this.focused = false;
+  };
+
   private onFocus = (): void => {
+    this.focused = true;
     this.schedule();
   };
 
@@ -589,13 +626,20 @@ export class OrbView {
   /**
    * Image du dessin discret : due (l'horloge continue depuis la précédente,
    * sans remettre `lastFrame`), ou attente recalculée à l'échéance (une
-   * frappe a pu survenir entre-temps).
+   * frappe a pu survenir entre-temps). Réveil ou disposition en mouvement :
+   * seulement le silence après une saisie, puis pleine cadence ; sinon
+   * rotation au repos (`idleDelay` : cadence, focus, mouvement réduit).
    */
   private resumeIdle = (): void => {
     this.idleTimer = 0;
-    if (!this.idle || this.disposed || this.paused || this.raf || !(this.docVisible && this.onScreen)) return;
-    const hasFocus = typeof document.hasFocus === "function" ? document.hasFocus() : true;
-    const d = idleDelay(performance.now(), this.lastFrame, this.lastInput, hasFocus, this.reduced, this.idle);
+    if (!this.idle || this.disposed || this.raf || !(this.docVisible && this.onScreen)) return;
+    const now = performance.now();
+    const urgent = (!this.paused && this.settling) || now < this.wakeUntil;
+    const d = urgent
+      ? Math.max(0, this.lastInput + this.idle.yieldMs - now)
+      : this.paused
+        ? null
+        : idleDelay(now, this.lastFrame, this.lastInput, this.focused, this.reduced, this.idle);
     if (d === null) return;
     if (d > 0) this.idleTimer = setTimeout(this.resumeIdle, d);
     else this.raf = requestAnimationFrame(this.frame);
@@ -653,7 +697,8 @@ export class OrbView {
       };
       this.fpsFrames = 0;
       this.cpuAcc = 0;
-      this.host.dataset.frames = String(this.frames);
+      // Crochet des e2e (mode simulé seulement : `window.__orch`).
+      if ("__orch" in window) this.host.dataset.frames = String(this.frames);
       this.fpsStart = t;
     }
     // En pause, on ne continue que le temps d'une interaction.
@@ -661,8 +706,13 @@ export class OrbView {
     // La disposition qui converge (flux rechargé, grand graphe rejoué) va
     // jusqu'au repos, puis plus rien. Vue continue : rotation lente, à la
     // cadence du dessin discret s'il est demandé (`idle`).
-    if ((!this.paused && settling) || performance.now() < this.wakeUntil) this.schedule();
-    else if (!this.paused && this.opts.continuous) this.scheduleContinuous();
+    // Dessin discret : rien pendant le silence qui suit une saisie, même
+    // réveillé (`resumeIdle` attend sa fin).
+    const now = performance.now();
+    this.settling = settling;
+    const urgent = (!this.paused && settling) || now < this.wakeUntil;
+    if (urgent && !this.yielding(now)) this.schedule();
+    else if (urgent || (!this.paused && this.opts.continuous)) this.scheduleContinuous();
   };
 
   private resize(): void {
