@@ -58,6 +58,31 @@ pub const INITIALIZE_IDLE: Duration = Duration::from_secs(30);
 /// Attente de la réponse à `initialize` : limite globale, même si le CLI
 /// parle sans cesse.
 pub const INITIALIZE_LIMIT: Duration = Duration::from_secs(3 * 60);
+/// Variable qui réactive les outils `Artifact`, `ArtifactComments` et
+/// `ArtifactData` : en entrée `sdk-cli`, le CLI les coupe d'office (raison
+/// interne `sdk_default_off`, essai du 2026-12-01 avec `claude.exe`
+/// 2.1.333). Réglage **non documenté**, à revalider à chaque version du CLI
+/// (décision 12).
+pub const ARTIFACT_ENV: &str = "CLAUDE_CODE_ARTIFACT";
+
+/// Ajoute `CLAUDE_CODE_ARTIFACT=1` aux variables de lancement, sauf pour la
+/// session d'amélioration (liste blanche d'environnement, décision 17), et
+/// sauf si l'utilisateur l'a déjà fixée (`inherited` : valeur de
+/// l'environnement de l'app ou de l'hôte, respectée même à `0`) ou si
+/// `opts.env` la porte déjà.
+pub fn add_artifact_env(opts: &mut LaunchOptions, role: SessionRole, inherited: bool) {
+    if role == SessionRole::Improve
+        || inherited
+        || opts
+            .env
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(ARTIFACT_ENV))
+    {
+        return;
+    }
+    opts.env.push((ARTIFACT_ENV.to_string(), "1".to_string()));
+}
+
 /// Facteur de patience maximal (« Réessayer avec plus de temps » : x2 à
 /// chaque essai) : 8 x 3 min = 24 min au plus.
 pub const MAX_START_PATIENCE: u32 = 8;
@@ -69,6 +94,9 @@ pub const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Attente maximale de la fin de lecture de stderr après la fin du processus
 /// ou un échec de démarrage.
 pub const STDERR_DRAIN: Duration = Duration::from_secs(1);
+/// Journal d'une session dont le démarrage a échoué, gardé après l'échec
+/// pour que le regroupeur livre ses derniers événements.
+const OUTLET_KEEP_AFTER_FAILURE: Duration = Duration::from_secs(1);
 /// Lecture de stdout encore permise après la sortie du processus, avant de
 /// terminer le Job (les dernières lignes écrites juste avant la sortie).
 pub const EXIT_FLUSH: Duration = Duration::from_millis(500);
@@ -905,6 +933,10 @@ impl Session {
             return Err(CoreError::BadCwd(display_path(cwd)));
         }
         validate_launch_options(&opts).map_err(CoreError::InvalidArgument)?;
+        // Point unique de lancement (app et hôte, nouvelle session ou
+        // reprise) : outils Artifact réactivés, sauf session d'amélioration.
+        let mut opts = opts;
+        add_artifact_env(&mut opts, role, std::env::var_os(ARTIFACT_ENV).is_some());
         let args = build_args(&opts);
         let mut spawned = spawn_claude_env(exe, cwd, &args, &opts.env, opts.env_allow.as_deref())
             .map_err(|e| {
@@ -1106,6 +1138,15 @@ impl Session {
                     InitFailure::GaveUp(why) => format!("{INIT_TIMEOUT_PREFIX} : {why}{detail}"),
                 };
                 tracing::error!(session = %session.key.0, lines, "échec du démarrage : {msg}");
+                // Le regroupeur ne tient le journal que par une référence
+                // faible : sans session, les derniers événements (`exited`,
+                // `exit_nonzero`), encore dans sa fenêtre de 16 ms, seraient
+                // perdus. Journal gardé un moment, le temps de les livrer.
+                let keep = session.outlet().clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(OUTLET_KEEP_AFTER_FAILURE).await;
+                    drop(keep);
+                });
                 Err(CoreError::SpawnFailed(msg))
             }
         }

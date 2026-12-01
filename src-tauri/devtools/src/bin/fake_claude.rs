@@ -16,6 +16,7 @@
 //! | `--fake-mode slow-hooks` | à `initialize` : `system/hook_started` `SessionStart:startup`, un `hook_progress` toutes les `--fake-hook-gap-ms` pendant `--fake-init-delay-ms`, `hook_response`, puis la réponse (démarrage lent mais vivant) |
 //! | `--fake-mode hook-hang` | à `initialize` : `hook_started` `SessionStart:resume`, puis plus rien (hook bloqué ; lit stdin jusqu'à la fin) |
 //! | `--fake-mode chatty` | à `initialize` : `hook_started`, puis un `hook_progress` toutes les `--fake-hook-gap-ms`, sans fin et sans réponse |
+//! | `--fake-report-env` | au démarrage, écrit sur stderr `FAKE_ENV CLAUDE_CODE_ARTIFACT=<valeur>` (ou `FAKE_ENV CLAUDE_CODE_ARTIFACT absent`) |
 //! | `--fake-hook-gap-ms N` | écart entre deux lignes des modes ci-dessus (défaut 500) |
 //! | `--fake-init-delay-ms N` | durée des hooks de `slow-hooks` (défaut 3000) |
 //! | `--fake-exit-code N` | code de sortie des modes qui meurent (défaut 1) |
@@ -70,6 +71,8 @@ struct Opts {
     remote_message: Option<String>,
     /// J19 : `--fake-mcp`.
     mcp: bool,
+    /// `--fake-report-env`.
+    report_env: bool,
     /// `--fake-hook-gap-ms`.
     hook_gap_ms: u64,
     /// `--fake-init-delay-ms`.
@@ -94,6 +97,7 @@ fn parse_opts() -> Opts {
         rc: "ok".into(),
         remote_message: None,
         mcp: false,
+        report_env: false,
         hook_gap_ms: 500,
         init_delay_ms: 3000,
     };
@@ -133,6 +137,7 @@ fn parse_opts() -> Opts {
             }
             "--fake-rc-unavailable" => o.rc = "unavailable".into(),
             "--fake-mcp" => o.mcp = true,
+            "--fake-report-env" => o.report_env = true,
             "--fake-hook-gap-ms" => {
                 o.hook_gap_ms = val().parse().unwrap_or(500);
                 i += 1;
@@ -729,6 +734,12 @@ fn main() {
         }
         "orphan-stdout" => spawn_grandchild(),
         _ => {}
+    }
+    if o.report_env {
+        match std::env::var("CLAUDE_CODE_ARTIFACT") {
+            Ok(v) => err_line(&format!("FAKE_ENV CLAUDE_CODE_ARTIFACT={v}")),
+            Err(_) => err_line("FAKE_ENV CLAUDE_CODE_ARTIFACT absent"),
+        }
     }
     for i in 0..o.stderr_lines {
         err_line(&format!(

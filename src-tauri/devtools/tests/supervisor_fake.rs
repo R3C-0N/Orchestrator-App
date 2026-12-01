@@ -15,7 +15,9 @@ use orchestrator_lib::api::types::{
     BridgeState, CoreError, RemoteControlRequest, SessionKey, SessionRole,
 };
 use orchestrator_lib::process::spawn::LaunchOptions;
-use orchestrator_lib::process::supervisor::{Session, SessionConfig, TurnWait};
+use orchestrator_lib::process::supervisor::{
+    add_artifact_env, Attachment, Session, SessionConfig, TurnWait,
+};
 use orchestrator_lib::selfupdate::TurnEnd;
 use orchestrator_lib::state::batcher::Sink;
 
@@ -337,6 +339,84 @@ async fn endless_chatter_hits_global_limit() {
         .await;
     assert!(!alive(ev.starting_pid()), "faux CLI tué");
     assert!(ev.notices("exit_nonzero").is_empty());
+}
+
+/// `CLAUDE_CODE_ARTIFACT=1` (outils Artifact) : reçu par une session
+/// principale, pas par la session d'amélioration (liste blanche).
+#[tokio::test]
+async fn artifact_env_for_main_sessions_only() {
+    let seen = |ev: &Events| {
+        ev.bodies().into_iter().find_map(|b| match b {
+            EventBody::Stderr { line } if line.starts_with("FAKE_ENV ") => Some(line),
+            _ => None,
+        })
+    };
+    // Session principale : `1`, sauf valeur déjà fixée par l'utilisateur.
+    let (s, ev) = start_ok(&["--fake-report-env"], fast()).await;
+    ev.wait_for(
+        "FAKE_ENV",
+        Duration::from_secs(5),
+        |b| matches!(b, EventBody::Stderr { line } if line.starts_with("FAKE_ENV ")),
+    )
+    .await;
+    let expected = match std::env::var("CLAUDE_CODE_ARTIFACT") {
+        Ok(v) => format!("FAKE_ENV CLAUDE_CODE_ARTIFACT={v}"),
+        Err(_) => "FAKE_ENV CLAUDE_CODE_ARTIFACT=1".to_string(),
+    };
+    assert_eq!(seen(&ev).as_deref(), Some(expected.as_str()));
+    let _ = s.stop().await;
+
+    // Session d'amélioration : rien d'ajouté (liste blanche sans la variable).
+    let ev = Events::default();
+    let s = Session::start_role(
+        SessionKey("fake-improve".into()),
+        &fake_exe(),
+        &std::env::temp_dir(),
+        LaunchOptions {
+            extra_args: vec!["--fake-report-env".into()],
+            env_allow: Some(vec!["PATH".into(), "SystemRoot".into(), "TEMP".into()]),
+            ..LaunchOptions::default()
+        },
+        SessionRole::Improve,
+        Some(Attachment {
+            sink: ev.sink(),
+            page_gen: 0,
+        }),
+        fast(),
+    )
+    .await
+    .expect("démarrage de la session d'amélioration");
+    ev.wait_for(
+        "FAKE_ENV",
+        Duration::from_secs(5),
+        |b| matches!(b, EventBody::Stderr { line } if line.starts_with("FAKE_ENV ")),
+    )
+    .await;
+    assert_eq!(
+        seen(&ev).as_deref(),
+        Some("FAKE_ENV CLAUDE_CODE_ARTIFACT absent")
+    );
+    let _ = s.stop().await;
+}
+
+/// Valeur déjà fixée (environnement ou `opts.env`) : respectée.
+#[test]
+fn artifact_env_respects_existing_value() {
+    let mut o = LaunchOptions::default();
+    add_artifact_env(&mut o, SessionRole::Main, false);
+    assert_eq!(o.env, vec![("CLAUDE_CODE_ARTIFACT".into(), "1".into())]);
+    let mut o = LaunchOptions::default();
+    add_artifact_env(&mut o, SessionRole::Main, true);
+    assert!(o.env.is_empty(), "valeur de l'utilisateur (même 0) gardée");
+    let mut o = LaunchOptions {
+        env: vec![("claude_code_artifact".into(), "0".into())],
+        ..LaunchOptions::default()
+    };
+    add_artifact_env(&mut o, SessionRole::Main, false);
+    assert_eq!(o.env.len(), 1);
+    let mut o = LaunchOptions::default();
+    add_artifact_env(&mut o, SessionRole::Improve, false);
+    assert!(o.env.is_empty(), "session d'amélioration : rien");
 }
 
 /// « Réessayer avec plus de temps » : la patience multiplie les deux délais.
