@@ -37,6 +37,11 @@
     "allow-open-url",
     "allow-form-answer",
     "allow-form-resend",
-    "allow-open-path"
+    "allow-open-path",
+    "allow-session-footprint",
+    "allow-archive-subagents",
+    "allow-restore-archive",
+    "allow-clear-archives",
+    "allow-archived-threads"
   ]
 }

@@ -2,6 +2,7 @@
 //! `CoreEvent` normalisés à l'interface Svelte.
 
 pub mod api;
+pub mod archive;
 pub mod build_info;
 pub mod colors;
 pub mod errors;
@@ -14,6 +15,7 @@ pub mod sessions;
 pub mod state;
 pub mod ui;
 
+use api::archive as archive_cmd;
 use api::commands::{self, AppState};
 use api::files;
 use api::self_update;
@@ -74,6 +76,9 @@ pub fn run() {
         .setup(|app| {
             // Clone de l'app en tâche de fond, cycle d'amélioration géré.
             self_update::setup(app.handle());
+            // J21 : archivage des fils d'agents interrompu (arrêt brutal) :
+            // terminé ou annulé proprement (`archive::manifest`).
+            tauri::async_runtime::spawn_blocking(archive::recover_system);
             // J17 : sessions principales dans l'hôte de sessions (lancé au
             // besoin), sinon dans l'app. Borné : au-delà, sessions dans
             // l'app, pour ne jamais bloquer les commandes.
@@ -118,6 +123,11 @@ pub fn run() {
             commands::remote_control,
             commands::open_url,
             files::open_path,
+            archive_cmd::session_footprint,
+            archive_cmd::archive_subagents,
+            archive_cmd::restore_archive,
+            archive_cmd::clear_archives,
+            archive_cmd::archived_threads,
             commands::answer_question,
             commands::form_answer,
             commands::form_resend,

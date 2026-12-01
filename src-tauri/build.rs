@@ -58,6 +58,12 @@ const COMMANDS: &[&str] = &[
     "form_resend",
     // J20 : fiche d'un fichier de l'orbe (éditeur associé ou Explorateur).
     "open_path",
+    // J21 : archivage des fils des anciens sous-agents (décision 30).
+    "session_footprint",
+    "archive_subagents",
+    "restore_archive",
+    "clear_archives",
+    "archived_threads",
 ];
 
 /// Fichiers du contrat, relatifs à la racine du dépôt. Un dossier compte pour
