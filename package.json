@@ -15,6 +15,7 @@
     "bindings": "cd src-tauri && cargo test --lib export_bindings",
     "dev:mock": "vite --open /?mock=long",
     "demo:graph": "vite --port 1431 --open /graph-demo.html",
+    "export:orb": "node tools/export-orb/export.mjs",
     "test": "vitest run --root . --dir e2e/unit",
     "e2e": "playwright test -c e2e/playwright.config.ts"
   },
