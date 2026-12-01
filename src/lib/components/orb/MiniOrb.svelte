@@ -31,7 +31,7 @@
   import type { GraphFeed } from "../../graph/feed";
   import type { RecordedFeed } from "../../graph/record";
   import { ORB_LABELS_MIN } from "../../state/orb";
-  import { afterStartup, loadOrb, whenQuiet, type OrbModule } from "./lazy";
+  import { afterStartup, loadOrb, loadedOrb, whenQuiet, type OrbModule } from "./lazy";
 
   let {
     feed,
@@ -49,14 +49,15 @@
   } = $props();
 
   const large = $derived(diameter !== null);
-  /** Libellés au survol : seulement assez grande (lu au montage du moteur, d'où le `{#key}`). */
+  /** Libellés au survol : seulement assez grande (changés à chaud, sans recréer le moteur). */
   const labels = $derived(diameter !== null && diameter >= ORB_LABELS_MIN);
 
   /** Nombre de nœuds connus. */
   let nodes = $state(0);
   /** Une visite en direct (non rejouée) a été reçue : le rendu 3D peut être chargé. */
   let live = $state(false);
-  let mod: OrbModule | null = $state.raw(null);
+  // Déjà chargé (orbe remontée : petite ↔ grande, vue détaillée) : tout de suite, sans réattendre le calme.
+  let mod: OrbModule | null = $state.raw(loadedOrb());
   let failed = $state(false);
   /** Le moteur a été monté une fois : il le reste (pas de nouveau contexte WebGL à chaque onglet). */
   let mounted = $state(false);
@@ -166,18 +167,16 @@
   <span class="sphere" aria-hidden="true">
     {#if mod && mounted && !failed}
       <span class="gl" class:off={!active3d} data-testid="mini-orb-gl" data-active={active3d}>
-        {#key labels}
-          <mod.default
-            feed={active3d ? feed : null}
-            size="mini"
-            paused={paused || !active3d}
-            labels={labels}
-            interactive={large}
-            zoom={false}
-            label="Orbe des fichiers vus"
-            onerror={() => (failed = true)}
-          />
-        {/key}
+        <mod.default
+          feed={active3d ? feed : null}
+          size="mini"
+          paused={paused || !active3d}
+          {labels}
+          interactive={large}
+          zoom={false}
+          label="Orbe des fichiers vus"
+          onerror={() => (failed = true)}
+        />
       </span>
     {/if}
   </span>

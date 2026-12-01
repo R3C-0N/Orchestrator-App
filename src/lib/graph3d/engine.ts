@@ -349,7 +349,9 @@ export class OrbView {
       this.controls.addEventListener("start", this.wake);
       this.controls.addEventListener("change", this.wake);
     }
-    if (this.opts.labels) {
+    // Calques des libellés : aussi créés pour une vue interactive sans
+    // libellés, pour les activer à chaud (`setLabels`) sans recréer le moteur.
+    if (this.opts.labels || this.opts.interactive) {
       this.labelLayer = document.createElement("div");
       this.labelLayer.className = "orb-labels";
       Object.assign(this.labelLayer.style, { position: "absolute", inset: "0", pointerEvents: "none", overflow: "hidden" });
@@ -370,8 +372,9 @@ export class OrbView {
         transform: "translate(12px, -50%)",
       });
       host.appendChild(this.tooltip);
+      if (!this.opts.labels) this.labelLayer.style.display = "none";
     }
-    if (this.opts.labels || this.opts.onNodeClick) {
+    if (this.opts.labels || this.opts.interactive || this.opts.onNodeClick) {
       canvas.addEventListener("pointermove", this.onPointerMove);
       canvas.addEventListener("pointerleave", this.onPointerLeave);
       canvas.addEventListener("pointerdown", this.onPointerDown);
@@ -438,6 +441,19 @@ export class OrbView {
     return this._stats;
   }
 
+  /**
+   * Libellés au survol et fichiers des agents, à chaud (vue créée avec
+   * `labels` ou `interactive`) : l'orbe de la colonne qui passe le seuil de
+   * taille ne recrée pas son moteur.
+   */
+  setLabels(on: boolean): void {
+    if (!this.labelLayer || this.opts.labels === on) return;
+    this.opts.labels = on;
+    this.labelLayer.style.display = on ? "" : "none";
+    if (!on && this.tooltip) this.tooltip.style.display = "none";
+    this.wake();
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -459,6 +475,9 @@ export class OrbView {
     this.bgTexture.dispose();
     this.composer.dispose();
     this.renderer.dispose();
+    // Contexte WebGL rendu tout de suite (le navigateur en limite le nombre ;
+    // l'orbe de la colonne en recrée un à chaque changement de forme).
+    this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
     this.tooltip?.remove();
     this.labelLayer?.remove();
@@ -1000,6 +1019,10 @@ export class OrbView {
 
   private updateHover(): void {
     if (!this.tooltip) return;
+    if (!this.opts.labels) {
+      this.tooltip.style.display = "none";
+      return;
+    }
     this.hovered = this.pointer ? this.pick(this.pointer.x, this.pointer.y) : null;
     const s = this.hovered ? this.state.nodes.get(this.hovered) : null;
     if (!s) {

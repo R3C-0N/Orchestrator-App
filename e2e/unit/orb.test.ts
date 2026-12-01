@@ -164,13 +164,13 @@ describe("portée de l'onglet « Orbe »", () => {
 
 describe("orbe de la colonne : taille", () => {
   it("plus grand cercle qui tient, marge déduite, pair, borné", () => {
-    expect(orbFit(430, 300)).toBe(272); // 300 - 2 × 14
-    expect(orbFit(301, 900)).toBe(272); // 301 - 28 = 273 → pair
+    expect(orbFit(430, 300)).toBe(252); // 300 - 2 × 24
+    expect(orbFit(321, 900)).toBe(272); // 321 - 48 = 273 → pair
     expect(orbFit(1200, 1200)).toBe(420);
   });
   it("trop petit, ou mesure absurde : petite orbe (null)", () => {
-    expect(orbFit(430, 123)).toBeNull(); // 95 < 96
-    expect(orbFit(430, 124)).toBe(96);
+    expect(orbFit(430, 143)).toBeNull(); // 95 < 96
+    expect(orbFit(430, 144)).toBe(96);
     expect(orbFit(0, 0)).toBeNull();
     expect(orbFit(Number.NaN, 400)).toBeNull();
   });

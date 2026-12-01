@@ -25,7 +25,7 @@
     bloom?: number;
     paused?: boolean;
     label?: string;
-    /** Libellés au survol (défaut du moteur : vrai en `full`). Lu au montage. */
+    /** Libellés au survol (défaut du moteur : vrai en `full`) ; changeable à chaud si la vue est `interactive`. */
     labels?: boolean;
     /** Rotation à la souris (défaut du moteur : vrai en `full`). Lu au montage. */
     interactive?: boolean;
@@ -60,6 +60,9 @@
   });
   $effect(() => {
     view?.setBloom(bloom);
+  });
+  $effect(() => {
+    if (labels !== undefined) view?.setLabels(labels);
   });
   $effect(() => {
     view?.setPaused(paused);

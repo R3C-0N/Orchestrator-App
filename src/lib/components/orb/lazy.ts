@@ -16,6 +16,8 @@
 export type OrbModule = typeof import("../../graph3d/Orb.svelte");
 
 let p: Promise<OrbModule> | null = null;
+/** Module déjà chargé (synchrone) : une orbe remontée l'affiche tout de suite. */
+let loaded: OrbModule | null = null;
 let startupAt: number | null = null;
 let requestedAt: number | null = null;
 let resolveStartup: () => void = () => {};
@@ -26,12 +28,18 @@ export function loadOrb(): Promise<OrbModule> {
     requestedAt ??= performance.now();
     const q = import("../../graph3d/Orb.svelte");
     p = q;
+    q.then((m) => (loaded = m)).catch(() => {});
     // Échec (serveur de développement arrêté, par exemple) : un nouvel essai reste possible.
     q.catch(() => {
       if (p === q) p = null;
     });
   }
   return p;
+}
+
+/** Rendu 3D déjà chargé, ou `null` (sans attendre). */
+export function loadedOrb(): OrbModule | null {
+  return loaded;
 }
 
 /** Démarrage de l'app terminé (après `ui_ready`). Idempotent. */

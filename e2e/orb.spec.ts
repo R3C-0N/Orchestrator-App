@@ -31,6 +31,8 @@ async function select(page: Page, path: string): Promise<boolean> {
 
 async function ready(page: Page) {
   await page.goto(URL);
+  // Crochet de test posé au montage : l'attendre (l'orbe peut être visible avant).
+  await page.waitForFunction(() => typeof (window as unknown as { __orch?: { orb?: unknown } }).__orch?.orb === "function");
   await expect(page.getByTestId("mini-orb")).toBeVisible();
   await expect.poll(async () => (await hook(page)).paths).toContain("src/App.svelte");
 }
@@ -49,8 +51,8 @@ test("grande orbe : la place libre sous les groupes, suit la fenêtre ; petite o
     return { s, o, g, f };
   };
   let { s, o, g, f } = await fits();
-  // Le plus grand cercle qui tient (marge de 14 px), borné à 420.
-  const want = Math.floor(Math.min(Math.min(s.width, s.height) - 28, 420) / 2) * 2;
+  // Le plus grand cercle qui tient (marge de 24 px), borné à 420.
+  const want = Math.floor(Math.min(Math.min(s.width, s.height) - 48, 420) / 2) * 2;
   expect(Math.abs(o.width - want)).toBeLessThanOrEqual(1);
   expect(o.width).toBe(o.height);
   // Entre les groupes et le pied, centrée ; le résumé reste au pied, seul.
@@ -65,7 +67,7 @@ test("grande orbe : la place libre sous les groupes, suit la fenêtre ; petite o
   await page.setViewportSize({ width: 1100, height: 600 });
   await expect.poll(async () => (await orb.boundingBox())!.width).toBeLessThan(before);
   ({ s, o } = await fits());
-  expect(Math.abs(o.width - Math.floor(Math.min(Math.min(s.width, s.height) - 28, 420) / 2) * 2)).toBeLessThanOrEqual(1);
+  expect(Math.abs(o.width - Math.floor(Math.min(Math.min(s.width, s.height) - 48, 420) / 2) * 2)).toBeLessThanOrEqual(1);
 
   // Plus de place : petite orbe au pied, sur la ligne du résumé.
   await page.setViewportSize({ width: 1100, height: 330 });
@@ -94,6 +96,22 @@ test("grande orbe : glisser la fait tourner sans ouvrir l'onglet ; un clic l'ouv
   expect((await hook(page)).open).toBe(false);
   await orb.click();
   await expect(page.getByTestId("orb-tab")).toBeVisible();
+});
+
+test("grande orbe au clavier : Tab jusqu'à elle, Entrée ouvre l'onglet « Orbe »", async ({ page }) => {
+  await ready(page);
+  const orb = page.getByTestId("orb-slot").getByTestId("mini-orb");
+  await expect(orb).toHaveAttribute("data-size", "large");
+  const focused = () => orb.evaluate((el) => el === document.activeElement);
+  let reached = false;
+  for (let i = 0; i < 60 && !reached; i++) {
+    await page.keyboard.press("Tab");
+    reached = await focused();
+  }
+  expect(reached).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("orb-tab")).toBeVisible();
+  expect((await hook(page)).active).toBe(true);
 });
 
 test("clic → onglet « Orbe » ; fiche d'un fichier ; Échap ; un seul onglet ; fermeture", async ({ page }) => {

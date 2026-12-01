@@ -294,7 +294,7 @@
     </div>
   {/if}
   {/if}
-  <div class="foot">
+  <div class="foot" class:with-orb={!!orb}>
     {#if orb && (current || orbDiameter === null)}
       <MiniOrb feed={orb.feed} busy={orb.busy || anyLive} paused={orb.paused} onopen={orb.onopen} />
     {/if}
@@ -337,13 +337,21 @@
   .agents:has(.orb-slot) .groups {
     flex: 0 1 auto;
   }
+  /* Pas d'`overflow: hidden` : le halo (flou de 30 px) et l'anneau de focus
+     débordent dans la marge (`ORB_FIT_PAD`) sans être coupés en rectangle. */
   .orb-slot {
     flex: 1 1 0;
     min-height: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    overflow: hidden;
+  }
+  /* Hauteur du pied réservée pour la petite orbe (56 px + marges) : passer
+     de la grande à la petite ne change pas la place mesurée (ni boucle de
+     ResizeObserver, ni oscillation). */
+  .foot.with-orb {
+    min-height: 72px;
+    box-sizing: border-box;
   }
   .group {
     display: flex;

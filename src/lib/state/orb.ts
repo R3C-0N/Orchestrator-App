@@ -108,8 +108,8 @@ export const ORB_FIT_MIN = 96;
 export const ORB_FIT_MAX = 420;
 /** Diamètre à partir duquel les libellés au survol sont permis. */
 export const ORB_LABELS_MIN = 240;
-/** Marge autour de l'orbe dans son emplacement (halo CSS compris). */
-export const ORB_FIT_PAD = 14;
+/** Marge autour de l'orbe dans son emplacement : halo CSS (flou de 30 px) et anneau de focus. */
+export const ORB_FIT_PAD = 24;
 
 /**
  * Orbe de la colonne (décision 29) : diamètre du plus grand cercle qui tient
