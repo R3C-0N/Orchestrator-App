@@ -40,6 +40,7 @@ use crate::process::reader::{LineReader, RawLine, MAX_LINE_BYTES};
 use crate::process::spawn::{
     build_args, spawn_claude_env, validate_launch_options, Job, LaunchOptions,
 };
+use crate::process::startwatch::{StartVerdict, StartWatch, INIT_TIMEOUT_PREFIX};
 use crate::process::writer;
 use crate::protocol::control::{
     InControlRequest, InControlRequestBody, OutControlRequest, RemoteControlResponse,
@@ -50,7 +51,16 @@ use crate::sessions::forms_store::{self, FormsStore};
 use crate::state::batcher::{run_batcher, Sink};
 use crate::state::reducer::{bridge_state_of, Action, Reducer, CAP_UNANSWERED};
 
-pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Attente de la réponse à `initialize` : silence maximal de `claude.exe`
+/// (aucune ligne sur stdout ni stderr), doublé tant qu'un hook est en cours
+/// (`process::startwatch`). Chaque ligne le réarme.
+pub const INITIALIZE_IDLE: Duration = Duration::from_secs(30);
+/// Attente de la réponse à `initialize` : limite globale, même si le CLI
+/// parle sans cesse.
+pub const INITIALIZE_LIMIT: Duration = Duration::from_secs(3 * 60);
+/// Facteur de patience maximal (« Réessayer avec plus de temps » : x2 à
+/// chaque essai) : 8 x 3 min = 24 min au plus.
+pub const MAX_START_PATIENCE: u32 = 8;
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// J18 : délai de la réponse à `remote_control` (enregistrement réseau
 /// auprès de claude.ai, plus long qu'une requête locale).
@@ -76,6 +86,15 @@ const STDERR_KEEP: usize = 200;
 const EXIT_STDERR_TAIL: usize = 20;
 
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
+type ControlRx = oneshot::Receiver<Result<Value, String>>;
+
+/// Échec de l'attente d'`initialize`.
+enum InitFailure {
+    /// Mort du CLI, refus, écriture impossible.
+    Core(CoreError),
+    /// Délai adaptatif dépassé : ce qui était en cours.
+    GaveUp(String),
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -88,7 +107,10 @@ pub fn now_ms() -> u64 {
 /// les raccourcissent.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    pub initialize_timeout: Duration,
+    /// [`INITIALIZE_IDLE`].
+    pub initialize_idle: Duration,
+    /// [`INITIALIZE_LIMIT`].
+    pub initialize_limit: Duration,
     pub control_timeout: Duration,
     pub interrupt_result_timeout: Duration,
     pub stop_grace: Duration,
@@ -115,12 +137,22 @@ impl SessionConfig {
             ..SessionConfig::default()
         }
     }
+
+    /// Attente d'`initialize` multipliée par `patience` (1 à
+    /// [`MAX_START_PATIENCE`] ; « Réessayer avec plus de temps »).
+    pub fn with_patience(mut self, patience: u32) -> Self {
+        let p = patience.clamp(1, MAX_START_PATIENCE);
+        self.initialize_idle *= p;
+        self.initialize_limit *= p;
+        self
+    }
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         SessionConfig {
-            initialize_timeout: INITIALIZE_TIMEOUT,
+            initialize_idle: INITIALIZE_IDLE,
+            initialize_limit: INITIALIZE_LIMIT,
             control_timeout: CONTROL_TIMEOUT,
             remote_control_timeout: REMOTE_CONTROL_TIMEOUT,
             interrupt_result_timeout: INTERRUPT_RESULT_TIMEOUT,
@@ -420,6 +452,8 @@ pub struct Session {
     next_id: AtomicU64,
     /// J19 : écriture des formulaires sur disque.
     forms_store: Option<Arc<FormsStore>>,
+    /// Activité du CLI pendant l'attente d'`initialize`.
+    start_watch: Arc<Mutex<StartWatch>>,
 }
 
 /// Ce que la tâche de supervision partage avec la session.
@@ -443,6 +477,8 @@ struct Supervision {
     forms_store: Option<Arc<FormsStore>>,
     form_away_after: Duration,
     form_tick: Duration,
+    /// Activité du CLI pendant l'attente d'`initialize`.
+    start_watch: Arc<Mutex<StartWatch>>,
 }
 
 impl Supervision {
@@ -619,6 +655,9 @@ impl Supervision {
 
     fn on_line(&self, raw: RawLine, limiter: &mut NoticeLimiter) {
         let t = now_ms();
+        let now = Instant::now();
+        // Toute ligne, même vide, illisible ou trop longue : le CLI vit.
+        self.start_watch.lock().unwrap().output(now);
         match raw {
             RawLine::Line(text) => {
                 let line = text.trim();
@@ -635,6 +674,9 @@ impl Supervision {
                         }
                         // J18 : `bridge_state` d'un état inconnu : gardé tel
                         // quel par le réducteur, noté ici.
+                        if let Inbound::System(SystemMessage::Hook(h)) = &msg {
+                            self.start_watch.lock().unwrap().hook(h, now);
+                        }
                         if let Inbound::System(SystemMessage::BridgeState(b)) = &msg {
                             let st = b.state.as_deref().unwrap_or("?");
                             if bridge_state_of(st).is_none() {
@@ -714,6 +756,7 @@ fn spawn_stderr_reader(
     em: Emitter,
     raw: Option<Arc<RawLog>>,
     key: SessionKey,
+    start_watch: Arc<Mutex<StartWatch>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut r = LineReader::new(stderr);
@@ -725,6 +768,7 @@ fn spawn_stderr_reader(
                     break;
                 }
                 Ok(Some(raw_line)) => {
+                    start_watch.lock().unwrap().output(Instant::now());
                     let line = match raw_line {
                         RawLine::Line(l) => l.trim_end().to_string(),
                         RawLine::TooLong { len, head } => {
@@ -786,7 +830,9 @@ fn watch_writer(
 }
 
 impl Session {
-    /// Lance `claude.exe`, envoie `initialize` et attend sa réponse (20 s).
+    /// Lance `claude.exe`, envoie `initialize` et attend sa réponse (délai
+    /// adaptatif : [`INITIALIZE_IDLE`] de silence, [`INITIALIZE_LIMIT`] en
+    /// tout).
     pub async fn start(
         key: SessionKey,
         exe: &Path,
@@ -897,12 +943,14 @@ impl Session {
         let stderr = spawned.child.stderr.take().expect("stderr piped");
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let start_watch = Arc::new(Mutex::new(StartWatch::default()));
         let stderr_task = Some(spawn_stderr_reader(
             stderr,
             stderr_tail.clone(),
             emitter.clone(),
             raw.clone(),
             key.clone(),
+            start_watch.clone(),
         ));
 
         let reducer = Arc::new(Mutex::new(Reducer::new()));
@@ -963,6 +1011,7 @@ impl Session {
             forms_store: forms_store.clone(),
             form_away_after: config.form_away_after,
             form_tick: config.form_tick,
+            start_watch: start_watch.clone(),
         };
         tokio::spawn(sup.run(spawned.child, stdout));
 
@@ -988,6 +1037,7 @@ impl Session {
             raw,
             next_id: AtomicU64::new(1),
             forms_store,
+            start_watch,
         });
 
         // initialize (spec 4.7bis) : la réponse produit `ready`. J19 : il
@@ -1007,12 +1057,28 @@ impl Session {
                 mcp::initialize_extra()
             }
         };
-        let timeout = session.config.initialize_timeout;
-        match session
-            .control_with_id(&init_id, "initialize", init_extra, timeout)
-            .await
+        let sent_at = Instant::now();
+        let res = match session
+            .send_control(&init_id, OutControlRequest::raw("initialize", init_extra))
         {
-            Ok(_) => Ok(session),
+            Ok(rx) => session.wait_initialize(&init_id, rx, sent_at).await,
+            Err(e) => Err(InitFailure::Core(e)),
+        };
+        let lines = {
+            let mut w = session.start_watch.lock().unwrap();
+            w.finish();
+            w.lines()
+        };
+        match res {
+            Ok(_) => {
+                tracing::info!(
+                    session = %session.key.0,
+                    took_ms = sent_at.elapsed().as_millis() as u64,
+                    lines,
+                    "réponse à initialize"
+                );
+                Ok(session)
+            }
             Err(e) => {
                 // Arrêt voulu par l'app : pas d'alerte « code non nul » en plus
                 // de l'erreur rendue ici, sauf si le processus était déjà mort.
@@ -1035,10 +1101,12 @@ impl Session {
                     let skip = tail.len().saturating_sub(EXIT_STDERR_TAIL);
                     format!(" ; stderr : {}", tail[skip..].join(" | "))
                 };
-                tracing::error!(session = %session.key.0, "échec du démarrage : {e}{detail}");
-                Err(CoreError::SpawnFailed(format!(
-                    "pas de réponse à initialize ({e}){detail}"
-                )))
+                let msg = match e {
+                    InitFailure::Core(e) => format!("pas de réponse à initialize ({e}){detail}"),
+                    InitFailure::GaveUp(why) => format!("{INIT_TIMEOUT_PREFIX} : {why}{detail}"),
+                };
+                tracing::error!(session = %session.key.0, lines, "échec du démarrage : {msg}");
+                Err(CoreError::SpawnFailed(msg))
             }
         }
     }
@@ -1251,14 +1319,13 @@ impl Session {
         .await
     }
 
-    /// Requête de contrôle typée ; `subtype` ne sert qu'aux messages.
-    async fn control_typed(
+    /// Écrit une requête de contrôle et inscrit son attente : la réponse
+    /// arrive sur le récepteur rendu (lecteur de stdout).
+    fn send_control(
         &self,
         request_id: &str,
-        subtype: &str,
         request: OutControlRequest,
-        timeout: Duration,
-    ) -> Result<Value, CoreError> {
+    ) -> Result<ControlRx, CoreError> {
         if !self.is_running() {
             return Err(CoreError::NotRunning);
         }
@@ -1271,6 +1338,53 @@ impl Session {
             self.pending.lock().unwrap().remove(request_id);
             return Err(e);
         }
+        Ok(rx)
+    }
+
+    /// Attente de la réponse à `initialize`, délai adaptatif
+    /// (`process::startwatch`) : réexaminé à chaque échéance, il recule tant
+    /// que le CLI écrit. Le lecteur de stdout continue pendant ce temps
+    /// (`mcp_message` servis, J19).
+    async fn wait_initialize(
+        &self,
+        request_id: &str,
+        mut rx: ControlRx,
+        sent_at: Instant,
+    ) -> Result<Value, InitFailure> {
+        let (idle, limit) = (self.config.initialize_idle, self.config.initialize_limit);
+        loop {
+            let verdict =
+                self.start_watch
+                    .lock()
+                    .unwrap()
+                    .verdict(sent_at, Instant::now(), idle, limit);
+            let deadline = match verdict {
+                StartVerdict::Wait(at) => at,
+                StartVerdict::GiveUp(why) => {
+                    self.pending.lock().unwrap().remove(request_id);
+                    return Err(InitFailure::GaveUp(why));
+                }
+            };
+            tokio::select! {
+                r = &mut rx => return match r {
+                    Ok(Ok(v)) => Ok(v),
+                    Ok(Err(msg)) => Err(InitFailure::Core(CoreError::Rejected(msg))),
+                    Err(_) => Err(InitFailure::Core(CoreError::NotRunning)),
+                },
+                _ = tokio::time::sleep_until(deadline.into()) => {}
+            }
+        }
+    }
+
+    /// Requête de contrôle typée ; `subtype` ne sert qu'aux messages.
+    async fn control_typed(
+        &self,
+        request_id: &str,
+        subtype: &str,
+        request: OutControlRequest,
+        timeout: Duration,
+    ) -> Result<Value, CoreError> {
+        let rx = self.send_control(request_id, request)?;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(msg))) => Err(CoreError::Rejected(msg)),

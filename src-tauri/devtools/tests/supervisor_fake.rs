@@ -142,7 +142,7 @@ fn is_exited(b: &EventBody) -> bool {
 
 fn fast() -> SessionConfig {
     SessionConfig {
-        initialize_timeout: Duration::from_secs(10),
+        initialize_idle: Duration::from_secs(10),
         stop_grace: Duration::from_secs(2),
         ..SessionConfig::default()
     }
@@ -223,7 +223,7 @@ async fn immediate_death_fails_start_with_stderr() {
 #[tokio::test]
 async fn no_answer_to_initialize_times_out_and_kills() {
     let config = SessionConfig {
-        initialize_timeout: Duration::from_secs(1),
+        initialize_idle: Duration::from_secs(1),
         ..fast()
     };
     let (res, ev, took) = start(&["--fake-mode", "no-init"], config).await;
@@ -231,7 +231,12 @@ async fn no_answer_to_initialize_times_out_and_kills() {
         panic!("SpawnFailed attendu, reçu {:?}", res.err())
     };
     println!("pas de réponse à initialize : {msg:?} en {took:?}");
-    assert!(msg.contains("initialize"), "{msg}");
+    assert!(
+        msg.starts_with(
+            "pas de réponse à initialize (délai dépassé) : aucune sortie de claude.exe depuis le lancement"
+        ),
+        "{msg}"
+    );
     // Délai d'1 s + arrêt de l'arbre ; marge pour une machine chargée.
     assert!(took < Duration::from_secs(6), "{took:?}");
     ev.wait_for("exited", Duration::from_secs(2), is_exited)
@@ -242,6 +247,109 @@ async fn no_answer_to_initialize_times_out_and_kills() {
         ev.notices("exit_nonzero").is_empty(),
         "arrêt voulu par l'app : pas d'alerte en plus de l'erreur"
     );
+}
+
+/// Délai d'`initialize` adaptatif : des `hook_*` espacés de 300 ms pendant
+/// 2,5 s (plus que le délai d'inactivité d'1 s) réarment l'attente ; la
+/// réponse finit par arriver.
+#[tokio::test]
+async fn slow_hooks_keep_initialize_waiting() {
+    let config = SessionConfig {
+        initialize_idle: Duration::from_secs(1),
+        initialize_limit: Duration::from_secs(20),
+        ..fast()
+    };
+    let (res, _ev, took) = start(
+        &[
+            "--fake-mode",
+            "slow-hooks",
+            "--fake-hook-gap-ms",
+            "300",
+            "--fake-init-delay-ms",
+            "2500",
+        ],
+        config,
+    )
+    .await;
+    println!("hooks lents : {:?} en {took:?}", res.as_ref().err());
+    let s = res.expect("démarrage malgré des hooks plus longs que le délai d'inactivité");
+    assert!(took > Duration::from_millis(2000), "{took:?}");
+    assert!(s.is_running());
+    let _ = s.stop().await;
+}
+
+/// Hook commencé puis silence : abandon au délai d'inactivité (doublé tant
+/// qu'un hook est en cours), message qui nomme le hook.
+#[tokio::test]
+async fn hung_hook_gives_up_on_idle_and_names_it() {
+    let config = SessionConfig {
+        initialize_idle: Duration::from_millis(500),
+        initialize_limit: Duration::from_secs(20),
+        ..fast()
+    };
+    let (res, ev, took) = start(&["--fake-mode", "hook-hang"], config).await;
+    let Err(CoreError::SpawnFailed(msg)) = res else {
+        panic!("SpawnFailed attendu, reçu {:?}", res.err())
+    };
+    println!("hook bloqué : {msg:?} en {took:?}");
+    assert!(
+        msg.starts_with(
+            "pas de réponse à initialize (délai dépassé) : aucune sortie de claude.exe depuis 1 s"
+        ),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("hook SessionStart:resume en cours depuis 1 s"),
+        "{msg}"
+    );
+    assert!(took >= Duration::from_secs(1), "délai doublé : {took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    ev.wait_for("exited", Duration::from_secs(3), is_exited)
+        .await;
+    assert!(!alive(ev.starting_pid()), "faux CLI tué");
+}
+
+/// CLI bavard qui ne répond jamais : la limite globale l'emporte.
+#[tokio::test]
+async fn endless_chatter_hits_global_limit() {
+    let config = SessionConfig {
+        initialize_idle: Duration::from_secs(1),
+        initialize_limit: Duration::from_secs(2),
+        ..fast()
+    };
+    let (res, ev, took) = start(
+        &["--fake-mode", "chatty", "--fake-hook-gap-ms", "200"],
+        config,
+    )
+    .await;
+    let Err(CoreError::SpawnFailed(msg)) = res else {
+        panic!("SpawnFailed attendu, reçu {:?}", res.err())
+    };
+    println!("bavard : {msg:?} en {took:?}");
+    assert!(
+        msg.starts_with("pas de réponse à initialize (délai dépassé) : limite de 2 s atteinte"),
+        "{msg}"
+    );
+    assert!(msg.contains("hook SessionStart:startup en cours"), "{msg}");
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    ev.wait_for("exited", Duration::from_secs(3), is_exited)
+        .await;
+    assert!(!alive(ev.starting_pid()), "faux CLI tué");
+    assert!(ev.notices("exit_nonzero").is_empty());
+}
+
+/// « Réessayer avec plus de temps » : la patience multiplie les deux délais.
+#[test]
+fn patience_multiplies_initialize_delays() {
+    let base = SessionConfig::default();
+    let p2 = SessionConfig::default().with_patience(2);
+    assert_eq!(p2.initialize_idle, base.initialize_idle * 2);
+    assert_eq!(p2.initialize_limit, base.initialize_limit * 2);
+    let max = SessionConfig::default().with_patience(1000);
+    assert_eq!(max.initialize_limit, base.initialize_limit * 8);
+    let min = SessionConfig::default().with_patience(0);
+    assert_eq!(min.initialize_limit, base.initialize_limit);
 }
 
 #[tokio::test]

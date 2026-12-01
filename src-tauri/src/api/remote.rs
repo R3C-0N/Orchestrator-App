@@ -48,6 +48,13 @@ use crate::process::supervisor::Attachment;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Lancement d'une session, historique : `claude.exe` peut être lent.
 pub const SLOW_TIMEOUT: Duration = Duration::from_secs(90);
+/// `StartMain` : l'hôte attend la réponse à `initialize` jusqu'à
+/// `INITIALIZE_LIMIT` (multipliée par la patience) ; le client attend une
+/// minute de plus (lancement, attente d'un autre démarrage), par unité de
+/// patience.
+pub const START_TIMEOUT: Duration =
+    Duration::from_secs(crate::process::supervisor::INITIALIZE_LIMIT.as_secs() + 60);
+const _: () = assert!(START_TIMEOUT.as_secs() > SLOW_TIMEOUT.as_secs());
 
 // J18 : `remote_control` passe par le délai lent ; il doit couvrir l'attente
 // de la réponse du CLI dans l'hôte (`REMOTE_CONTROL_TIMEOUT`), sinon le
@@ -432,8 +439,9 @@ pub struct RemoteBackend {
     holding: AtomicBool,
     /// `host.stopped` déjà émis pour la coupure en cours.
     notified: AtomicBool,
-    /// Délais (ordinaire, lent) : [`REQUEST_TIMEOUT`], [`SLOW_TIMEOUT`].
-    timeouts: Mutex<(Duration, Duration)>,
+    /// Délais (ordinaire, lent, démarrage par unité de patience) :
+    /// [`REQUEST_TIMEOUT`], [`SLOW_TIMEOUT`], [`START_TIMEOUT`].
+    timeouts: Mutex<(Duration, Duration, Duration)>,
     /// État de la connexion courante, recopié pour les abonnés.
     status: watch::Sender<HostStatus>,
 }
@@ -454,7 +462,7 @@ impl RemoteBackend {
             page_gen: AtomicU64::new(0),
             holding: AtomicBool::new(false),
             notified: AtomicBool::new(false),
-            timeouts: Mutex::new((REQUEST_TIMEOUT, SLOW_TIMEOUT)),
+            timeouts: Mutex::new((REQUEST_TIMEOUT, SLOW_TIMEOUT, START_TIMEOUT)),
             status,
         });
         me.follow_status();
@@ -700,9 +708,18 @@ impl RemoteBackend {
         }
     }
 
-    /// Règle les délais de réponse (ordinaire, lent) ; tests.
+    /// Règle les délais de réponse (ordinaire, lent) ; tests. Le délai de
+    /// `StartMain` prend celui du lent.
     pub fn set_timeouts(&self, request: Duration, slow: Duration) {
-        *self.timeouts.lock().unwrap() = (request, slow);
+        *self.timeouts.lock().unwrap() = (request, slow, slow);
+    }
+
+    /// Délai de `StartMain` pour ce facteur de patience.
+    fn t_start(&self, patience: Option<u32>) -> Duration {
+        let p = patience
+            .unwrap_or(1)
+            .clamp(1, crate::process::supervisor::MAX_START_PATIENCE);
+        self.timeouts.lock().unwrap().2 * p
     }
 
     fn t_req(&self) -> Duration {
@@ -754,13 +771,14 @@ impl SessionBackend for Arc<RemoteBackend> {
             // appel (réponse, délai, coupure) ; le rappel, gardé après le
             // délai, pose encore la route d'une réponse tardive.
             let _start = self.router.begin_start();
+            let timeout = self.t_start(req.patience);
             let hook: client::Hook = Box::new(move |res| {
                 if let Ok(Response::Started(s)) = res {
                     router.route(s.session.clone(), page);
                 }
             });
             match conn
-                .request_with(Request::StartMain(req), Some(hook), self.t_slow())
+                .request_with(Request::StartMain(req), Some(hook), timeout)
                 .await?
             {
                 Response::Started(s) => Ok(s),

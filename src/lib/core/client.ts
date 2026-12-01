@@ -64,12 +64,35 @@ export function describeError(e: unknown): string {
   return String(e);
 }
 
+/**
+ * Début du message `spawn_failed` d'un démarrage abandonné pour délai
+ * (`INIT_TIMEOUT_PREFIX`, `src-tauri/src/process/startwatch.rs`) : claude.exe
+ * n'a pas répondu à `initialize` à temps (silence trop long ou limite
+ * globale). L'écran d'échec propose alors « Réessayer avec plus de temps ».
+ */
+export const INIT_TIMEOUT_PREFIX = "pas de réponse à initialize (délai dépassé)";
+
+/** Vrai si l'erreur de `start_session` est un abandon pour délai d'`initialize`. */
+export function isStartTimeout(e: unknown): boolean {
+  if (!e || typeof e !== "object" || !("kind" in e)) return false;
+  const ce = e as { kind: string; message?: unknown };
+  return ce.kind === "spawn_failed" && typeof ce.message === "string" && ce.message.startsWith(INIT_TIMEOUT_PREFIX);
+}
+
+/** Facteur de patience maximal (`MAX_START_PATIENCE` du cœur). */
+export const MAX_START_PATIENCE = 8;
+
 export const getLaunchInfo = () => invoke<LaunchInfo>("get_launch_info");
 
+/**
+ * `start_session`. `patience` : facteur de l'attente de la réponse à
+ * `initialize` (30 s de silence, 3 min en tout, multipliés ; 1 par défaut,
+ * 8 au plus) ; « Réessayer avec plus de temps » le double.
+ */
 export function startSession(
   cwd: string,
   onEvents: (batch: CoreEvent[]) => void,
-  opts: { resume?: string | null; model?: string | null } = {},
+  opts: { resume?: string | null; model?: string | null; patience?: number | null } = {},
 ): Promise<SessionStarted> {
   const events = new Channel<CoreEvent[]>();
   events.onmessage = onEvents;
@@ -77,6 +100,7 @@ export function startSession(
     cwd,
     resume: opts.resume ?? null,
     model: opts.model ?? null,
+    patience: opts.patience ?? null,
     events,
   });
 }

@@ -190,6 +190,7 @@ async fn host_of_another_protocol_gets_only_shutdown_when_idle() {
                 cwd: ".".into(),
                 resume: None,
                 model: None,
+                patience: None,
             },
             page.clone(),
         )
@@ -369,6 +370,7 @@ async fn events_are_relayed_without_gap_across_start_and_attach() {
                 cwd: "C:\\projet".into(),
                 resume: None,
                 model: None,
+                patience: None,
             },
             first,
         )
@@ -470,6 +472,7 @@ async fn cut_pipe_emits_host_stopped_on_each_routed_session() {
                 cwd: ".".into(),
                 resume: None,
                 model: None,
+                patience: None,
             },
             Attachment { sink, page_gen: 1 },
         )
@@ -650,6 +653,7 @@ fn start_req() -> StartMain {
         cwd: ".".into(),
         resume: None,
         model: None,
+        patience: None,
     }
 }
 
@@ -1416,6 +1420,7 @@ async fn two_concurrent_starts_each_get_their_session() {
             cwd: cwd.into(),
             resume: None,
             model: None,
+            patience: None,
         };
         let t =
             tokio::spawn(async move { b.start_main(req, Attachment { sink, page_gen: 1 }).await });

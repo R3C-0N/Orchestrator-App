@@ -133,6 +133,30 @@ test("échec du démarrage : « Réessayer » relance la même demande", async (
   ]);
 });
 
+test("échec du démarrage sans délai dépassé : pas de « Réessayer avec plus de temps »", async ({ page }) => {
+  await open(page, { fromArgs: true, launchError: null, failStarts: 1 });
+  await expect(page.getByTestId("start-failed")).toBeVisible();
+  await expect(page.getByTestId("start-retry-longer")).toHaveCount(0);
+});
+
+test("délai d'initialize dépassé : « Réessayer avec plus de temps » double la patience à chaque essai", async ({ page }) => {
+  await open(page, { fromArgs: true, launchError: null, failTimeouts: 2 });
+  await expect(page.getByTestId("start-failed")).toBeVisible();
+  await expect(page.locator(".banner.error")).toContainText("hook SessionStart:resume en cours depuis 1 min");
+  await page.getByTestId("start-retry-longer").click();
+  await expect.poll(async () => (await starts(page)).length).toBe(2);
+  // Deuxième échec : le bouton reste, la patience double encore.
+  await expect(page.getByTestId("start-retry-longer")).toBeVisible();
+  await page.getByTestId("start-retry-longer").click();
+  await expect(page.locator(PROMPT)).toBeEnabled();
+  await expect(page.getByTestId("start-failed")).toHaveCount(0);
+  expect(await starts(page)).toEqual([
+    { cwd: "C:\\cwd", resume: null },
+    { cwd: "C:\\cwd", resume: null, patience: 2 },
+    { cwd: "C:\\cwd", resume: null, patience: 4 },
+  ]);
+});
+
 test("échec d'une reprise : retour aux sélecteurs, autre session reprise sur un magasin neuf", async ({ page }) => {
   await open(page, { fromArgs: false, launchError: null, failStarts: 1 });
   await toSessions(page);

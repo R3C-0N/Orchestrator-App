@@ -91,7 +91,9 @@
     describeError,
     getLaunchInfo,
     interrupt,
+    isStartTimeout,
     listSessions,
+    MAX_START_PATIENCE,
     openPath,
     openUrl,
     remoteControl,
@@ -257,9 +259,16 @@
   const selectorOpen = $derived(phase !== "start");
   /**
    * Dernier démarrage en échec (`start_session`, ou reprise) : l'écran
-   * propose de réessayer ou de revenir aux sélecteurs.
+   * propose de réessayer ou de revenir aux sélecteurs, et « Réessayer avec
+   * plus de temps » si claude.exe n'a pas répondu à `initialize` à temps
+   * (`timedOut`, `isStartTimeout`) ; `patience` : facteur de l'essai échoué.
    */
-  let startFailed: { path: string; resumeId: string | null } | null = $state(null);
+  let startFailed: StartFailure | null = $state(null);
+  type StartFailure = { path: string; resumeId: string | null; timedOut?: boolean; patience?: number };
+  /** `startFailed` d'une erreur de `start_session` (essai de facteur `patience`). */
+  function failure(err: unknown, path: string, resumeId: string | null, patience = 1): StartFailure {
+    return { path, resumeId, timedOut: isStartTimeout(err), patience };
+  }
   let mock: MockCore | null = null;
   let conversation: Conversation | undefined = $state();
   let prompt: Prompt | undefined = $state();
@@ -1334,7 +1343,7 @@
         void reattachRemote(s, started.session, id);
       }
     } catch (err) {
-      updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: id } });
+      updateTabOf(s, { startError: describeError(err), startFailed: failure(err, path, id) });
     }
   }
 
@@ -2208,8 +2217,8 @@
     return s;
   }
 
-  /** Nouvelle session dans `path`, sur un magasin neuf. */
-  async function startNew(path: string): Promise<void> {
+  /** Nouvelle session dans `path`, sur un magasin neuf (`patience` : `startSession`). */
+  async function startNew(path: string, patience = 1): Promise<void> {
     // J18 : magasin et session quittés pris AVANT la coupure (qui attend) ;
     // un second déclenchement pendant ce temps est ignoré.
     const from = store;
@@ -2222,11 +2231,11 @@
       if (store !== from) return;
       const s = switchStore(path);
       try {
-        const started = await startSession(path, s.push);
+        const started = await startSession(path, s.push, patience > 1 ? { patience } : {});
         // Un `exited` arrivé pendant le démarrage ne doit pas être écrasé.
         if (s.status !== "Exited") updateTabOf(s, { session: started.session });
       } catch (err) {
-        updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: null } });
+        updateTabOf(s, { startError: describeError(err), startFailed: failure(err, path, null, patience) });
       }
     } finally {
       switching.end(from);
@@ -2240,7 +2249,7 @@
    * `history_unavailable`, et la session continue ; un historique tronqué,
    * la ligne « Début de l'historique omis » en tête du fil.
    */
-  async function resume(path: string, id: string): Promise<void> {
+  async function resume(path: string, id: string, patience = 1): Promise<void> {
     // J18 : magasin et session quittés pris AVANT la coupure (qui attend) ;
     // un second déclenchement pendant ce temps est ignoré.
     const from = store;
@@ -2256,13 +2265,16 @@
       s.resumedFrom = id;
       session = null;
       try {
-        const { started } = await resumeSession({ startSession, stopSession }, { current, cwd: path, sessionId: id, store: s });
+        const { started } = await resumeSession(
+          { startSession, stopSession },
+          { current, cwd: path, sessionId: id, store: s, patience },
+        );
         if (s.status !== "Exited") {
           updateTabOf(s, { session: started.session });
           void reattachRemote(s, started.session, id);
         }
       } catch (err) {
-        updateTabOf(s, { startError: describeError(err), startFailed: { path, resumeId: id } });
+        updateTabOf(s, { startError: describeError(err), startFailed: failure(err, path, id, patience) });
       }
     } finally {
       switching.end(from);
@@ -2282,7 +2294,7 @@
     projectPath: string | null;
     cwd: string;
     startError: string | null;
-    startFailed: { path: string; resumeId: string | null } | null;
+    startFailed: StartFailure | null;
     draft: string;
     sent: string[];
     initNames: string[];
@@ -2900,12 +2912,17 @@
     openUrl(url).catch((err) => showNotice(`Ouverture impossible : ${describeError(err)}`));
   }
 
-  /** Après un échec de démarrage : même demande, magasin neuf. */
-  function retryStart(): void {
+  /**
+   * Après un échec de démarrage : même demande, magasin neuf. `longer` :
+   * « Réessayer avec plus de temps », attente d'`initialize` doublée par
+   * rapport à l'essai échoué (`MAX_START_PATIENCE` au plus).
+   */
+  function retryStart(longer = false): void {
     const f = startFailed;
     if (!f) return;
-    if (f.resumeId) void resume(f.path, f.resumeId);
-    else void startNew(f.path);
+    const patience = longer ? Math.min((f.patience ?? 1) * 2, MAX_START_PATIENCE) : 1;
+    if (f.resumeId) void resume(f.path, f.resumeId, patience);
+    else void startNew(f.path, patience);
   }
 
   /** Après un échec de démarrage : retour au sélecteur des sessions du projet. */
@@ -3005,7 +3022,11 @@
         {#if startFailed}
           <!-- Échec du démarrage (plan 1.9) : réessayer, ou revenir aux sélecteurs. -->
           <div class="start-failed term" data-testid="start-failed">
-            <button data-testid="start-retry" onclick={retryStart}>Réessayer</button>
+            <button data-testid="start-retry" onclick={() => retryStart()}>Réessayer</button>
+            {#if startFailed.timedOut && (startFailed.patience ?? 1) < MAX_START_PATIENCE}
+              <!-- claude.exe n'a pas répondu à `initialize` à temps : attente doublée. -->
+              <button data-testid="start-retry-longer" onclick={() => retryStart(true)}>Réessayer avec plus de temps</button>
+            {/if}
             <button data-testid="start-back" onclick={backToSelectors}>Revenir aux sélecteurs</button>
           </div>
         {/if}

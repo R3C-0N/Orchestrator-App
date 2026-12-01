@@ -4,6 +4,9 @@
 // configuration du scénario est lue dans `window.__cfg` :
 // - `fromArgs`, `launchError` : réponse de `get_launch_info` ;
 // - `failStarts` : nombre de `start_session` qui échouent d'abord (`SpawnFailed`) ;
+// - `failTimeouts` : nombre de `start_session` qui échouent d'abord pour délai
+//   d'`initialize` (`SpawnFailed` « pas de réponse à initialize (délai
+//   dépassé) : … ») ; `patience` reçu gardé dans `__calls` s'il est donné ;
 // - `historyError` : `load_history` illisible ; `omitted` : lignes omises ;
 // - `version` : version de claude.exe annoncée par `init` (2.1.325 par défaut) ;
 //   autre que 2.1.325, la notice `unexpected_version` est émise AVANT `ready`
@@ -20,6 +23,7 @@ type Cfg = {
   fromArgs: boolean;
   launchError: string | null;
   failStarts?: number;
+  failTimeouts?: number;
   historyError?: boolean;
   omitted?: number;
   version?: string;
@@ -33,10 +37,17 @@ const w = window as unknown as { __cfg: Cfg; __calls: Call[] };
 const cfg = w.__cfg;
 w.__calls = [];
 let starts = 0;
+let timeouts = 0;
 
 mockIPC((cmd, payload) => {
   const args = (payload ?? {}) as Record<string, unknown>;
-  w.__calls.push({ cmd, args: cmd === "start_session" ? { cwd: args.cwd, resume: args.resume } : args });
+  w.__calls.push({
+    cmd,
+    args:
+      cmd === "start_session"
+        ? { cwd: args.cwd, resume: args.resume, ...(args.patience != null ? { patience: args.patience } : {}) }
+        : args,
+  });
   switch (cmd) {
     case "get_launch_info":
       return {
@@ -57,6 +68,13 @@ mockIPC((cmd, payload) => {
         { id: "00000000-0000-4000-8000-000000000002", title: "Autre session", last_prompt: null, modified: Date.now() - 60_000, size_bytes: 10, entrypoint: "cli" },
       ];
     case "start_session": {
+      if (timeouts++ < (cfg.failTimeouts ?? 0))
+        throw {
+          kind: "spawn_failed",
+          message:
+            "pas de réponse à initialize (délai dépassé) : aucune sortie de claude.exe depuis 1 min ; " +
+            "hook SessionStart:resume en cours depuis 1 min ; abandon après 1 min 18 s (simulé)",
+        };
       if (starts++ < (cfg.failStarts ?? 0)) throw { kind: "spawn_failed", message: "claude.exe absent (simulé)" };
       if (typeof args.resume === "string" && (cfg.failResumes ?? []).includes(args.resume))
         throw { kind: "spawn_failed", message: `No conversation found with session ID: ${args.resume} (simulé)` };

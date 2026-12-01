@@ -13,6 +13,11 @@
 //! | `--fake-mode orphan-stdout` | lance un petit-enfant qui hérite de stdout et dort 60 s, puis se comporte comme `die-mid-turn` |
 //! | `--fake-mode close-stdin` | répond à `initialize`, puis ferme son stdin et dort 60 s (tuyau stdin cassé) |
 //! | `--fake-mode sleeper` | (interne) dort 60 s |
+//! | `--fake-mode slow-hooks` | à `initialize` : `system/hook_started` `SessionStart:startup`, un `hook_progress` toutes les `--fake-hook-gap-ms` pendant `--fake-init-delay-ms`, `hook_response`, puis la réponse (démarrage lent mais vivant) |
+//! | `--fake-mode hook-hang` | à `initialize` : `hook_started` `SessionStart:resume`, puis plus rien (hook bloqué ; lit stdin jusqu'à la fin) |
+//! | `--fake-mode chatty` | à `initialize` : `hook_started`, puis un `hook_progress` toutes les `--fake-hook-gap-ms`, sans fin et sans réponse |
+//! | `--fake-hook-gap-ms N` | écart entre deux lignes des modes ci-dessus (défaut 500) |
+//! | `--fake-init-delay-ms N` | durée des hooks de `slow-hooks` (défaut 3000) |
 //! | `--fake-exit-code N` | code de sortie des modes qui meurent (défaut 1) |
 //! | `--fake-version V` | `claude_code_version` annoncée (défaut 2.1.325) |
 //! | `--fake-stderr-lines N` | écrit N lignes sur stderr au démarrage |
@@ -65,6 +70,10 @@ struct Opts {
     remote_message: Option<String>,
     /// J19 : `--fake-mcp`.
     mcp: bool,
+    /// `--fake-hook-gap-ms`.
+    hook_gap_ms: u64,
+    /// `--fake-init-delay-ms`.
+    init_delay_ms: u64,
 }
 
 const RC_REFUSED: &str = "Remote Control cannot be enabled from inside a remote session";
@@ -85,6 +94,8 @@ fn parse_opts() -> Opts {
         rc: "ok".into(),
         remote_message: None,
         mcp: false,
+        hook_gap_ms: 500,
+        init_delay_ms: 3000,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -122,6 +133,14 @@ fn parse_opts() -> Opts {
             }
             "--fake-rc-unavailable" => o.rc = "unavailable".into(),
             "--fake-mcp" => o.mcp = true,
+            "--fake-hook-gap-ms" => {
+                o.hook_gap_ms = val().parse().unwrap_or(500);
+                i += 1;
+            }
+            "--fake-init-delay-ms" => {
+                o.init_delay_ms = val().parse().unwrap_or(3000);
+                i += 1;
+            }
             "--fake-remote-message" => {
                 o.remote_message = Some(val());
                 i += 1;
@@ -622,6 +641,55 @@ fn mcp_agent_turn(input: &mut Input, o: &Opts, n: u32, rpc: &mut u64, echo: &Val
     }
 }
 
+/// `system/hook_*` du hook `name` (forme des fixtures).
+fn hook_line(subtype: &str, name: &str) -> Value {
+    let mut v = json!({"type": "system", "subtype": subtype,
+        "hook_id": "fake-hook-1", "hook_name": name, "hook_event": "SessionStart",
+        "uuid": uuid::Uuid::new_v4().to_string(), "session_id": SESSION_ID});
+    match subtype {
+        "hook_progress" => v["stdout"] = json!("…"),
+        "hook_response" => {
+            v["output"] = json!("");
+            v["exit_code"] = json!(0);
+            v["outcome"] = json!("success");
+        }
+        _ => {}
+    }
+    v
+}
+
+/// Hooks `SessionStart` avant la réponse à `initialize` : `slow-hooks`
+/// (puis réponse), `hook-hang` (muet ensuite : faux), `chatty` (sans fin).
+/// Vrai si la réponse doit suivre.
+fn init_hooks(o: &Opts) -> bool {
+    let gap = Duration::from_millis(o.hook_gap_ms.max(1));
+    match o.mode.as_str() {
+        "slow-hooks" => {
+            out(&hook_line("hook_started", "SessionStart:startup"));
+            let end = std::time::Instant::now() + Duration::from_millis(o.init_delay_ms);
+            while std::time::Instant::now() < end {
+                sleep(gap);
+                out(&hook_line("hook_progress", "SessionStart:startup"));
+            }
+            out(&hook_line("hook_response", "SessionStart:startup"));
+            true
+        }
+        "hook-hang" => {
+            out(&hook_line("hook_started", "SessionStart:resume"));
+            false
+        }
+        "chatty" => {
+            out(&hook_line("hook_started", "SessionStart:startup"));
+            // Jusqu'au tuyau cassé (`out_bytes` sort) ou à la mort du Job.
+            loop {
+                sleep(gap);
+                out(&hook_line("hook_progress", "SessionStart:startup"));
+            }
+        }
+        _ => true,
+    }
+}
+
 fn spawn_grandchild() {
     let exe = std::env::current_exe().expect("current_exe");
     // stdout et stderr hérités : le petit-enfant garde les deux tuyaux ouverts.
@@ -684,7 +752,7 @@ fn main() {
                 let id = v["request_id"].as_str().unwrap_or_default().to_string();
                 match v["request"]["subtype"].as_str() {
                     Some("initialize") => {
-                        if o.mode == "no-init" {
+                        if o.mode == "no-init" || !init_hooks(&o) {
                             continue;
                         }
                         if o.mcp {

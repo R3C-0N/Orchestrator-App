@@ -225,7 +225,7 @@ export type ResumeDeps = {
   startSession: (
     cwd: string,
     onEvents: (batch: CoreEvent[]) => void,
-    opts: { resume?: string | null; model?: string | null },
+    opts: { resume?: string | null; model?: string | null; patience?: number | null },
   ) => Promise<SessionStarted>;
   loadHistory?: (session: SessionKey, sessionId: string) => Promise<HistoryLoaded>;
 };
@@ -238,7 +238,7 @@ export type ResumeDeps = {
  */
 export async function resumeSession(
   deps: ResumeDeps,
-  args: { current: SessionKey | null; cwd: string; sessionId: string; store: SessionStore },
+  args: { current: SessionKey | null; cwd: string; sessionId: string; store: SessionStore; patience?: number },
 ): Promise<{ started: SessionStarted; history: HistoryLoaded | null }> {
   if (args.current) {
     try {
@@ -247,7 +247,10 @@ export async function resumeSession(
       // Déjà arrêtée : rien à faire.
     }
   }
-  const started = await deps.startSession(args.cwd, args.store.push, { resume: args.sessionId });
+  const started = await deps.startSession(args.cwd, args.store.push, {
+    resume: args.sessionId,
+    ...(args.patience && args.patience > 1 ? { patience: args.patience } : {}),
+  });
   let history: HistoryLoaded | null = null;
   try {
     history = await (deps.loadHistory ?? loadHistory)(started.session, args.sessionId);

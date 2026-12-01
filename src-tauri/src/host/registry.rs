@@ -455,7 +455,7 @@ impl Registry {
                 sink,
                 page_gen: gen,
             }),
-            self.config.clone(),
+            self.config.clone().with_patience(req.patience.unwrap_or(1)),
         )
         .await?;
         self.sessions

@@ -279,6 +279,7 @@ async fn start_main(c: &mut Client, cwd: &Path) -> (orchestrator_lib::api::types
             cwd: cwd.display().to_string(),
             resume: None,
             model: None,
+            patience: None,
         }))
         .await
     {
@@ -383,6 +384,7 @@ async fn other_protocol_only_gets_shutdown_when_idle() {
             cwd: std::env::temp_dir().display().to_string(),
             resume: None,
             model: None,
+            patience: None,
         }),
     ] {
         let r = cl.request(req).await;
@@ -815,6 +817,7 @@ async fn invalid_launch_options_are_refused() {
                 cwd: std::env::temp_dir().display().to_string(),
                 resume,
                 model,
+                patience: None,
             }))
             .await;
         assert!(matches!(r, Err(CoreError::InvalidArgument(_))), "{r:?}");
@@ -1463,6 +1466,7 @@ async fn start_with_an_attached_page_routes_ready_to_the_start_channel() {
                 cwd: dir.display().to_string(),
                 resume: None,
                 model: None,
+                patience: None,
             },
             start,
         )

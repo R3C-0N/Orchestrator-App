@@ -101,6 +101,12 @@ pub struct StartMain {
     pub cwd: String,
     pub resume: Option<String>,
     pub model: Option<String>,
+    /// Facteur de patience de l'attente d'`initialize` (« Réessayer avec
+    /// plus de temps ») : `None` = 1. Champ facultatif ajouté sans changer
+    /// [`PROTOCOL_VERSION`] : un hôte qui ne le connaît pas l'ignore (délai
+    /// normal), une app qui ne l'envoie pas obtient le délai normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patience: Option<u32>,
 }
 
 /// Demandes du client.

@@ -142,9 +142,9 @@ impl SessionBackend for AppState {
         req: StartMain,
         page: Attachment,
     ) -> BoxFuture<'_, Result<SessionStarted, CoreError>> {
-        Box::pin(
-            async move { AppState::start_main(self, &req.cwd, req.resume, req.model, page).await },
-        )
+        Box::pin(async move {
+            AppState::start_main(self, &req.cwd, req.resume, req.model, req.patience, page).await
+        })
     }
 
     fn send_message(

@@ -1303,6 +1303,7 @@ pub async fn start_session(
     cwd: String,
     resume: Option<String>,
     model: Option<String>,
+    patience: Option<u32>,
     events: Channel<Vec<CoreEvent>>,
 ) -> Result<SessionStarted, CoreError> {
     let page = channel_sink(events, state.page_gen.clone(), state.reaper());
@@ -1310,7 +1311,15 @@ pub async fn start_session(
         .backend()
         .await
         .get()
-        .start_main(StartMain { cwd, resume, model }, page)
+        .start_main(
+            StartMain {
+                cwd,
+                resume,
+                model,
+                patience,
+            },
+            page,
+        )
         .await?;
     state.announce_host_note(&started.session);
     Ok(started)
@@ -1458,11 +1467,14 @@ impl AppState {
     }
 
     /// Corps de `start_session` (J17 : aussi `SessionBackend::start_main`).
+    /// `patience` : facteur de l'attente d'`initialize` (« Réessayer avec
+    /// plus de temps », `SessionConfig::with_patience`), 1 par défaut.
     pub async fn start_main(
         &self,
         cwd: &str,
         resume: Option<String>,
         model: Option<String>,
+        patience: Option<u32>,
         page: Attachment,
     ) -> Result<SessionStarted, CoreError> {
         let exe = locate_claude().map_err(|tried| CoreError::ClaudeNotFound(tried.join(" ; ")))?;
@@ -1482,7 +1494,7 @@ impl AppState {
                 },
                 Some(page),
                 // J19 : formulaires écrits sous `%LOCALAPPDATA%\orchestrator`.
-                SessionConfig::for_app(),
+                SessionConfig::for_app().with_patience(patience.unwrap_or(1)),
             )
             .await?;
         // Onglets de l'interface : plusieurs sessions principales vivent côte à

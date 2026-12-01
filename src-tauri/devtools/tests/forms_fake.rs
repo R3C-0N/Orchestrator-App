@@ -184,7 +184,7 @@ fn uuid_like() -> String {
 
 fn config() -> SessionConfig {
     SessionConfig {
-        initialize_timeout: Duration::from_secs(10),
+        initialize_idle: Duration::from_secs(10),
         stop_grace: Duration::from_secs(2),
         ..SessionConfig::default()
     }
