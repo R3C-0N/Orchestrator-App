@@ -11,6 +11,7 @@ import { SessionStore } from "../src/lib/state/session.svelte";
 import { resumeSession, type HistoryLoaded } from "../src/lib/state/sessions.svelte";
 import type { ProjectSummary } from "../src/lib/core/bindings/ProjectSummary";
 import type { SessionSummary } from "../src/lib/core/bindings/SessionSummary";
+import type { ProjectFootprint } from "../src/lib/core/bindings/ProjectFootprint";
 
 type Call = { cmd: string; args: unknown };
 
@@ -19,7 +20,17 @@ export type Harness = {
   picked: unknown[];
   cancelled: number;
   mountProjects(projects: ProjectSummary[] | { error: unknown }): void;
-  mountSessions(cwd: string, sessions: SessionSummary[], opts?: { delayMs?: number }): number;
+  /**
+   * J21 : `footprint` simule `session_footprint` et les commandes
+   * d'archivage (état modifié par `archive_subagents`, `restore_archive`,
+   * `clear_archives`) ; absent, ces commandes échouent comme sur un cœur
+   * qui ne les a pas.
+   */
+  mountSessions(
+    cwd: string,
+    sessions: SessionSummary[],
+    opts?: { delayMs?: number; footprint?: ProjectFootprint; openSessions?: string[] },
+  ): number;
   resume(history: HistoryLoaded | { error: unknown }): Promise<{
     rows: { kind: string; text?: string; origin?: string }[];
     gaps: number;
@@ -64,6 +75,46 @@ const h: Harness = {
         if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
         return sessions;
       }
+      const fp = opts.footprint;
+      if (fp) {
+        const a = args as { sessionId?: string; cwd?: string | null };
+        const s = fp.sessions.find((x) => x.session_id === a.sessionId);
+        if (cmd === "session_footprint") return structuredClone(fp);
+        if (cmd === "archive_subagents" && s) {
+          if (s.blocked) throw { kind: "invalid_argument", message: s.blocked };
+          const r = { agents: s.archivable_agents, tool_results: 1, bytes: s.archivable_bytes, zip_bytes: Math.round(s.archivable_bytes / 3) };
+          s.archived_agents += s.archivable_agents;
+          s.archived_bytes += s.archivable_bytes;
+          s.archive_bytes += r.zip_bytes;
+          s.archives += 1;
+          s.subagents_bytes -= s.archivable_bytes;
+          s.archivable_agents = 0;
+          s.archivable_bytes = 0;
+          fp.project_archive_bytes += r.zip_bytes;
+          fp.all_archive_bytes += r.zip_bytes;
+          return r;
+        }
+        if (cmd === "restore_archive" && s) {
+          if (s.archives === 0) throw { kind: "invalid_argument", message: "aucune archive pour cette session" };
+          const r = { archives: s.archives, files: s.archived_agents, bytes: s.archived_bytes };
+          s.archivable_agents = s.archived_agents;
+          s.archivable_bytes = s.archived_bytes;
+          s.subagents_bytes += s.archived_bytes;
+          fp.project_archive_bytes -= s.archive_bytes;
+          fp.all_archive_bytes -= s.archive_bytes;
+          s.archived_agents = s.archived_bytes = s.archive_bytes = s.archives = 0;
+          return r;
+        }
+        if (cmd === "clear_archives") {
+          const bytes = a.cwd ? fp.project_archive_bytes : fp.all_archive_bytes;
+          const n = fp.sessions.reduce((t, x) => t + x.archives, 0);
+          for (const x of fp.sessions) x.archived_agents = x.archived_bytes = x.archive_bytes = x.archives = 0;
+          fp.all_archive_bytes -= fp.project_archive_bytes;
+          fp.project_archive_bytes = 0;
+          if (!a.cwd) fp.all_archive_bytes = 0;
+          return { archives: n, bytes };
+        }
+      }
       throw { kind: "Unsupported", message: cmd };
     });
     const t0 = performance.now();
@@ -71,6 +122,7 @@ const h: Harness = {
       target,
       props: {
         cwd,
+        openSessions: opts.openSessions ?? [],
         onpick: (id: string) => h.picked.push(id),
         onnew: () => h.picked.push("new"),
         oncancel: () => h.cancelled++,

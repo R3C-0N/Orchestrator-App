@@ -21,6 +21,7 @@
     thread = null,
     cwd = null,
     opensDetail = false,
+    archived = false,
     ontoggle,
   }: {
     /** État complet de l'agent (dernier `AgentEvent` reçu). */
@@ -37,6 +38,8 @@
     cwd?: string | null;
     /** Le clic ouvre la conversation de l'agent (pas de fil déroulé sur place). */
     opensDetail?: boolean;
+    /** J21 : fil `agent-<id>.jsonl` archivé (méta sans fil) : « fil archivé ». */
+    archived?: boolean;
     /** Clic sur la ligne ; absent = ligne non dépliable. */
     ontoggle?: (toolUseId: string) => void;
   } = $props();
@@ -64,7 +67,11 @@
       <span class="desc">{agent.description}</span>
     </span>
     <span class="line sub">
-      <span class="detail {detail.tone}" data-testid="agent-detail">└ {detail.text}</span>
+      <span class="detail {detail.tone}" data-testid="agent-detail"
+        >└ {detail.text}{#if archived}<span class="archived" data-testid="agent-archived" title="Fil archivé par l'app : SendMessage vers cet agent échoue tant que l'archive n'est pas restaurée (sélecteur de sessions)"
+            >{" · fil archivé"}</span
+          >{/if}</span
+      >
       <span class="stats" data-testid="agent-stats">{stats}</span>
     </span>
   </button>
@@ -169,5 +176,8 @@
   .detail.run {
     background: none;
     color: inherit;
+  }
+  .archived {
+    color: var(--dim);
   }
 </style>

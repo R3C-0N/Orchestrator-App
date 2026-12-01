@@ -10,8 +10,10 @@
   // « Terminés ». Dans un groupe replié, un agent dont le fil est déroulé
   // reste affiché jusqu'à ce que son fil soit refermé.
   //
-  // Lit seulement le magasin (`agents`, `questions`, `threads`, `threadsRev`,
-  // `status`, `meta.cwd`) : aucune commande Tauri, aucune capability.
+  // Lit le magasin (`agents`, `questions`, `threads`, `threadsRev`,
+  // `status`, `meta.cwd`). Seule commande (J21) : `archived_threads`, une
+  // fois par session reprise qui a des agents terminés, pour marquer
+  // « fil archivé » les agents dont le fil a été archivé (erreur : ignorée).
   //
   // Props :
   // - `store` (obligatoire) : le `SessionStore` de la session affichée.
@@ -47,6 +49,8 @@
   import { orbFit } from "../../state/orb";
   import type { GraphFeed } from "../../graph/feed";
   import { WAITING_GLYPH, agentSummary, groupAgents, isLive, waitingIds } from "./agentView";
+  import { archivedThreads } from "../../core/archive";
+  import { archivedThreadsCached } from "../../state/archives.svelte";
 
   let {
     store,
@@ -101,6 +105,25 @@
   const shown = (list: AgentEvent[], isOpen: boolean) =>
     isOpen ? list : detail ? [] : list.filter((a) => open.includes(a.tool_use_id));
   const summary = $derived(agentSummary(groups.waiting.length, groups.running.length, agents.length));
+
+  /** J21 : `tool_use_id` des agents dont le fil est archivé (session reprise seulement). */
+  let archived: ReadonlySet<string> = $state(new Set());
+  const anyOver = $derived(groups.over.length > 0);
+  $effect(() => {
+    const sid = store.resumedFrom;
+    const cwd = store.meta.cwd;
+    if (!sid || !cwd || !anyOver) {
+      archived = new Set();
+      return;
+    }
+    let alive = true;
+    void archivedThreadsCached(sid, () => archivedThreads(cwd, sid)).then((ids) => {
+      if (alive) archived = new Set(ids);
+    });
+    return () => {
+      alive = false;
+    };
+  });
 
   /** Agent affiché en détail ; `null` (liste) s'il n'existe plus. */
   const current = $derived(detail && selected !== null ? (agents.find((a) => a.tool_use_id === selected) ?? null) : null);
@@ -253,6 +276,7 @@
                 thread={!detail && expandable && open.includes(a.tool_use_id) ? threadOf(a.tool_use_id) : null}
                 cwd={store.meta.cwd}
                 opensDetail={detail && expandable}
+                archived={archived.has(a.tool_use_id)}
                 ontoggle={expandable ? (detail ? select : toggle) : undefined}
               />
             {/each}

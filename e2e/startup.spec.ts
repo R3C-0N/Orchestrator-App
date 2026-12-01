@@ -70,8 +70,11 @@ test("sans argument : projets, sessions, retour, reprise avec historique", async
     "get_launch_info",
     "list_projects",
     "list_sessions",
+    // J21 : tailles et archivage des sessions (sélecteur).
+    "session_footprint",
     "list_projects",
     "list_sessions",
+    "session_footprint",
     "start_session",
     "load_history",
   ]);

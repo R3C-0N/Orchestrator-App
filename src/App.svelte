@@ -3014,6 +3014,7 @@
         {@const path = projectPath}
         <SessionPicker
           cwd={path}
+          openSessions={tabs.map((t) => t.store.cliSessionId).filter((x): x is string => x !== null)}
           onnew={() => void startNew(path)}
           onpick={(id) => void resume(path, id)}
           oncancel={() => (phase = "projects")}

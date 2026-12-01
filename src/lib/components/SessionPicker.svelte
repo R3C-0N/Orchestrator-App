@@ -6,8 +6,16 @@
   // historique (`sessions.svelte.ts`, `resumeSession`). Style terminal.
   //
   // Clavier : saisie = filtre, ↑/↓, Entrée choisit, Échap annule (si `oncancel`).
+  //
+  // J21 (décision 30) : taille réelle de chaque session (fil principal, fils
+  // d'agents, résultats d'outils), badge « N Mo archivables », et pour la
+  // session sélectionnée : date de purge estimée par Claude Code, « Archiver
+  // les anciens agents » (confirmation qui dit ce qu'on perd), « Restaurer ».
+  // Au pied : « Vider les archives » (confirmation). Toujours volontaire.
   import { onMount } from "svelte";
   import { SessionList, formatSize, relativeTime, sessionLabel } from "../state/sessions.svelte";
+  import { Archives } from "../state/archives.svelte";
+  import { archivableBadge, archiveConfirmText, clearConfirmText, diskBytes, megabytes, purgeText } from "../state/archives";
   import type { SessionSummary } from "../core/bindings/SessionSummary";
 
   let {
@@ -16,9 +24,15 @@
     onpick,
     onnew,
     oncancel,
+    openSessions = [],
+    archives = new Archives(cwd, () => openSessions),
   }: {
     cwd: string;
     list?: SessionList;
+    /** J21 : `session_id` du CLI des onglets ouverts (jamais archivées). */
+    openSessions?: string[];
+    /** J21 : tailles et archivage (`session_footprint`…). */
+    archives?: Archives;
     /** Reprendre la session `id` (UUID, seule forme acceptée par `resume`, spec 4.6). */
     onpick: (id: string, session: SessionSummary) => void;
     /** Nouvelle session dans `cwd` (entrée « nouvelle session »). */
@@ -36,7 +50,28 @@
   onMount(() => {
     input?.focus();
     if (list.items.length === 0 && !list.loading) void list.refresh();
+    void archives.refresh();
   });
+
+  /** Confirmation en attente : archivage d'une session, ou vidage des archives. */
+  let confirm: { kind: "archive"; id: string } | { kind: "clear"; all: boolean } | null = $state(null);
+  const selectedSession = $derived(cursor >= 0 ? (list.visible[cursor] ?? null) : null);
+  const fp = $derived(selectedSession ? archives.get(selectedSession.id) : undefined);
+  const purge = $derived(fp && archives.data ? purgeText(fp.purge_at, archives.data.cleanup_period_days) : null);
+
+  async function doConfirm() {
+    const c = confirm;
+    confirm = null;
+    if (!c) return;
+    if (c.kind === "archive") await archives.archive(c.id);
+    else await archives.clear(c.all);
+    input?.focus();
+  }
+
+  function cancelConfirm() {
+    confirm = null;
+    input?.focus();
+  }
 
   $effect(() => {
     // Nouvelle liste ou nouveau filtre : on revient en tête.
@@ -126,6 +161,8 @@
       </li>
     {/if}
     {#each list.visible as s, i (s.id)}
+      {@const f = archives.get(s.id)}
+      {@const badge = archivableBadge(f)}
       <li
         role="option"
         aria-selected={i === cursor}
@@ -142,17 +179,104 @@
         <span class="mark">{i === cursor ? "❯" : " "}</span>
         <span class="label" class:untitled={!s.title}>{sessionLabel(s)}</span>
         <span class="info"
-          >{relativeTime(s.modified)} · {formatSize(s.size_bytes)}{s.entrypoint && s.entrypoint !== "cli"
-            ? ` · ${s.entrypoint}`
-            : ""}</span
+          ><span data-testid="session-size">{relativeTime(s.modified)} · {formatSize(f ? diskBytes(f) : s.size_bytes)}</span
+          >{s.entrypoint && s.entrypoint !== "cli" ? ` · ${s.entrypoint}` : ""}{#if badge}<span class="badge" data-testid="archivable-badge"
+              >{` · ${badge}`}</span
+            >{/if}{#if f && f.archives > 0}<span class="archived" data-testid="archived-mark">{" · archivé"}</span>{/if}</span
         >
       </li>
     {/each}
   </ul>
   <div class="rule"></div>
+  {#if confirm}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="confirm"
+      role="alertdialog"
+      aria-label="Confirmation"
+      tabindex="-1"
+      data-testid="archive-confirm"
+      onkeydown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          cancelConfirm();
+        }
+      }}
+    >
+      {#if confirm.kind === "archive"}
+        {@const cf = archives.get(confirm.id)}
+        {#if cf}
+          {#each archiveConfirmText(cf) as line, i (i)}<div class={i === 2 ? "warn" : ""}>{line}</div>{/each}
+        {/if}
+      {:else}
+        <div class="warn">
+          {clearConfirmText(
+            confirm.all ? (archives.data?.all_archive_bytes ?? 0) : (archives.data?.project_archive_bytes ?? 0),
+            confirm.all,
+          )}
+        </div>
+      {/if}
+      <div class="actions">
+        <!-- svelte-ignore a11y_autofocus -->
+        <button data-testid="archive-confirm-ok" autofocus onclick={() => void doConfirm()}
+          >{confirm.kind === "archive" ? "Archiver" : "Supprimer les archives"}</button
+        >
+        <button data-testid="archive-confirm-cancel" onclick={cancelConfirm}>Annuler</button>
+      </div>
+    </div>
+  {:else if selectedSession && fp}
+    <div class="detail" data-testid="session-footprint">
+      <span
+        >fil {formatSize(fp.main_bytes)} · agents {formatSize(fp.subagents_bytes)} ({fp.agents}) · résultats d'outils {formatSize(
+          fp.tool_results_bytes,
+        )}{fp.archives > 0
+          ? ` · archivé : ${fp.archived_agents} agents, ${megabytes(fp.archived_bytes)} (zip ${megabytes(fp.archive_bytes)})`
+          : ""}</span
+      >
+      {#if purge}<span class:soon={purge.soon} data-testid="purge-date">{` · ${purge.text}`}</span>{/if}
+      <span class="actions">
+        {#if fp.archivable_agents > 0}
+          <button
+            data-testid="archive-button"
+            disabled={archives.busy !== null || fp.blocked !== null}
+            title={fp.blocked ?? "Archiver les fils des agents terminés depuis plus de 7 jours"}
+            onclick={() => (confirm = { kind: "archive", id: fp.session_id })}>Archiver les anciens agents</button
+          >
+          {#if fp.blocked}<span class="dim" data-testid="archive-blocked">({fp.blocked})</span>{/if}
+        {/if}
+        {#if fp.archives > 0}
+          <button data-testid="restore-button" disabled={archives.busy !== null} onclick={() => void archives.restore(fp.session_id)}
+            >Restaurer</button
+          >
+        {/if}
+      </span>
+    </div>
+  {/if}
+  {#if archives.busy}
+    <div class="dim" data-testid="archive-busy">
+      {archives.busy === "archive" ? "Archivage…" : archives.busy === "restore" ? "Restauration…" : "Suppression…"}
+    </div>
+  {:else if archives.message}
+    <div class:err={archives.message.error} class:dim={!archives.message.error} data-testid="archive-message">{archives.message.text}</div>
+  {/if}
   <div class="foot">
     ↑/↓ naviguer · Entrée {cursor === -1 ? "démarrer" : "reprendre"}{oncancel ? " · Échap annuler" : ""}
     {#if list.loadMs !== null}· {list.items.length} sessions · {list.loadMs} ms{/if}
+    {#if archives.data && archives.data.all_archive_bytes > 0 && !confirm}
+      <span class="actions">
+        {#if archives.data.project_archive_bytes > 0}
+          <button data-testid="clear-archives" disabled={archives.busy !== null} onclick={() => (confirm = { kind: "clear", all: false })}
+            >Vider les archives du projet ({megabytes(archives.data.project_archive_bytes)})</button
+          >
+        {/if}
+        {#if archives.data.all_archive_bytes > archives.data.project_archive_bytes}
+          <button data-testid="clear-all-archives" disabled={archives.busy !== null} onclick={() => (confirm = { kind: "clear", all: true })}
+            >Vider toutes les archives ({megabytes(archives.data.all_archive_bytes)})</button
+          >
+        {/if}
+      </span>
+    {/if}
   </div>
 </section>
 
@@ -235,5 +359,49 @@
   }
   .err {
     color: var(--t-error);
+  }
+  /* J21 : tailles et archivage. */
+  .badge {
+    color: var(--warn);
+  }
+  .detail,
+  .confirm {
+    color: var(--t-dim);
+    white-space: normal;
+  }
+  .confirm {
+    border-left: 2px solid var(--warn);
+    padding-left: 1ch;
+    color: var(--t-fg);
+  }
+  .confirm .warn,
+  .soon {
+    color: var(--warn);
+  }
+  .actions {
+    display: inline-flex;
+    gap: 1ch;
+    margin-left: 1ch;
+  }
+  .confirm .actions {
+    margin: 2px 0 0;
+  }
+  button {
+    background: transparent;
+    color: var(--t-fg);
+    border: 1px solid var(--rule);
+    font: inherit;
+    line-height: 16px;
+    padding: 0 1ch;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled),
+  button:focus-visible {
+    color: var(--t-lavender);
+    border-color: var(--t-lavender);
+  }
+  button:disabled {
+    color: var(--t-dim);
+    cursor: default;
   }
 </style>
