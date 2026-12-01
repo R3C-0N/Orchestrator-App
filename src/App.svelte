@@ -69,6 +69,7 @@
   import TabBar from "./lib/components/TabBar.svelte";
   import Overview from "./lib/components/Overview.svelte";
   import OrbTab from "./lib/components/orb/OrbTab.svelte";
+  import { markStartupDone, orbLoadTimes } from "./lib/components/orb/lazy";
   import {
     attachGraph,
     copyablePath,
@@ -983,6 +984,7 @@
         followed: orbFollowed?.id ?? null,
         nodes: orbFollowed?.graph?.log.snapshot().nodes ?? [],
         select: orbSelect,
+        loadTimes: orbLoadTimes(),
       }),
     };
   }
@@ -2023,6 +2025,8 @@
     } catch (err) {
       console.warn("ui_ready", describeError(err));
     }
+    // J20 : fin du démarrage ; l'orbe de la colonne peut charger son rendu 3D.
+    markStartupDone();
     // 3. Sans session à reprendre (ni onglets rendus par un redémarrage) : démarrage habituel.
     if (!main && !restoredTabs) {
       try {

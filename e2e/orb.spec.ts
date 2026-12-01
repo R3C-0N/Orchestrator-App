@@ -1,9 +1,12 @@
 /// <reference types="node" />
 // Orbe des fichiers vus (J20 étape B, décision 29), en mode simulé avec le
-// scénario `?orb=basic` (`MockCore.orbScenario`) : petite orbe au pied de la
-// colonne des agents, clic → onglet « Orbe » (un seul), fiche d'un fichier
+// scénario `?orb=basic` (`MockCore.orbScenario`) : grande orbe dans la place
+// libre de la colonne des agents (petite orbe au pied si elle manque), rendu
+// 3D chargé après le démarrage, clic → onglet « Orbe » (un seul), fiche d'un fichier
 // (sélection par le crochet `__orch.orb().select`, sans dépendre de WebGL),
 // Échap ferme la fiche, actions de la fiche, fermeture de l'onglet.
+import { mkdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 
 const URL = "/?mock=demo&rows=6&orb=basic";
@@ -32,20 +35,65 @@ async function ready(page: Page) {
   await expect.poll(async () => (await hook(page)).paths).toContain("src/App.svelte");
 }
 
-test("petite orbe au pied de la colonne des agents", async ({ page }) => {
+test("grande orbe : la place libre sous les groupes, suit la fenêtre ; petite orbe au pied si la place manque", async ({ page }) => {
   await ready(page);
   const col = page.getByTestId("agent-column");
+  const slot = col.getByTestId("orb-slot");
   const orb = col.getByTestId("mini-orb");
-  await expect(orb).toBeVisible();
-  await expect(orb).not.toHaveAttribute("data-nodes", "0");
-  // En bas de la colonne : sous les groupes, sur la ligne du résumé.
-  const c = (await col.boundingBox())!;
-  const o = (await orb.boundingBox())!;
-  const g = (await col.locator(".groups").boundingBox())!;
+  await expect(orb).toHaveAttribute("data-size", "large");
+  const fits = async () => {
+    const s = (await slot.boundingBox())!;
+    const o = (await orb.boundingBox())!;
+    const g = (await col.locator(".groups").boundingBox())!;
+    const f = (await col.locator(".foot").boundingBox())!;
+    return { s, o, g, f };
+  };
+  let { s, o, g, f } = await fits();
+  // Le plus grand cercle qui tient (marge de 14 px), borné à 420.
+  const want = Math.floor(Math.min(Math.min(s.width, s.height) - 28, 420) / 2) * 2;
+  expect(Math.abs(o.width - want)).toBeLessThanOrEqual(1);
+  expect(o.width).toBe(o.height);
+  // Entre les groupes et le pied, centrée ; le résumé reste au pied, seul.
   expect(o.y).toBeGreaterThanOrEqual(g.y + g.height - 1);
-  expect(c.y + c.height - (o.y + o.height)).toBeLessThan(24);
+  expect(o.y + o.height).toBeLessThanOrEqual(f.y + 1);
+  expect(Math.abs(o.x + o.width / 2 - (s.x + s.width / 2))).toBeLessThan(2);
+  await expect(col.locator(".foot").getByTestId("mini-orb")).toHaveCount(0);
+  await expect(col.getByTestId("agent-count")).toBeVisible();
+
+  // Fenêtre moins haute : l'orbe rapetisse avec la place.
+  const before = o.width;
+  await page.setViewportSize({ width: 1100, height: 600 });
+  await expect.poll(async () => (await orb.boundingBox())!.width).toBeLessThan(before);
+  ({ s, o } = await fits());
+  expect(Math.abs(o.width - Math.floor(Math.min(Math.min(s.width, s.height) - 28, 420) / 2) * 2)).toBeLessThanOrEqual(1);
+
+  // Plus de place : petite orbe au pied, sur la ligne du résumé.
+  await page.setViewportSize({ width: 1100, height: 330 });
+  await expect(col.locator(".foot").getByTestId("mini-orb")).toHaveAttribute("data-size", "small");
+  await expect(slot.getByTestId("mini-orb")).toHaveCount(0);
+  const small = (await col.locator(".foot").getByTestId("mini-orb").boundingBox())!;
   const summary = (await col.getByTestId("agent-count").boundingBox())!;
-  expect(Math.abs(summary.y + summary.height / 2 - (o.y + o.height / 2))).toBeLessThan(6);
+  expect(small.width).toBe(56);
+  expect(Math.abs(summary.y + summary.height / 2 - (small.y + small.height / 2))).toBeLessThan(6);
+
+  // La place revient : la grande orbe aussi.
+  await page.setViewportSize({ width: 1100, height: 760 });
+  await expect(col.getByTestId("orb-slot").getByTestId("mini-orb")).toHaveAttribute("data-size", "large");
+});
+
+test("grande orbe : glisser la fait tourner sans ouvrir l'onglet ; un clic l'ouvre", async ({ page }) => {
+  await ready(page);
+  const orb = page.getByTestId("orb-slot").getByTestId("mini-orb");
+  await expect(orb.locator("canvas")).toHaveCount(1, { timeout: 15_000 });
+  const b = (await orb.boundingBox())!;
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(b.x + b.width / 2 + 40, b.y + b.height / 2 + 10, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  expect((await hook(page)).open).toBe(false);
+  await orb.click();
+  await expect(page.getByTestId("orb-tab")).toBeVisible();
 });
 
 test("clic → onglet « Orbe » ; fiche d'un fichier ; Échap ; un seul onglet ; fermeture", async ({ page }) => {
@@ -129,22 +177,46 @@ test("onglet neuf sans conversation : l'orbe suit l'onglet actif (vide)", async 
  */
 const ORB_3D_REQUEST = /graph3d\/(Orb\.svelte|engine\.ts)|node_modules\/\.vite\/deps\/three|\/assets\/(Orb|engine|three)-[^/]*\.js/;
 
-test("conversation sans visite en direct : sphère CSS, `three` pas chargé", async ({ page }) => {
+test("petite orbe sans visite en direct : sphère CSS, `three` pas chargé", async ({ page }) => {
   const loaded: string[] = [];
   const all: string[] = [];
   page.on("request", (r) => {
     all.push(r.url());
     if (ORB_3D_REQUEST.test(r.url())) loaded.push(r.url());
   });
+  // Fenêtre basse : pas de place pour la grande orbe.
+  await page.setViewportSize({ width: 1100, height: 330 });
   await page.goto("/?mock=demo&rows=40");
-  await expect(page.getByTestId("mini-orb")).toBeVisible();
+  const orb = page.getByTestId("mini-orb");
+  await expect(orb).toHaveAttribute("data-size", "small");
   // L'historique simulé contient des appels d'outils (visites rejouées) : des nœuds, pas de rendu 3D.
-  await expect(page.getByTestId("mini-orb")).not.toHaveAttribute("data-nodes", "0");
+  await expect(orb).not.toHaveAttribute("data-nodes", "0");
   await page.waitForTimeout(2500);
-  await expect(page.getByTestId("mini-orb").locator("canvas")).toHaveCount(0);
+  await expect(orb.locator("canvas")).toHaveCount(0);
   // L'écoute a bien vu le démarrage (sinon la liste vide ne prouverait rien).
   expect(all.some((u) => /\/src\/main\.ts|\/assets\/index-[^/]*\.js/.test(u))).toBe(true);
   expect(loaded).toEqual([]);
+});
+
+test("grande orbe sans visite en direct : rendu 3D chargé après le démarrage, nœuds rejoués visibles", async ({ page }) => {
+  const loaded: string[] = [];
+  page.on("request", (r) => {
+    if (ORB_3D_REQUEST.test(r.url())) loaded.push(r.url());
+  });
+  await page.goto("/?mock=demo&rows=40");
+  const orb = page.getByTestId("orb-slot").getByTestId("mini-orb");
+  await expect(orb).toHaveAttribute("data-size", "large");
+  await expect(orb).not.toHaveAttribute("data-nodes", "0");
+  await expect(orb.locator("canvas")).toHaveCount(1, { timeout: 15_000 });
+  await expect(orb.getByTestId("mini-orb-gl")).toHaveAttribute("data-active", "true");
+  expect(loaded.length).toBeGreaterThan(0);
+  // Demandé après la fin du démarrage (`ui_ready`), jamais pendant.
+  const t = await page.evaluate(
+    () => (window as unknown as { __orch: { orb: () => { loadTimes: { startupAt: number | null; requestedAt: number | null } } } }).__orch.orb().loadTimes,
+  );
+  expect(t.startupAt).not.toBeNull();
+  expect(t.requestedAt).not.toBeNull();
+  expect(t.requestedAt!).toBeGreaterThanOrEqual(t.startupAt!);
 });
 
 test("motif des requêtes du rendu 3D : développement et build de production", () => {
@@ -232,4 +304,35 @@ test("glisser un onglet sur l'onglet « Orbe » : il passe en dernière place, l
   await page.mouse.move(first.x + 4, first.y + first.height / 2, { steps: 8 });
   await page.mouse.up();
   await expect.poll(ids).toEqual([before[1], before[0], before[2]]);
+});
+
+/**
+ * Captures de la colonne avec la grande orbe, thèmes clair et sombre (dossier
+ * non versionné `.claude-work/graph3d/`, à regarder à la main).
+ */
+test("captures : colonne avec la grande orbe, clair et sombre", async ({ page }) => {
+  const out = fileURLToPath(new globalThis.URL("../.claude-work/graph3d/", import.meta.url));
+  mkdirSync(out, { recursive: true });
+  for (const [name, url] of [
+    ["direct", URL],
+    ["reprise", "/?mock=demo&rows=40"],
+  ] as const) {
+    await page.goto(url);
+    const col = page.getByTestId("agent-column");
+    const orb = col.getByTestId("orb-slot").getByTestId("mini-orb");
+    await expect(orb.locator("canvas")).toHaveCount(1, { timeout: 15_000 });
+    await page.waitForTimeout(1500);
+    for (const theme of ["sombre", "clair"] as const) {
+      const now = await page.evaluate(() => document.documentElement.dataset.theme);
+      if ((theme === "clair") !== (now === "light")) await page.getByTestId("theme-toggle").click();
+      await page.waitForTimeout(300);
+      await col.screenshot({ path: `${out}colonne-${name}-${theme}.png` });
+    }
+    // Taille moyenne (≈ 170 px) : fenêtre plus basse.
+    await page.setViewportSize({ width: 1100, height: 520 });
+    await page.waitForTimeout(800);
+    await col.screenshot({ path: `${out}colonne-${name}-moyenne-clair.png` });
+    await page.setViewportSize({ width: 1100, height: 760 });
+    if ((await page.evaluate(() => document.documentElement.dataset.theme)) === "light") await page.getByTestId("theme-toggle").click();
+  }
 });

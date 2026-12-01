@@ -100,6 +100,30 @@ export function orbScope<T extends { id: number; kind: TabKind }>(
   return snapshotTab(tabs, active, lastConversation);
 }
 
+// --- orbe de la colonne des agents -----------------------------------------------
+
+/** Diamètre en dessous duquel l'orbe de la colonne redevient la petite orbe du pied. */
+export const ORB_FIT_MIN = 96;
+/** Diamètre au-delà duquel rien ne grandit plus (coût de dessin). */
+export const ORB_FIT_MAX = 420;
+/** Diamètre à partir duquel les libellés au survol sont permis. */
+export const ORB_LABELS_MIN = 240;
+/** Marge autour de l'orbe dans son emplacement (halo CSS compris). */
+export const ORB_FIT_PAD = 14;
+
+/**
+ * Orbe de la colonne (décision 29) : diamètre du plus grand cercle qui tient
+ * dans l'emplacement libre `w × h` (px) sous les groupes, marge déduite,
+ * borné à `ORB_FIT_MAX`, arrondi au pixel pair (canvas net). `null` : trop
+ * petit (sous `ORB_FIT_MIN`), la petite orbe du pied revient.
+ */
+export function orbFit(w: number, h: number): number | null {
+  if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
+  const d = Math.min(w, h) - 2 * ORB_FIT_PAD;
+  if (d < ORB_FIT_MIN) return null;
+  return Math.floor(Math.min(d, ORB_FIT_MAX) / 2) * 2;
+}
+
 /** Cible de Ctrl+C dans l'onglet « Orbe ». */
 export type OrbInterruptTarget =
   /** La conversation suivie est l'onglet courant : chemin ordinaire de Ctrl+C. */

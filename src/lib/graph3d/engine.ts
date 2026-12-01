@@ -31,6 +31,8 @@ export interface OrbOptions {
   labels?: boolean;
   /** Rotation et zoom à la souris. Vrai en `full`. */
   interactive?: boolean;
+  /** Zoom à la molette quand `interactive` (vrai par défaut) ; faux pour l'orbe de la colonne. */
+  zoom?: boolean;
   /** Mouvement réduit forcé (sinon suit `prefers-reduced-motion`). */
   reducedMotion?: boolean;
   /** Clic sur un nœud. */
@@ -176,6 +178,7 @@ export class OrbView {
       bloom: options.bloom ?? DEFAULT_BLOOM,
       labels: options.labels ?? !this.mini,
       interactive: options.interactive ?? !this.mini,
+      zoom: options.zoom ?? true,
       continuous: options.continuous ?? !this.mini,
       onNodeClick: options.onNodeClick,
     };
@@ -340,6 +343,7 @@ export class OrbView {
       this.controls.enablePan = false;
       this.controls.rotateSpeed = 0.55;
       this.controls.zoomSpeed = 0.7;
+      this.controls.enableZoom = this.opts.zoom;
       this.controls.minDistance = 2.2;
       this.controls.maxDistance = 9;
       this.controls.addEventListener("start", this.wake);
@@ -515,9 +519,14 @@ export class OrbView {
     const dt = Math.min(Math.max(t - this.lastFrame, 0), 100);
     this.lastFrame = t;
     const c0 = performance.now();
+    /** La disposition bouge encore : l'image suivante est due (borné : elle converge). */
+    let settling = false;
     if (!this.paused) {
       this.clock += dt;
-      if (this.layout.step()) this.linksDirty = true;
+      if (this.layout.step()) {
+        this.linksDirty = true;
+        settling = true;
+      }
       this.state.update(this.clock);
       if (!this.reduced) this.root.rotation.y += dt * 0.00005;
     }
@@ -559,7 +568,9 @@ export class OrbView {
     }
     // En pause, on ne continue que le temps d'une interaction.
     // Vue non continue (petite orbe) : de même, figée hors des réveils.
-    if ((!this.paused && this.opts.continuous) || performance.now() < this.wakeUntil) this.schedule();
+    // La disposition qui converge (flux rechargé, grand graphe rejoué) va
+    // jusqu'au repos, puis plus rien.
+    if ((!this.paused && (this.opts.continuous || settling)) || performance.now() < this.wakeUntil) this.schedule();
   };
 
   private resize(): void {

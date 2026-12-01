@@ -26,9 +26,13 @@
   // - `detail` : clic sur un agent → sa conversation à la place de la liste
   //   (maquette J15, vue détaillée), faux par défaut (fil déroulé sur place).
   // - `selected` (bindable) : `tool_use_id` de l'agent affiché en détail.
-  // - `orb` (J20 étape B) : petite orbe des fichiers vus, au pied de la
-  //   colonne (flux, tour en cours, pause, ouverture de l'onglet « Orbe ») ;
-  //   absente si `null` (onglet d'amélioration, sélecteurs).
+  // - `orb` (J20 étape B) : orbe des fichiers vus (flux, tour en cours,
+  //   pause, ouverture de l'onglet « Orbe ») ; absente si `null` (onglet
+  //   d'amélioration, sélecteurs). Elle occupe la place libre sous les
+  //   groupes (plus grand cercle qui tient, `orbFit`, suivi par un
+  //   ResizeObserver : fenêtre, groupes ouverts ou fermés) ; si cette place
+  //   est trop petite (ou en vue détaillée d'un agent), petite orbe au pied,
+  //   à côté du résumé (décision 29, demande du 2026-12-01).
   //
   // Coût : l'horloge d'une seconde (`render/clock`) n'est lue que tant qu'un
   // agent tourne ; une colonne d'agents finis ne se redessine plus.
@@ -40,6 +44,7 @@
   import AgentCard from "./AgentCard.svelte";
   import AgentDetail from "./AgentDetail.svelte";
   import MiniOrb from "../orb/MiniOrb.svelte";
+  import { orbFit } from "../../state/orb";
   import type { GraphFeed } from "../../graph/feed";
   import { WAITING_GLYPH, agentSummary, groupAgents, isLive, waitingIds } from "./agentView";
 
@@ -66,6 +71,22 @@
     selected?: string | null;
     orb?: { feed: GraphFeed | null; busy: boolean; paused: boolean; onopen: () => void } | null;
   } = $props();
+
+  /** Emplacement libre sous les groupes, et diamètre de l'orbe qui y tient (`null` : petite orbe). */
+  let slot: HTMLDivElement | undefined = $state();
+  let orbDiameter: number | null = $state(null);
+  $effect(() => {
+    const el = slot;
+    if (!el) {
+      orbDiameter = null;
+      return;
+    }
+    const measure = () => (orbDiameter = orbFit(el.clientWidth, el.clientHeight));
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
 
   const agents = $derived(store.agents);
   const anyLive = $derived(agents.some(isLive));
@@ -265,9 +286,16 @@
     )}
     {@render group("done", "Terminés", BULLET, "ok", over, doneOpen, toggleDone, "Aucun agent terminé", false)}
   </div>
+  {#if orb}
+    <div class="orb-slot" data-testid="orb-slot" bind:this={slot}>
+      {#if orbDiameter !== null}
+        <MiniOrb feed={orb.feed} busy={orb.busy || anyLive} paused={orb.paused} onopen={orb.onopen} diameter={orbDiameter} />
+      {/if}
+    </div>
+  {/if}
   {/if}
   <div class="foot">
-    {#if orb}
+    {#if orb && (current || orbDiameter === null)}
       <MiniOrb feed={orb.feed} busy={orb.busy || anyLive} paused={orb.paused} onopen={orb.onopen} />
     {/if}
     <span class="summary" data-testid="agent-count">{summary}</span>
@@ -304,6 +332,18 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+  /* Avec l'orbe : les groupes prennent leur hauteur (défilent si elle manque), l'orbe le reste. */
+  .agents:has(.orb-slot) .groups {
+    flex: 0 1 auto;
+  }
+  .orb-slot {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
   }
   .group {
     display: flex;

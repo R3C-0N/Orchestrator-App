@@ -14,6 +14,9 @@
     bloom = DEFAULT_BLOOM,
     paused = false,
     label = "Graphe des fichiers lus par les agents",
+    labels,
+    interactive,
+    zoom,
     onNodeClick,
     onerror,
   }: {
@@ -22,6 +25,12 @@
     bloom?: number;
     paused?: boolean;
     label?: string;
+    /** Libellés au survol (défaut du moteur : vrai en `full`). Lu au montage. */
+    labels?: boolean;
+    /** Rotation à la souris (défaut du moteur : vrai en `full`). Lu au montage. */
+    interactive?: boolean;
+    /** Zoom à la molette quand `interactive`. Lu au montage. */
+    zoom?: boolean;
     onNodeClick?: (node: GraphNode) => void;
     /** Moteur impossible à créer (WebGL indisponible) : la vue reste vide. */
     onerror?: (err: unknown) => void;
@@ -33,7 +42,7 @@
   onMount(() => {
     let v: OrbView;
     try {
-      v = new OrbView(host, { size, bloom, onNodeClick: (n) => onNodeClick?.(n) });
+      v = new OrbView(host, { size, bloom, labels, interactive, zoom, onNodeClick: (n) => onNodeClick?.(n) });
     } catch (err) {
       console.warn("orbe : rendu 3D indisponible", err);
       onerror?.(err);
