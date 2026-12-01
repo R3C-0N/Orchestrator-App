@@ -16,6 +16,7 @@
     label = "Graphe des fichiers lus par les agents",
     labels,
     interactive,
+    continuous,
     zoom,
     onNodeClick,
     onerror,
@@ -29,6 +30,8 @@
     labels?: boolean;
     /** Rotation à la souris (défaut du moteur : vrai en `full`). Lu au montage. */
     interactive?: boolean;
+    /** Dessin continu (défaut du moteur : vrai en `full`) ; sinon quelques secondes après chaque événement. Lu au montage. */
+    continuous?: boolean;
     /** Zoom à la molette quand `interactive`. Lu au montage. */
     zoom?: boolean;
     onNodeClick?: (node: GraphNode) => void;
@@ -42,7 +45,7 @@
   onMount(() => {
     let v: OrbView;
     try {
-      v = new OrbView(host, { size, bloom, labels, interactive, zoom, onNodeClick: (n) => onNodeClick?.(n) });
+      v = new OrbView(host, { size, bloom, labels, interactive, continuous, zoom, onNodeClick: (n) => onNodeClick?.(n) });
     } catch (err) {
       console.warn("orbe : rendu 3D indisponible", err);
       onerror?.(err);

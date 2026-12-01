@@ -23,14 +23,15 @@
   3D **après le démarrage** (`afterStartup`, puis un moment libre) même sans
   visite en direct, pour montrer les nœuds rejoués (sans éclat) au lieu d'une
   grosse sphère vide ; rotation au glisser (sans zoom), libellés au survol à
-  partir de `ORB_LABELS_MIN` ; un clic simple (sans glisser) ouvre l'onglet
+  partir de `ORB_LABELS_MIN` ; dessin continu (`orbContinuous`), sans se
+  figer entre deux événements ; un clic simple (sans glisser) ouvre l'onglet
   « Orbe ». Disque sombre propre à la sphère (canvas arrondi), halo CSS
   autour : lisible sur fond clair comme sombre, sans rectangle.
 -->
 <script lang="ts">
   import type { GraphFeed } from "../../graph/feed";
   import type { RecordedFeed } from "../../graph/record";
-  import { ORB_LABELS_MIN } from "../../state/orb";
+  import { ORB_LABELS_MIN, orbContinuous } from "../../state/orb";
   import { afterStartup, loadOrb, loadedOrb, whenQuiet, type OrbModule } from "./lazy";
 
   let {
@@ -173,6 +174,7 @@
           paused={paused || !active3d}
           {labels}
           interactive={large}
+          continuous={orbContinuous(diameter)}
           zoom={false}
           label="Orbe des fichiers vus"
           onerror={() => (failed = true)}
