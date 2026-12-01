@@ -798,6 +798,77 @@ async fn success_fast_forwards_main_with_branch_commits_only() {
     assert_eq!(sh(&cfg.dir, &["status", "--porcelain"]), "");
 }
 
+/// Dépendance ajoutée à la base (2026-12-01 : `three` ajouté à `main` par
+/// J20, `node_modules` du clone resté à l'état du 25 novembre ; la session,
+/// incapable de compiler, a lancé `npm install` dans le clone et le contrôle
+/// des dépendances a refusé le cycle) : le pipeline relance `npm ci` dans le
+/// clone avant la session, le contrôle reste en place et le cycle aboutit.
+#[tokio::test]
+async fn dependency_added_to_base_reinstalls_clone_deps_before_session() {
+    use orchestrator_lib::selfupdate::pipeline::{clone_deps_fresh, DEPS_STAMP};
+    let root = TempRoot::new("deps-base");
+    let (cfg, _, _) = ready_clone(&root).await;
+    // `node_modules` du clone installé avant le témoin (ancienne version).
+    write(&cfg.dir, "node_modules/old/index.js", "x\n");
+    // Dépendance ajoutée à `main` (rattrapage du clone, nouvelle base).
+    write(&cfg.dir, "package-lock.json", "{\"three\":\"0.187.0\"}\n");
+    sh(&cfg.dir, &["add", "--", "package-lock.json"]);
+    sh(
+        &cfg.dir,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "ajoute three",
+            "--",
+            "package-lock.json",
+        ],
+    );
+    // Fichier tel que git l'extrait (`core.autocrlf` de l'utilisateur), comme
+    // après le `merge --ff-only` du rattrapage.
+    std::fs::remove_file(cfg.dir.join("package-lock.json")).unwrap();
+    sh(&cfg.dir, &["checkout", "--", "package-lock.json"]);
+    let base = main_of(&cfg);
+    assert!(!clone_deps_fresh(&cfg.dir));
+
+    let clone = cfg.dir.clone();
+    let seen: Arc<Mutex<Option<bool>>> = Arc::default();
+    let seen_w = seen.clone();
+    let host = Arc::new(FakeHost {
+        commits: vec![commit_src(vec![("src/a.txt", "a\n")], "a")],
+        // Pendant la session : dépendances du clone à jour pour la base.
+        extra: Some(Box::new(move |_| {
+            *seen_w.lock().unwrap() = Some(clone_deps_fresh(&clone));
+        })),
+        switch_ok: true,
+        ..Default::default()
+    });
+    let tc = Arc::new(FakeToolchain::new());
+    let p = pipeline(&root, cfg.clone(), host.clone(), tc.clone());
+    let (out, log) = run(&p, "après three").await;
+    assert!(
+        matches!(out, ImproveOutcome::Merged { .. }),
+        "{out:?} / {:?}",
+        log.last()
+    );
+    assert_eq!(*seen.lock().unwrap(), Some(true), "npm ci avant la session");
+    assert_eq!(*tc.installs.lock().unwrap(), std::slice::from_ref(&cfg.dir));
+    assert_eq!(*host.junction_seen.lock().unwrap(), Some(true));
+    assert!(cfg.dir.join("node_modules").join(DEPS_STAMP).is_file());
+    assert_eq!(sh(&cfg.dir, &["rev-parse", "main~1"]), base);
+
+    // Cycle suivant, même `package-lock.json` : pas de nouvelle installation.
+    let host = Arc::new(success_host(vec![commit_src(
+        vec![("src/b.txt", "b\n")],
+        "b",
+    )]));
+    let p = pipeline(&root, cfg.clone(), host, tc.clone());
+    let (out, _) = run(&p, "encore").await;
+    assert!(matches!(out, ImproveOutcome::Merged { .. }), "{out:?}");
+    assert_eq!(tc.installs.lock().unwrap().len(), 1);
+    assert!(clone_deps_fresh(&cfg.dir));
+}
+
 #[tokio::test]
 async fn autocrlf_true_does_not_dirty_tree() {
     let root = TempRoot::new("crlf");

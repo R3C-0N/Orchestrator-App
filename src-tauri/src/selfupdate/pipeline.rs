@@ -1043,6 +1043,31 @@ impl Drop for ReadOnly {
     }
 }
 
+/// Témoin des dépendances du clone, dans son `node_modules` : empreinte du
+/// `package-lock.json` pour lequel le pipeline y a lancé `npm ci` (effacé par
+/// le `npm ci` suivant, réécrit après son succès).
+pub const DEPS_STAMP: &str = ".orchestrator-deps";
+
+/// Empreinte (SHA-256 en hexadécimal) du `package-lock.json` de `dir`, ou
+/// `absent`.
+fn lock_print(dir: &Path) -> String {
+    match std::fs::read(dir.join("package-lock.json")) {
+        Ok(b) => Sha256::digest(&b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect(),
+        Err(_) => "absent".into(),
+    }
+}
+
+/// Le `node_modules` du clone a été installé pour son `package-lock.json`
+/// actuel (témoin `DEPS_STAMP` à jour). Faux sans témoin : un clone installé
+/// avant ce témoin est réinstallé une fois.
+pub fn clone_deps_fresh(clone: &Path) -> bool {
+    std::fs::read_to_string(clone.join("node_modules").join(DEPS_STAMP))
+        .is_ok_and(|s| s.trim() == lock_print(clone))
+}
+
 fn sha256_file(p: &Path) -> Option<Vec<u8>> {
     std::fs::read(p).ok().map(|b| Sha256::digest(&b).to_vec())
 }
@@ -2167,6 +2192,13 @@ impl Pipeline {
 
     /// `node_modules` du worktree : jonction vers celui du clone si
     /// `package-lock.json` est identique, sinon `npm ci`.
+    ///
+    /// `node_modules` du clone absent, ou installé pour un autre
+    /// `package-lock.json` (`main` rattrapé ou avancé depuis : le 2026-12-01,
+    /// `three`, ajouté à `main` par J20, manquait au clone ; la session,
+    /// incapable de compiler, l'a installé elle-même et le contrôle des
+    /// dépendances a refusé le cycle) : `npm ci` dans le clone par le
+    /// pipeline, avant la session et avant l'instantané de ce contrôle.
     async fn prepare_deps(
         &self,
         clone: &Path,
@@ -2175,13 +2207,17 @@ impl Pipeline {
     ) -> Result<(), Stop> {
         let failed = fail(ImproveStep::Preparing);
         let clone_nm = clone.join("node_modules");
-        if !clone_nm.is_dir() {
+        let lock = |d: &Path| std::fs::read(d.join("package-lock.json")).ok();
+        let same = lock(clone) == lock(wt);
+        if !clone_nm.is_dir() || (same && !clone_deps_fresh(clone)) {
             guarded(cancel, self.toolchain.install_deps(clone))
                 .await?
                 .map_err(|e| failed(format!("dépendances du clone : {e}")))?;
+            std::fs::create_dir_all(&clone_nm)
+                .and_then(|()| std::fs::write(clone_nm.join(DEPS_STAMP), lock_print(clone)))
+                .map_err(|e| failed(format!("témoin des dépendances du clone : {e}")))?;
         }
-        let lock = |d: &Path| std::fs::read(d.join("package-lock.json")).ok();
-        if clone_nm.is_dir() && lock(clone) == lock(wt) {
+        if clone_nm.is_dir() && same {
             link_dir(&wt.join("node_modules"), &clone_nm)
                 .await
                 .map_err(&failed)
