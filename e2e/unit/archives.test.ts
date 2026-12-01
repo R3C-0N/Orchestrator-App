@@ -66,7 +66,18 @@ describe("archivage : textes", () => {
     expect(t).toContain("claude.ai");
     expect(t).toContain("Restaurer");
     expect(archiveConfirmText(fp({ archivable_agents: 4, archivable_bytes: MB })).join("\n")).toContain("4 fils d'agents terminés");
-    expect(clearConfirmText(20 * MB, false)).toContain("les archives de ce projet (20 Mo)");
+    expect(clearConfirmText(20 * MB, false)).toContain("les archives terminées de ce projet (20 Mo)");
     expect(clearConfirmText(20 * MB, true)).toContain("tous les projets");
+    expect(clearConfirmText(20 * MB, false)).not.toContain("à terminer");
+    expect(clearConfirmText(20 * MB, false, 3 * MB)).toContain("Les archives « à terminer » (3,0 Mo) sont gardées.");
+  });
+
+  it("terminer un archivage en attente : pas de « 0 fil »", () => {
+    const t = archiveConfirmText(fp({ pending_archives: 1 })).join("\n");
+    expect(t).toContain("Terminer l'archivage en attente (1 archive déjà écrite et vérifiée)");
+    expect(t).not.toMatch(/Archiver 0/);
+    expect(t).toContain("SendMessage");
+    // Agents archivables et archive en attente : texte d'archivage habituel.
+    expect(archiveConfirmText(fp({ pending_archives: 1, archivable_agents: 2, archivable_bytes: MB })).join("\n")).toContain("Archiver 2 fils");
   });
 });

@@ -42,6 +42,13 @@ export function purgeText(purgeAt: number | null, days: number, now = Date.now()
 /** Texte de confirmation de l'archivage : ce qu'on gagne et ce qu'on perd. */
 export function archiveConfirmText(f: SessionFootprint): string[] {
   const n = f.archivable_agents;
+  if (n === 0 && f.pending_archives > 0)
+    return [
+      `Terminer l'archivage en attente (${f.pending_archives} archive${f.pending_archives > 1 ? "s" : ""} déjà écrite${f.pending_archives > 1 ? "s" : ""} et vérifiée${f.pending_archives > 1 ? "s" : ""}) : supprimer les originaux encore identiques à leur contenu archivé.`,
+      "Un original modifié depuis est gardé.",
+      "Ensuite, SendMessage vers ces agents échoue et leur détail n'est plus visible sur claude.ai, jusqu'à « Restaurer ».",
+      "Les sessions ouvertes dans une autre fenêtre ou une autre instance de l'app ne sont pas détectées (seulement si elles ont écrit depuis 10 min) : fermez-les avant.",
+    ];
   return [
     `Archiver ${n} fil${n > 1 ? "s" : ""} d'agent${n > 1 ? "s" : ""} terminé${n > 1 ? "s" : ""} depuis plus de 7 jours (${megabytes(f.archivable_bytes)}), et les résultats d'outils qu'eux seuls citent, dans une archive zip de l'app.`,
     "La session se reprend normalement : le fil principal et la liste des agents restent.",
@@ -52,6 +59,7 @@ export function archiveConfirmText(f: SessionFootprint): string[] {
 }
 
 /** Texte de confirmation de « Vider les archives ». */
-export function clearConfirmText(bytes: number, all: boolean): string {
-  return `Supprimer définitivement ${all ? "toutes les archives (tous les projets)" : "les archives de ce projet"} (${megabytes(bytes)}) ? Les fils d'agents archivés ne pourront plus être restaurés.`;
+export function clearConfirmText(bytes: number, all: boolean, pendingBytes = 0): string {
+  const kept = pendingBytes > 0 ? ` Les archives « à terminer » (${megabytes(pendingBytes)}) sont gardées.` : "";
+  return `Supprimer définitivement ${all ? "toutes les archives terminées (tous les projets)" : "les archives terminées de ce projet"} (${megabytes(bytes)}) ? Les fils d'agents archivés ne pourront plus être restaurés.${kept}`;
 }

@@ -193,6 +193,7 @@ test.describe("archivage des fils d'agents", () => {
     cleanup_from_settings: false,
     project_archive_bytes: 2 * MB,
     all_archive_bytes: 2 * MB,
+    pending_archive_bytes: 0,
   });
   type Calls = { cmd: string; args: unknown }[];
   const calls = (page: Page) =>

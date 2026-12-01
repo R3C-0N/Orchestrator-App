@@ -724,9 +724,11 @@ fn failed_deletion_is_pending_then_finished() {
     );
     let fp = project_footprint(&fx.roots, CWD, &[], 30).unwrap();
     assert_eq!((fp[0].pending_archives, fp[0].archives), (1, 1));
-    assert!(
-        archives_bytes(&fx.roots, None) > 0,
-        "visible dans « Vider les archives »"
+    assert!(pending_bytes(&fx.roots, None) > 0, "à terminer : signalée");
+    assert_eq!(
+        archives_bytes(&fx.roots, None),
+        0,
+        "« Vider » ne la compte pas"
     );
     held.borrow_mut().take();
     // « Terminer » : le bouton d'archivage reprend l'archive vérifiée.

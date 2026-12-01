@@ -487,9 +487,19 @@ pub fn archived_threads(roots: &Roots, cwd: &str, session_id: &str) -> Res<Vec<S
 /// Taille totale des zip terminés : du projet (`Some(nom encodé)`) ou de
 /// tous.
 pub fn archives_bytes(roots: &Roots, project: Option<&str>) -> u64 {
+    zip_bytes_in(roots, project, ArchiveState::Done)
+}
+
+/// Taille des zip « à terminer » (`verified`), que « Vider les archives »
+/// ne supprime pas : du projet ou de tous.
+pub fn pending_bytes(roots: &Roots, project: Option<&str>) -> u64 {
+    zip_bytes_in(roots, project, ArchiveState::Verified)
+}
+
+fn zip_bytes_in(roots: &Roots, project: Option<&str>, state: ArchiveState) -> u64 {
     let mut total = 0;
     for_each_manifest(roots, project, |p, m| {
-        if matches!(m.state, ArchiveState::Done | ArchiveState::Verified) {
+        if m.state == state {
             total += std::fs::metadata(p.with_file_name(&m.zip))
                 .map(|m| m.len())
                 .unwrap_or(0);

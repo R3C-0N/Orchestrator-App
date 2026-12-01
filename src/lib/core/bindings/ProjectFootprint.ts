@@ -14,6 +14,12 @@ cleanup_period_days: number,
  */
 cleanup_from_settings: boolean, 
 /**
- * Taille des archives du projet et de tous les projets.
+ * Taille des archives terminées (supprimées par « Vider les archives »)
+ * du projet et de tous les projets.
  */
-project_archive_bytes: number, all_archive_bytes: number, };
+project_archive_bytes: number, all_archive_bytes: number, 
+/**
+ * Archives « à terminer » (`verified`) de tous les projets : pas
+ * supprimées par « Vider les archives ».
+ */
+pending_archive_bytes: number, };

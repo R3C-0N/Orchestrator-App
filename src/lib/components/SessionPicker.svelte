@@ -223,12 +223,17 @@
           {clearConfirmText(
             confirm.all ? (archives.data?.all_archive_bytes ?? 0) : (archives.data?.project_archive_bytes ?? 0),
             confirm.all,
+            archives.data?.pending_archive_bytes ?? 0,
           )}
         </div>
       {/if}
       <div class="actions">
         <button data-testid="archive-confirm-ok" onclick={() => void doConfirm()}
-          >{confirm.kind === "archive" ? "Archiver" : "Supprimer les archives"}</button
+          >{confirm.kind === "clear"
+            ? "Supprimer les archives"
+            : archives.get(confirm.id)?.archivable_agents === 0
+              ? "Terminer l'archivage"
+              : "Archiver"}</button
         >
         <!-- Focus par défaut sur « Annuler » : Entrée ne détruit rien. -->
         <!-- svelte-ignore a11y_autofocus -->

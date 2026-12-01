@@ -244,8 +244,16 @@ fn write_file_synced(p: &Path, data: &[u8], create_new: bool) -> std::io::Result
     Ok(f)
 }
 
-/// Relit le zip et le compare au manifeste. Renvoie les données par chemin.
-fn verify_zip(zip_path: &Path, m: &Manifest) -> Res<Vec<zip::ZipEntry>> {
+/// Zip relu et vérifié : entrées, taille et SHA-256 des octets vérifiés.
+struct VerifiedZip {
+    entries: Vec<zip::ZipEntry>,
+    len: u64,
+    sha256: String,
+}
+
+/// Relit le zip et le compare au manifeste. Renvoie les entrées, et la
+/// taille et le SHA-256 des octets mêmes qui ont été vérifiés.
+fn verify_zip(zip_path: &Path, m: &Manifest) -> Res<VerifiedZip> {
     let bytes = std::fs::read(zip_path).map_err(|e| io_err("relecture du zip", e))?;
     let entries =
         zip::read_zip(&bytes, m.original_bytes()).map_err(|e| io_err("zip invalide", e))?;
@@ -268,7 +276,11 @@ fn verify_zip(zip_path: &Path, m: &Manifest) -> Res<Vec<zip::ZipEntry>> {
             )));
         }
     }
-    Ok(entries)
+    Ok(VerifiedZip {
+        entries,
+        len: bytes.len() as u64,
+        sha256: sha_hex(&bytes),
+    })
 }
 
 /// Zip d'un manifeste : nom `*.zip` sans séparateur, dans le dossier du
@@ -420,11 +432,9 @@ pub fn archive(roots: &Roots, cwd: &str, session_id: &str, open: &[String]) -> R
     write_file_synced(&tmp, &bytes, true).map_err(|e| cancel(io_err("écriture du zip", e)))?;
     std::fs::rename(&tmp, &zip_path).map_err(|e| cancel(io_err("écriture du zip", e)))?;
     drop(bytes);
-    verify_zip(&zip_path, &m).map_err(cancel)?;
-    let zip_bytes = std::fs::read(&zip_path).map_err(|e| cancel(io_err("relecture du zip", e)))?;
-    m.zip_bytes = zip_bytes.len() as u64;
-    m.zip_sha256 = sha_hex(&zip_bytes);
-    drop(zip_bytes);
+    let v = verify_zip(&zip_path, &m).map_err(cancel)?;
+    m.zip_bytes = v.len;
+    m.zip_sha256 = v.sha256;
     hook(Stage::Verified, &zip_path);
 
     // Originaux inchangés depuis leur lecture ?
@@ -522,7 +532,7 @@ fn restore_one(
     mut m: Manifest,
 ) -> Res<(u32, u64)> {
     let zip_path = zip_of(man_path, &m)?;
-    let entries = verify_zip(&zip_path, &m)?;
+    let entries = verify_zip(&zip_path, &m)?.entries;
     // `verified` : suppression interrompue, des originaux peuvent rester.
     let resume = matches!(m.state, ArchiveState::Restoring | ArchiveState::Verified);
     let targets: Vec<PathBuf> = m

@@ -87,11 +87,16 @@ pub struct ProjectFootprint {
     pub cleanup_period_days: u32,
     /// Vrai si la valeur vient des réglages de l'utilisateur.
     pub cleanup_from_settings: bool,
-    /// Taille des archives du projet et de tous les projets.
+    /// Taille des archives terminées (supprimées par « Vider les archives »)
+    /// du projet et de tous les projets.
     #[ts(type = "number")]
     pub project_archive_bytes: u64,
     #[ts(type = "number")]
     pub all_archive_bytes: u64,
+    /// Archives « à terminer » (`verified`) de tous les projets : pas
+    /// supprimées par « Vider les archives ».
+    #[ts(type = "number")]
+    pub pending_archive_bytes: u64,
 }
 
 /// Réponse de `archive_subagents`.
@@ -183,6 +188,7 @@ pub fn footprint_of(roots: &Roots, cwd: &str, open: &[String]) -> archive::Res<P
             .map(|p| archive::archives_bytes(roots, Some(&p)))
             .unwrap_or(0),
         all_archive_bytes: archive::archives_bytes(roots, None),
+        pending_archive_bytes: archive::pending_bytes(roots, None),
     })
 }
 
