@@ -232,6 +232,10 @@ test("message du mobile : affiché une fois avec sa marque ; écho de l'app non 
   await page.locator(PROMPT).focus();
   await page.locator(PROMPT).fill("message tapé dans l'app");
   await page.locator(PROMPT).press("Enter");
+  // Attendre que le message soit dans le fil, puis le repos : `Idle` seul
+  // pouvait se lire avant même le début du tour (course, ligne vide ; même
+  // piège que `turnDone` de `input.spec.ts`).
+  await expect.poll(async () => (await rows(page)).some((r) => r.text === "message tapé dans l'app")).toBe(true);
   await page.waitForFunction(() => (window as unknown as { __orch: Orch }).__orch.store.status === "Idle");
   const after = await rows(page);
   expect(after.filter((r) => r.text === "message tapé dans l'app")).toEqual([
