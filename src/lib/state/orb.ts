@@ -124,6 +124,16 @@ export function orbFit(w: number, h: number): number | null {
   return Math.floor(Math.min(d, ORB_FIT_MAX) / 2) * 2;
 }
 
+/**
+ * Dessin continu de l'orbe de la colonne (demande du 2026-12-01 : « l'orbe se
+ * fige au bout de quelques secondes ») : la grande orbe (`diameter` non nul)
+ * tourne en continu comme la vue de l'onglet « Orbe » ; la petite orbe du
+ * pied (56 px) ne dessine que quelques secondes après un événement.
+ */
+export function orbContinuous(diameter: number | null): boolean {
+  return diameter !== null;
+}
+
 /** Cible de Ctrl+C dans l'onglet « Orbe ». */
 export type OrbInterruptTarget =
   /** La conversation suivie est l'onglet courant : chemin ordinaire de Ctrl+C. */
