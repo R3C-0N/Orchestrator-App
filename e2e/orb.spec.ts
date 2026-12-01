@@ -237,6 +237,35 @@ test("grande orbe sans visite en direct : rendu 3D chargé après le démarrage,
   expect(t.requestedAt!).toBeGreaterThanOrEqual(t.startupAt!);
 });
 
+test("grande orbe : dessin continu discret, sans se figer ; silence pendant la frappe", async ({ page }) => {
+  // Demande du 2026-12-01 : « l'orbe a tendance à se figer au bout de quelques
+  // secondes, il faut repasser la souris dessus pour la relancer ».
+  await page.goto("/?mock=demo&rows=40");
+  const orb = page.getByTestId("orb-slot").getByTestId("mini-orb");
+  await expect(orb).toHaveAttribute("data-size", "large");
+  await expect(orb.getByTestId("mini-orb-gl")).toHaveAttribute("data-active", "true", { timeout: 15_000 });
+  const view = orb.locator(".orb");
+  const frames = async () => Number((await view.getAttribute("data-frames")) ?? "0");
+  // Bien après les 3,5 s d'un réveil : elle dessine toujours, mais pas à la cadence de l'écran.
+  await page.waitForTimeout(5000);
+  const a = await frames();
+  await page.waitForTimeout(3000);
+  const b = await frames();
+  expect(b - a).toBeGreaterThan(15);
+  expect(b - a).toBeLessThan(3 * 32);
+  // Frappe dans la saisie : plus aucune image tant qu'on tape.
+  const prompt = page.locator('[data-testid="prompt"] textarea[aria-label="Message"]');
+  await prompt.click();
+  await page.keyboard.type("a");
+  await page.waitForTimeout(1100);
+  const c = await frames();
+  for (let i = 0; i < 12; i++) {
+    await page.keyboard.type("b");
+    await page.waitForTimeout(150);
+  }
+  expect(await frames()).toBe(c);
+});
+
 test("motif des requêtes du rendu 3D : développement et build de production", () => {
   for (const u of [
     "http://localhost:1430/src/lib/graph3d/Orb.svelte",

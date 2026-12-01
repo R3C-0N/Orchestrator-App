@@ -7,6 +7,7 @@
   import { onMount } from "svelte";
   import type { GraphFeed, GraphNode } from "../graph/feed";
   import { DEFAULT_BLOOM, OrbView } from "./engine";
+  import type { IdlePace } from "./pace";
 
   let {
     feed = null,
@@ -17,6 +18,7 @@
     labels,
     interactive,
     continuous,
+    idle,
     zoom,
     onNodeClick,
     onerror,
@@ -32,6 +34,8 @@
     interactive?: boolean;
     /** Dessin continu (défaut du moteur : vrai en `full`) ; sinon quelques secondes après chaque événement. Lu au montage. */
     continuous?: boolean;
+    /** Dessin continu discret (cadence réduite, cède à la saisie) ; voir `OrbOptions.idle`. Lu au montage. */
+    idle?: IdlePace;
     /** Zoom à la molette quand `interactive`. Lu au montage. */
     zoom?: boolean;
     onNodeClick?: (node: GraphNode) => void;
@@ -45,7 +49,7 @@
   onMount(() => {
     let v: OrbView;
     try {
-      v = new OrbView(host, { size, bloom, labels, interactive, continuous, zoom, onNodeClick: (n) => onNodeClick?.(n) });
+      v = new OrbView(host, { size, bloom, labels, interactive, continuous, idle, zoom, onNodeClick: (n) => onNodeClick?.(n) });
     } catch (err) {
       console.warn("orbe : rendu 3D indisponible", err);
       onerror?.(err);

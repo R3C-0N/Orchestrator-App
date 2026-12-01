@@ -24,13 +24,15 @@
   visite en direct, pour montrer les nœuds rejoués (sans éclat) au lieu d'une
   grosse sphère vide ; rotation au glisser (sans zoom), libellés au survol à
   partir de `ORB_LABELS_MIN` ; dessin continu (`orbContinuous`), sans se
-  figer entre deux événements ; un clic simple (sans glisser) ouvre l'onglet
-  « Orbe ». Disque sombre propre à la sphère (canvas arrondi), halo CSS
+  figer entre deux événements, mais discret (`COLUMN_IDLE_PACE` : 24 i/s,
+  silence pendant la frappe et le défilement, rien sans le focus) ; un clic
+  simple (sans glisser) ouvre l'onglet « Orbe ». Disque sombre propre à la sphère (canvas arrondi), halo CSS
   autour : lisible sur fond clair comme sombre, sans rectangle.
 -->
 <script lang="ts">
   import type { GraphFeed } from "../../graph/feed";
   import type { RecordedFeed } from "../../graph/record";
+  import { COLUMN_IDLE_PACE } from "../../graph3d/pace";
   import { ORB_LABELS_MIN, orbContinuous } from "../../state/orb";
   import { afterStartup, loadOrb, loadedOrb, whenQuiet, type OrbModule } from "./lazy";
 
@@ -175,6 +177,7 @@
           {labels}
           interactive={large}
           continuous={orbContinuous(diameter)}
+          idle={large ? COLUMN_IDLE_PACE : undefined}
           zoom={false}
           label="Orbe des fichiers vus"
           onerror={() => (failed = true)}

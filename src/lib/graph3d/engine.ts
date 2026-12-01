@@ -21,6 +21,7 @@ import { editLevel, heatLevel, OrbState, type AgentState, type Rgb } from "./sta
 import { hashUnit } from "./random";
 import { arcControl, bezier } from "./curve";
 import * as S from "./shaders";
+import { idleDelay, type IdlePace } from "./pace";
 
 export interface OrbOptions {
   /** `mini` : petite orbe (48-64 px), sans libellés ni interaction. */
@@ -45,6 +46,13 @@ export interface OrbOptions {
    * de texte de la conversation). Vrai par défaut en `full`.
    */
   continuous?: boolean;
+  /**
+   * Dessin continu discret (avec `continuous`) : hors des réveils, au plus
+   * `fps` images par seconde, aucune pendant `yieldMs` après une frappe, une
+   * molette ou un défilement, ni quand la fenêtre n'a pas le focus ou en
+   * mouvement réduit. Sans cette option, le dessin continu suit l'écran.
+   */
+  idle?: IdlePace;
 }
 
 export interface OrbStats {
@@ -66,6 +74,9 @@ const LINK_SEGMENTS = 8;
 const REF_HEIGHT = 720;
 
 const TRAIL_SAMPLES = 120;
+
+/** Saisies qui suspendent le dessin continu discret (`OrbOptions.idle`). */
+const INPUT_EVENTS = ["keydown", "input", "wheel", "scroll"] as const;
 const MAX_SPARKS = 160;
 
 /** sRGB 0..1 → linéaire (approximation gamma 2,2, suffisante ici). */
@@ -89,7 +100,9 @@ interface Ribbon {
 
 export class OrbView {
   private readonly host: HTMLElement;
-  private readonly opts: Required<Omit<OrbOptions, "onNodeClick" | "reducedMotion">> & Pick<OrbOptions, "onNodeClick">;
+  private readonly opts: Required<Omit<OrbOptions, "onNodeClick" | "reducedMotion" | "idle">> & Pick<OrbOptions, "onNodeClick">;
+  /** Dessin continu discret (`OrbOptions.idle`), ou `null`. */
+  private readonly idle: IdlePace | null;
   /** Durée (ms) d'animation après un réveil (événement, interaction). */
   private readonly wakeMs: number;
   private readonly mini: boolean;
@@ -145,6 +158,12 @@ export class OrbView {
   private docVisible = true;
   private onScreen = true;
   private wakeUntil = 0;
+  /** Minuterie de la prochaine image du dessin continu discret. */
+  private idleTimer: ReturnType<typeof setTimeout> | 0 = 0;
+  /** Dernière frappe, molette ou défilement (dessin continu discret). */
+  private lastInput = -Infinity;
+  /** Images dessinées (crochet de test : `data-frames` de la vue, relu chaque seconde). */
+  private frames = 0;
   private reduced: boolean;
   private forcedReduced: boolean | undefined;
   private mq: MediaQueryList | null = null;
@@ -182,6 +201,7 @@ export class OrbView {
       continuous: options.continuous ?? !this.mini,
       onNodeClick: options.onNodeClick,
     };
+    this.idle = this.opts.continuous && options.idle ? options.idle : null;
     // Une visite : trajet (650 ms) puis lueur qui retombe (demi-vie 900 ms).
     this.wakeMs = this.opts.continuous ? 1200 : 3500;
     this.forcedReduced = options.reducedMotion;
@@ -394,6 +414,10 @@ export class OrbView {
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(host);
     this.mq?.addEventListener("change", this.onMotionPref);
+    if (this.idle) {
+      for (const t of INPUT_EVENTS) window.addEventListener(t, this.onInput, { capture: true, passive: true });
+      window.addEventListener("focus", this.onFocus);
+    }
     this.resize();
     this.schedule();
   }
@@ -458,8 +482,13 @@ export class OrbView {
     if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    if (this.idleTimer) clearTimeout(this.idleTimer);
     this.unsub?.();
     document.removeEventListener("visibilitychange", this.onVisibility);
+    if (this.idle) {
+      for (const t of INPUT_EVENTS) window.removeEventListener(t, this.onInput, { capture: true });
+      window.removeEventListener("focus", this.onFocus);
+    }
     this.mq?.removeEventListener("change", this.onMotionPref);
     this.io?.disconnect();
     this.ro?.disconnect();
@@ -514,6 +543,14 @@ export class OrbView {
     this.schedule();
   };
 
+  private onInput = (): void => {
+    this.lastInput = performance.now();
+  };
+
+  private onFocus = (): void => {
+    this.schedule();
+  };
+
   private onMotionPref = (): void => {
     this.reduced = this.forcedReduced ?? this.mq?.matches ?? false;
     this.state.setMoveMs(this.reduced ? 0 : 650);
@@ -524,6 +561,8 @@ export class OrbView {
     if (this.disposed) return;
     const run = this.docVisible && this.onScreen;
     if (run && !this.raf) {
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+      this.idleTimer = 0;
       this.lastFrame = performance.now();
       this.raf = requestAnimationFrame(this.frame);
     } else if (!run && this.raf) {
@@ -531,6 +570,36 @@ export class OrbView {
       this.raf = 0;
     }
   }
+
+  /**
+   * Prochaine image du dessin continu : à chaque image de l'écran, ou, en
+   * dessin discret, après l'attente de `idleDelay` (sans focus ou en
+   * mouvement réduit : plus rien jusqu'au prochain réveil ou au focus).
+   */
+  private scheduleContinuous(): void {
+    if (!this.idle) {
+      this.schedule();
+      return;
+    }
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = 0;
+    this.resumeIdle();
+  }
+
+  /**
+   * Image du dessin discret : due (l'horloge continue depuis la précédente,
+   * sans remettre `lastFrame`), ou attente recalculée à l'échéance (une
+   * frappe a pu survenir entre-temps).
+   */
+  private resumeIdle = (): void => {
+    this.idleTimer = 0;
+    if (!this.idle || this.disposed || this.paused || this.raf || !(this.docVisible && this.onScreen)) return;
+    const hasFocus = typeof document.hasFocus === "function" ? document.hasFocus() : true;
+    const d = idleDelay(performance.now(), this.lastFrame, this.lastInput, hasFocus, this.reduced, this.idle);
+    if (d === null) return;
+    if (d > 0) this.idleTimer = setTimeout(this.resumeIdle, d);
+    else this.raf = requestAnimationFrame(this.frame);
+  };
 
   private frame = (t: number): void => {
     this.raf = 0;
@@ -570,6 +639,7 @@ export class OrbView {
     this.updateAgents();
     this.updateHover();
     this.composer.render();
+    this.frames++;
     this.cpuAcc += performance.now() - c0;
     this.fpsFrames++;
     if (t - this.fpsStart >= 1000) {
@@ -583,13 +653,16 @@ export class OrbView {
       };
       this.fpsFrames = 0;
       this.cpuAcc = 0;
+      this.host.dataset.frames = String(this.frames);
       this.fpsStart = t;
     }
     // En pause, on ne continue que le temps d'une interaction.
     // Vue non continue (petite orbe) : de même, figée hors des réveils.
     // La disposition qui converge (flux rechargé, grand graphe rejoué) va
-    // jusqu'au repos, puis plus rien.
-    if ((!this.paused && (this.opts.continuous || settling)) || performance.now() < this.wakeUntil) this.schedule();
+    // jusqu'au repos, puis plus rien. Vue continue : rotation lente, à la
+    // cadence du dessin discret s'il est demandé (`idle`).
+    if ((!this.paused && settling) || performance.now() < this.wakeUntil) this.schedule();
+    else if (!this.paused && this.opts.continuous) this.scheduleContinuous();
   };
 
   private resize(): void {
