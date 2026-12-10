@@ -1446,7 +1446,12 @@ async fn watchdog_rollback_after_switch_is_not_merged_nor_pushed() {
             .any(|l| l.trim_start_matches(['*', '+', ' ']) == req.branch),
         "{unmerged}"
     );
-    // Rejetée par le watchdog : fautive, interface embarquée.
+    // Rejetée par le watchdog : fautive, interface embarquée. Le verdict
+    // tombe à l'échéance, le retour arrière suit : on l'attend.
+    let t0 = Instant::now();
+    while ui.active().hash.is_some() && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (short, _) = host.switched.lock().unwrap()[0].clone();
     assert!(ui.store().read_state().bad.contains(&short));
     assert_eq!(ui.active().hash, None);

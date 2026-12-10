@@ -2170,10 +2170,11 @@ impl Pipeline {
         if !ready {
             return Ok(Err(Fault::new(
                 S::Switching,
-                "la nouvelle interface n'a pas signalé « prêt » à temps : version précédente \
-                 rétablie, branche non fusionnée\nCause probable : une erreur au montage de \
-                 l'interface (exception dans un composant, import manquant) ; l'app attend \
-                 l'appel `ui_ready` après le montage.",
+                "la nouvelle interface n'a pas signalé « prêt » à temps : interface refusée, \
+                 retour à la version précédente, branche non fusionnée\nCause probable : une \
+                 erreur au montage de l'interface (exception dans un composant, import \
+                 manquant) ou un rattachement des sessions trop lent ; l'app attend l'appel \
+                 `ui_ready` après le montage et le rattachement.",
             )));
         }
 

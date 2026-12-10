@@ -588,15 +588,13 @@ fn watchdog_rearme_remplace_l_ancien_minuteur() {
     install(&host, &work, "def2345");
     host.switch_to("abc1234").unwrap();
     let (seen, cb) = recorder();
-    host.arm_watchdog_with(
-        Some("abc1234".into()),
-        Duration::from_millis(150),
-        cb.clone(),
-    );
+    // Premier délai de quelques secondes : la bascule a lieu avant son
+    // échéance même sur une machine chargée ; seule l'invalidation compte.
+    host.arm_watchdog_with(Some("abc1234".into()), Duration::from_secs(2), cb.clone());
     // Bascule avant l'échéance : le minuteur de abc1234 est périmé.
     host.switch_to("def2345").unwrap();
     host.arm_watchdog_with(Some("def2345".into()), Duration::from_secs(60), cb);
-    std::thread::sleep(Duration::from_millis(450));
+    std::thread::sleep(Duration::from_millis(2500));
     assert!(seen.lock().unwrap().is_empty());
     assert!(host.store().read_state().bad.is_empty());
     assert!(host.ready(Some("def2345")));
@@ -613,14 +611,15 @@ async fn page_vivante_prolonge_une_fois_et_pret_tardif_accepte() {
     host.switch_to("abc1234").unwrap();
     let (seen, cb) = recorder();
     let id = host
-        .arm_watchdog_with(Some("abc1234".into()), Duration::from_millis(150), cb)
+        .arm_watchdog_with(Some("abc1234".into()), Duration::from_secs(2), cb)
         .unwrap();
     assert!(host.page_alive_for(Duration::from_secs(60)));
     assert!(
         !host.page_alive_for(Duration::from_secs(60)),
         "une seule fois"
     );
-    std::thread::sleep(Duration::from_millis(450));
+    // Au-delà du délai de base : seule la prolongation tient.
+    std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(host.verdict(id), Verdict::Pending);
     assert!(seen.lock().unwrap().is_empty());
     assert!(host.ready(Some("abc1234")));
@@ -653,6 +652,22 @@ async fn page_vivante_sans_pret_echec_a_la_fin_de_la_prolongation() {
         .is_empty()));
     assert!(host.store().read_state().bad.contains("abc1234"));
     assert_eq!(host.active().hash, None);
+}
+
+/// Démarrage (`Mode::Startup`) : pas de prolongation, le délai d'origine
+/// tranche.
+#[test]
+fn page_vivante_au_demarrage_ne_prolonge_pas() {
+    let (_g, _root, work, host) = setup("watchdog-alive-startup");
+    install(&host, &work, "abc1234");
+    host.switch_to("abc1234").unwrap();
+    let (seen, cb) = recorder();
+    host.arm_startup_watchdog_with(Some("abc1234".into()), Duration::from_millis(300), cb);
+    assert!(!host.page_alive_for(Duration::from_secs(60)));
+    assert!(wait_until(Duration::from_secs(10), || !seen
+        .lock()
+        .unwrap()
+        .is_empty()));
 }
 
 /// Sans page vivante : rien à prolonger (rien d'attendu).

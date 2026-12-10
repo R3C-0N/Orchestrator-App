@@ -409,8 +409,9 @@ impl UiHost {
     }
 
     /// Page vivante (premier `attach_sessions` de la page) : si un « prêt »
-    /// est attendu et que l'armement n'a pas encore été prolongé, le délai
-    /// repart pour [`READY_ATTACH_TIMEOUT`]. Renvoie vrai si prolongé.
+    /// est attendu après une bascule (pas au démarrage) et que l'armement
+    /// n'a pas encore été prolongé, le délai repart pour
+    /// [`READY_ATTACH_TIMEOUT`]. Renvoie vrai si prolongé.
     pub fn page_alive(&self) -> bool {
         self.page_alive_for(READY_ATTACH_TIMEOUT)
     }
@@ -588,5 +589,49 @@ impl UiHost {
             .filter_map(|h| h.as_deref())
             .collect();
         self.inner.store.cleanup_at(&keep, KEEP_RECENT, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fenêtre de l'incident du 2026-12-10 : échéance passée (`expire`),
+    /// retour arrière pas encore fait (version active inchangée, plus rien
+    /// d'attendu). `wait_verdict`, appelée par `AppHost::wait_ready`, doit
+    /// rendre faux ; l'ancienne règle (« actif et plus attendu ») lisait
+    /// « prêt ».
+    #[tokio::test]
+    async fn verdict_lu_entre_echeance_et_retour_arriere() {
+        let dir = std::env::temp_dir().join(format!(
+            "orch-ui-fenetre-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("index.html"), "<html>abc1234</html>").unwrap();
+        let host = UiHost::new(dir.join("ui"));
+        host.install("abc1234", &work).unwrap();
+        host.switch_to("abc1234").unwrap();
+        // Minuteur lointain : l'échéance est jouée à la main, sans `fail`.
+        let id = host
+            .arm_watchdog_with(
+                Some("abc1234".into()),
+                Duration::from_secs(3600),
+                Arc::new(|_: &ActiveUi| {}),
+            )
+            .unwrap();
+        assert!(host.inner.watchdog.expire(id).is_some());
+        // État de la fenêtre : actif inchangé, plus rien d'attendu.
+        assert_eq!(host.active().hash.as_deref(), Some("abc1234"));
+        assert_eq!(host.watchdog_expected(), None);
+        let t0 = std::time::Instant::now();
+        assert!(!host.wait_verdict(id, Duration::from_secs(10)).await);
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

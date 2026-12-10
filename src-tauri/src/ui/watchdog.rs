@@ -83,13 +83,17 @@ impl Watchdog {
     /// Prolonge l'armement en cours, une seule fois : le minuteur en cours
     /// est périmé, le nouveau jeton (à passer à [`Watchdog::expire`]) est
     /// renvoyé, l'armement attendu ne change pas. `None` : rien d'attendu,
-    /// ou déjà prolongé.
+    /// déjà prolongé, ou armement de démarrage (son délai de 15 s couvre
+    /// déjà le rattachement ; il reste tel quel).
     pub fn extend(&self) -> Option<(u64, String, Mode)> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.extended {
             return None;
         }
         let (hash, mode) = s.expected.clone()?;
+        if mode != Mode::Switch {
+            return None;
+        }
         s.extended = true;
         s.generation += 1;
         Some((s.generation, hash, mode))
@@ -218,5 +222,14 @@ mod tests {
         assert!(w.extend().is_none());
         w.disarm();
         assert!(w.extend().is_none());
+    }
+
+    /// Démarrage : le délai de 15 s n'est pas prolongé.
+    #[test]
+    fn pas_de_prolongation_au_demarrage() {
+        let w = Watchdog::new();
+        let id = w.arm("abc1234", Mode::Startup);
+        assert!(w.extend().is_none());
+        assert!(w.expire(id).is_some(), "le minuteur d'origine fait foi");
     }
 }
