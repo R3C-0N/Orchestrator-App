@@ -28,6 +28,7 @@ import type { UserOrigin } from "../core/bindings/UserOrigin";
 import { FormsStore } from "./forms.svelte";
 import { IMPROVE_TURN_END, IMPROVE_UNMERGED, improvePromptLine, isImproveNotice } from "./improve";
 import { forgetRemote, migrateRemote, rememberRemote, remoteEntry, type BridgeView } from "./remoteControl";
+import { emptyUsage, type UsageView } from "./usage";
 
 /** `at` : horodatage `t` de l'événement source (ms epoch), pour le rendu (heure, durée). */
 export type UserRow = { kind: "user"; id: string; text: string; origin: UserOrigin; at: number };
@@ -204,6 +205,8 @@ export class SessionStore {
   remoteAvailable: boolean | null = $state(null);
   /** J18 : état du pont (`bridge`), `null` tant qu'il n'a jamais été activé. */
   bridge: BridgeView | null = $state(null);
+  /** Jauges d'usage de la barre d'état (limite du forfait, contexte, coût). */
+  usage: UsageView = $state(emptyUsage());
   /**
    * J18 : nom donné à l'activation (« <projet> · <titre> »), gardé avec le
    * `bridge_session_id` pour la reconnexion (`remoteControl.ts`).
@@ -679,6 +682,12 @@ export class SessionStore {
       case "turn_result":
         // Un bloc resté ouvert (tour interrompu) est figé tel quel.
         this.#closeLive();
+        this.usage = {
+          ...this.usage,
+          contextUsed: ev.context_used ?? this.usage.contextUsed,
+          contextWindow: ev.context_window ?? this.usage.contextWindow,
+          costUsd: ev.cost_usd > 0 ? ev.cost_usd : this.usage.costUsd,
+        };
         this.#append({
           kind: "turn",
           id: this.#id("r", ev.seq),
@@ -771,6 +780,11 @@ export class SessionStore {
         this.forms.apply(ev, ev.t);
         break;
       case "rate_limit":
+        this.usage = {
+          ...this.usage,
+          limit: { kind: ev.limit_kind, status: ev.status, utilization: ev.utilization, resetsAt: ev.resets_at },
+        };
+        break;
       case "stderr":
         break;
       case "exited":

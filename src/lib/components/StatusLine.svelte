@@ -18,10 +18,12 @@
   // « lien » qui rouvre la bulle (`RemoteAccess`) tant que le pont est actif.
   // Grisé (raison en infobulle) si le CLI ne le propose pas, si la session
   // est arrêtée, ou dans l'onglet d'amélioration.
+  // Usage : jauges du forfait, du contexte et du coût (`UsageMeter`).
   import type { SessionStore } from "../state/session.svelte";
   import { isExposed } from "../state/remoteControl";
   import type { CoreUpdateView, RestartAction } from "../state/restart";
   import RestartControl from "./RestartControl.svelte";
+  import UsageMeter from "./UsageMeter.svelte";
 
   let {
     store,
@@ -72,6 +74,7 @@
     <span class="dim">? for shortcuts</span>
   {/if}
   <span class="right">
+    <UsageMeter usage={store.usage} />
     <span class="remote">
       {#if exposed}
         <button
