@@ -14,7 +14,7 @@ use orchestrator_lib::api::types::UiSource;
 use orchestrator_lib::ui::store::{
     clean_path, valid_hash, InstallStage, Pointer, MANIFEST_FILE, STALE_AFTER,
 };
-use orchestrator_lib::ui::{ActiveUi, UiHost, KEEP_RECENT};
+use orchestrator_lib::ui::{ActiveUi, UiHost, Verdict, KEEP_RECENT};
 use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
 use tauri::{Assets, Wry};
 
@@ -600,6 +600,66 @@ fn watchdog_rearme_remplace_l_ancien_minuteur() {
     assert!(seen.lock().unwrap().is_empty());
     assert!(host.store().read_state().bad.is_empty());
     assert!(host.ready(Some("def2345")));
+}
+
+/// Page vivante (premier `attach_sessions`) : le délai repart une fois
+/// pour le rattachement ; un « prêt » arrivé après le délai de base est
+/// accepté (incident du 2026-12-10 : 6 sessions à rattacher, « prêt »
+/// attendu 5 s seulement).
+#[tokio::test]
+async fn page_vivante_prolonge_une_fois_et_pret_tardif_accepte() {
+    let (_g, _root, work, host) = setup("watchdog-alive");
+    install(&host, &work, "abc1234");
+    host.switch_to("abc1234").unwrap();
+    let (seen, cb) = recorder();
+    let id = host
+        .arm_watchdog_with(Some("abc1234".into()), Duration::from_millis(150), cb)
+        .unwrap();
+    assert!(host.page_alive_for(Duration::from_secs(60)));
+    assert!(
+        !host.page_alive_for(Duration::from_secs(60)),
+        "une seule fois"
+    );
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(host.verdict(id), Verdict::Pending);
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(host.ready(Some("abc1234")));
+    assert!(host.wait_verdict(id, Duration::from_secs(1)).await);
+    assert!(host.store().read_state().bad.is_empty());
+}
+
+/// Page vivante mais jamais prête : échec à la fin de la prolongation,
+/// version fautive ; la bascule lit l'échec.
+#[tokio::test]
+async fn page_vivante_sans_pret_echec_a_la_fin_de_la_prolongation() {
+    let (_g, _root, work, host) = setup("watchdog-alive-ko");
+    install(&host, &work, "abc1234");
+    host.switch_to("abc1234").unwrap();
+    let (seen, cb) = recorder();
+    let id = host
+        .arm_watchdog_with(Some("abc1234".into()), Duration::from_millis(100), cb)
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    assert!(host.page_alive_for(Duration::from_millis(400)));
+    assert!(!host.wait_verdict(id, Duration::from_secs(10)).await);
+    assert!(
+        t0.elapsed() >= Duration::from_millis(350),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert!(wait_until(Duration::from_secs(5), || !seen
+        .lock()
+        .unwrap()
+        .is_empty()));
+    assert!(host.store().read_state().bad.contains("abc1234"));
+    assert_eq!(host.active().hash, None);
+}
+
+/// Sans page vivante : rien à prolonger (rien d'attendu).
+#[test]
+fn page_vivante_sans_attente_ne_fait_rien() {
+    let (_g, _root, _work, host) = setup("watchdog-alive-none");
+    assert!(!host.page_alive());
 }
 
 // --- Retour arrière --------------------------------------------------------

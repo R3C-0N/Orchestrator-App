@@ -26,7 +26,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
@@ -708,25 +708,23 @@ pub struct AppHost<R: Runtime> {
 pub const IMPROVE_STOP_WAIT: Duration = super::commands::IMPROVE_STOP_WAIT;
 
 impl<R: Runtime> AppHost<R> {
-    /// Attend le signal « prêt » de `hash` après `activate` : vrai s'il est
-    /// arrivé, faux si le watchdog est revenu en arrière (ou au-delà du
-    /// délai, marge comprise).
-    async fn wait_ready(&self, hash: &str) -> bool {
+    /// Attend l'issue de l'armement `arm_id` posé par `activate` : vrai
+    /// seulement si le « prêt » de la nouvelle interface est arrivé. Ne
+    /// déduit jamais « prêt » de l'absence d'attente (incident du
+    /// 2026-12-10 : entre l'échéance et le retour arrière, plus rien n'était
+    /// attendu alors que `hash` était encore actif → `ready=true`, fusion et
+    /// envoi d'une version rejetée). Garde-fou : délai de base, prolongation
+    /// de la page vivante, marge.
+    async fn wait_ready(&self, arm_id: Option<u64>) -> bool {
+        let Some(id) = arm_id else {
+            return false;
+        };
         let ui = self.app.state::<UiHost>();
-        let deadline = Instant::now() + READY_TIMEOUT + Duration::from_secs(2);
-        loop {
-            let active = ui.active();
-            if active.hash.as_deref() != Some(hash) {
-                return false;
-            }
-            if ui.watchdog_expected().as_deref() != Some(hash) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        ui.wait_verdict(
+            id,
+            READY_TIMEOUT + crate::ui::READY_ATTACH_TIMEOUT + Duration::from_secs(5),
+        )
+        .await
     }
 
     /// Clé de la conversation du cycle en cours : celle posée par
@@ -906,8 +904,8 @@ impl<R: Runtime> PipelineHost for AppHost<R> {
                 crate::build_info::BUILD_COMMIT,
                 next.as_deref(),
             )?;
-            ui.activate(&self.app, hash)?;
-            let ready = self.wait_ready(hash).await;
+            let arm_id = ui.activate(&self.app, hash)?;
+            let ready = self.wait_ready(arm_id).await;
             let removed = ui.cleanup();
             tracing::info!(hash, ready, removed, "bascule d'interface");
             Ok(ready)

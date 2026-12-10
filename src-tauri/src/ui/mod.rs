@@ -17,6 +17,13 @@
 //! exécution seulement ; deuxième échec consécutif → version fautive et
 //! retour à la précédente. Un « prêt » remet le compteur à zéro.
 //!
+//! Page vivante (correctif du 2026-12-10) : le premier `attach_sessions`
+//! de la page rechargée prouve que son code tourne ([`UiHost::page_alive`]) ;
+//! le délai restant passe alors à [`READY_ATTACH_TIMEOUT`], le temps de
+//! rattacher et rejouer les sessions de l'hôte (une seule fois par
+//! armement). L'issue d'une bascule se lit par [`UiHost::verdict`], jamais
+//! en déduisant « prêt » de l'absence d'attente.
+//!
 //! Branchement dans `lib.rs` (étape 5) : `ui.install_assets(&mut context)`
 //! avant `build`, puis `app.manage(ui)`. Le cycle d'amélioration tient
 //! `ui.build_lock(hash)` pendant le `vite build` vers `<root>\<hash>.tmp`.
@@ -34,10 +41,16 @@ use tauri::{AppHandle, Assets, Manager, Runtime};
 
 use crate::api::types::{CoreError, UiSource};
 use store::{BuildLock, Store, Version};
+pub use watchdog::Verdict;
 use watchdog::{Mode, Watchdog};
 
 /// Délai du signal « prêt » après une bascule.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Délai du signal « prêt » une fois la page vivante (premier
+/// `attach_sessions`) : rattachement et rejeu des sessions de l'hôte. Même
+/// valeur que la grâce des sessions détachées (fermées après 60 s sans
+/// rattachement) : au-delà, la page a de toute façon échoué.
+pub const READY_ATTACH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Délai du signal « prêt » au démarrage de l'app (WebView2 à froid).
 pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Échecs consécutifs au démarrage avant de marquer une version fautive.
@@ -74,6 +87,9 @@ pub(crate) struct Inner {
     /// Version servie ; `None` : interface embarquée (en bloc).
     serving: RwLock<Option<Arc<Version>>>,
     watchdog: Watchdog,
+    /// Rappel et délai de base du dernier armement, pour une prolongation
+    /// ([`UiHost::page_alive`]).
+    fallback: Mutex<Option<(OnFallback, Duration)>>,
     /// Sérialise installation, bascule et nettoyage.
     op: Mutex<()>,
 }
@@ -194,20 +210,36 @@ impl Inner {
 /// Arme le watchdog pour `hash` : à l'échéance sans « prêt », `fail`, puis
 /// réarmement (même contexte) pour la nouvelle version disque, puis
 /// `on_fallback`. Chaîne finie : on ne fait que reculer, jusqu'à
-/// l'embarquée, qui n'arme rien.
+/// l'embarquée, qui n'arme rien. Renvoie le numéro de l'armement
+/// ([`UiHost::verdict`]), `None` pour l'embarquée.
 fn arm(
     inner: Arc<Inner>,
     hash: Option<String>,
     timeout: Duration,
     mode: Mode,
     on_fallback: OnFallback,
-) {
+) -> Option<u64> {
     let Some(hash) = hash else {
         inner.watchdog.disarm();
-        return;
+        return None;
     };
+    *inner.fallback.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((on_fallback.clone(), timeout));
     let token = inner.watchdog.arm(&hash, mode);
-    watchdog::after(timeout, move || {
+    schedule(inner, token, timeout, timeout, on_fallback);
+    Some(token)
+}
+
+/// Minuteur `token` : échéance dans `after` ; la chaîne de retour arrière
+/// réarme avec `timeout` (délai de base).
+fn schedule(
+    inner: Arc<Inner>,
+    token: u64,
+    after: Duration,
+    timeout: Duration,
+    on_fallback: OnFallback,
+) {
+    watchdog::after(after, move || {
         let Some((expected, mode)) = inner.watchdog.expire(token) else {
             return;
         };
@@ -235,14 +267,14 @@ pub(crate) fn arm_with_reload<R: Runtime>(
     hash: Option<String>,
     timeout: Duration,
     mode: Mode,
-) {
+) -> Option<u64> {
     arm(
         inner,
         hash,
         timeout,
         mode,
         Arc::new(move |_ui: &ActiveUi| reload_all(&app)),
-    );
+    )
 }
 
 /// État de l'hébergement, géré par Tauri (`app.manage`).
@@ -260,6 +292,7 @@ impl UiHost {
                 active: Mutex::new(ActiveUi::embedded()),
                 serving: RwLock::new(None),
                 watchdog: Watchdog::new(),
+                fallback: Mutex::new(None),
                 op: Mutex::new(()),
             }),
         }
@@ -346,8 +379,8 @@ impl UiHost {
         app: &AppHandle<R>,
         hash: Option<String>,
         timeout: Duration,
-    ) {
-        arm_with_reload(self.inner.clone(), app.clone(), hash, timeout, Mode::Switch);
+    ) -> Option<u64> {
+        arm_with_reload(self.inner.clone(), app.clone(), hash, timeout, Mode::Switch)
     }
 
     /// Arme le watchdog de démarrage pour l'interface servie
@@ -371,8 +404,58 @@ impl UiHost {
         hash: Option<String>,
         timeout: Duration,
         on_fallback: OnFallback,
-    ) {
-        arm(self.inner.clone(), hash, timeout, Mode::Switch, on_fallback);
+    ) -> Option<u64> {
+        arm(self.inner.clone(), hash, timeout, Mode::Switch, on_fallback)
+    }
+
+    /// Page vivante (premier `attach_sessions` de la page) : si un « prêt »
+    /// est attendu et que l'armement n'a pas encore été prolongé, le délai
+    /// repart pour [`READY_ATTACH_TIMEOUT`]. Renvoie vrai si prolongé.
+    pub fn page_alive(&self) -> bool {
+        self.page_alive_for(READY_ATTACH_TIMEOUT)
+    }
+
+    /// [`UiHost::page_alive`] avec un délai choisi (tests).
+    pub fn page_alive_for(&self, extra: Duration) -> bool {
+        let Some((base, cb)) = self
+            .inner
+            .fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|(cb, t)| (t, cb))
+        else {
+            return false;
+        };
+        let Some((token, hash, _mode)) = self.inner.watchdog.extend() else {
+            return false;
+        };
+        tracing::info!(
+            "interface {hash} : page vivante, « prêt » attendu sous {} s",
+            extra.as_secs()
+        );
+        schedule(self.inner.clone(), token, extra, base, cb);
+        true
+    }
+
+    /// Issue de l'armement `arm_id` (renvoyé par l'armement).
+    pub fn verdict(&self, arm_id: u64) -> Verdict {
+        self.inner.watchdog.verdict(arm_id)
+    }
+
+    /// Attend l'issue de l'armement `arm_id` : vrai seulement sur un
+    /// « prêt » reçu ; faux sur échéance, remplacement, ou au-delà de
+    /// `limit` (garde-fou : le minuteur tranche normalement avant).
+    pub async fn wait_verdict(&self, arm_id: u64, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            match self.verdict(arm_id) {
+                Verdict::Ready => return true,
+                Verdict::Failed => return false,
+                Verdict::Pending if std::time::Instant::now() >= deadline => return false,
+                Verdict::Pending => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
     }
 
     /// [`UiHost::arm_startup_watchdog`] sans Tauri.
@@ -381,14 +464,14 @@ impl UiHost {
         hash: Option<String>,
         timeout: Duration,
         on_fallback: OnFallback,
-    ) {
+    ) -> Option<u64> {
         arm(
             self.inner.clone(),
             hash,
             timeout,
             Mode::Startup,
             on_fallback,
-        );
+        )
     }
 
     /// Signal « prêt » de l'interface (`ui_ready`) : désarme le watchdog si
@@ -466,12 +549,17 @@ impl UiHost {
     }
 
     /// Active la version `hash` (pointeur `active.json`) et recharge la
-    /// fenêtre, watchdog armé.
-    pub fn activate<R: Runtime>(&self, app: &AppHandle<R>, hash: &str) -> Result<(), CoreError> {
+    /// fenêtre, watchdog armé. Renvoie le numéro de l'armement
+    /// ([`UiHost::wait_verdict`]).
+    pub fn activate<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        hash: &str,
+    ) -> Result<Option<u64>, CoreError> {
         let ui = self.switch_to(hash)?;
-        self.arm_watchdog(app, ui.hash, READY_TIMEOUT);
+        let id = self.arm_watchdog(app, ui.hash, READY_TIMEOUT);
         reload_all(app);
-        Ok(())
+        Ok(id)
     }
 
     /// Revient à la version précédente (ou à l'embarquée) et recharge.

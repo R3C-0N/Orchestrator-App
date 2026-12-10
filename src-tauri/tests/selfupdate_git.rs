@@ -25,6 +25,7 @@ use orchestrator_lib::selfupdate::{
     BoxFut, ImproveOutcome, ImproveRequest, Pipeline, PipelineHost, RepoConfig, StatusSink,
     TurnEnd, MAX_AUTO_ATTEMPTS,
 };
+use orchestrator_lib::ui::{ActiveUi, UiHost};
 
 // --- Outils de test -----------------------------------------------------------
 
@@ -201,6 +202,9 @@ struct FakeHost {
     /// La session se termine en erreur (après ses actions).
     fail: bool,
     switch_ok: bool,
+    /// Bascule réelle par cet hébergement d'interface (watchdog compris) ;
+    /// la page ne répond jamais : le watchdog tranche (`switch_ok` ignoré).
+    ui: Option<Arc<UiHost>>,
     /// Action pendant la bascule (reçoit le dossier du build).
     on_switch: Hook,
     switched: Mutex<Vec<(String, PathBuf)>>,
@@ -272,6 +276,19 @@ impl PipelineHost for FakeHost {
                 .push((hash.to_string(), dir.to_path_buf()));
             if let Some(f) = &self.on_switch {
                 f(dir);
+            }
+            if let Some(ui) = &self.ui {
+                ui.install(hash, dir)?;
+                ui.switch_to(hash)?;
+                let id = ui.arm_watchdog_with(
+                    Some(hash.to_string()),
+                    Duration::from_millis(150),
+                    Arc::new(|_: &ActiveUi| {}),
+                );
+                return Ok(match id {
+                    Some(id) => ui.wait_verdict(id, Duration::from_secs(10)).await,
+                    None => false,
+                });
             }
             Ok(self.switch_ok)
         })
@@ -1384,6 +1401,64 @@ async fn failed_switch_leaves_main_and_branch_unmerged() {
     assert_eq!(p.cleanup_merged().await, 0);
     assert!(p.worktree_path(&req.branch).join("src/app.txt").is_file());
     assert!(cfg.dir.join("node_modules/marker.txt").is_file());
+}
+
+/// Incident du 2026-12-10 (`fcd21c5`) : la nouvelle interface ne signale
+/// pas « prêt », le watchdog revient en arrière. La bascule doit rendre
+/// faux (verdict du watchdog, pas l'absence d'attente) : cycle en échec,
+/// `main` inchangé, branche non fusionnée, rien d'envoyé, version fautive.
+#[tokio::test]
+async fn watchdog_rollback_after_switch_is_not_merged_nor_pushed() {
+    let root = TempRoot::new("switch-watchdog");
+    let (cfg, c1, _) = ready_clone(&root).await;
+    let ui = Arc::new(UiHost::new(root.join("ui-host")));
+    let host = Arc::new(FakeHost {
+        commits: vec![commit_src(
+            vec![("src/app.txt", "jauges\n")],
+            "jauges sans « prêt »",
+        )],
+        ui: Some(ui.clone()),
+        ..Default::default()
+    });
+    let p = pipeline(
+        &root,
+        cfg.clone(),
+        host.clone(),
+        Arc::new(FakeToolchain::new()),
+    );
+    let req = p.request("interface sans prêt").unwrap();
+    let (sink, log) = collector();
+    match p.run(req.clone(), sink).await.unwrap() {
+        ImproveOutcome::Failed {
+            step: ImproveStep::Switching,
+            ..
+        } => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(main_of(&cfg), c1, "main inchangé");
+    let steps = steps(&log);
+    assert!(!steps.contains(&ImproveStep::Merged), "{steps:?}");
+    assert_eq!(steps.last(), Some(&ImproveStep::Failed));
+    let unmerged = sh(&cfg.dir, &["branch", "--no-merged", "main"]);
+    assert!(
+        unmerged
+            .lines()
+            .any(|l| l.trim_start_matches(['*', '+', ' ']) == req.branch),
+        "{unmerged}"
+    );
+    // Rejetée par le watchdog : fautive, interface embarquée.
+    let (short, _) = host.switched.lock().unwrap()[0].clone();
+    assert!(ui.store().read_state().bad.contains(&short));
+    assert_eq!(ui.active().hash, None);
+    // Message de l'onglet : la raison dit « prêt ».
+    let detail = log
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|s| s.detail.clone())
+        .unwrap_or_default();
+    assert!(detail.contains("prêt"), "{detail}");
 }
 
 /// Avance `main` du clone d'un commit (changement concurrent simulé).

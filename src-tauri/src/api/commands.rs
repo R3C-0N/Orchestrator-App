@@ -1909,8 +1909,12 @@ pub async fn stop_session(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn attach_sessions(
     state: State<'_, AppState>,
+    ui: State<'_, crate::ui::UiHost>,
     events: Channel<Vec<CoreEvent>>,
 ) -> Result<Vec<SessionResync>, CoreError> {
+    // La page tourne (premier appel de son montage) : le « prêt » attendu
+    // a le temps du rattachement et du rejeu (`READY_ATTACH_TIMEOUT`).
+    ui.page_alive();
     state.ready().await;
     let page = channel_sink(events, state.page_gen.clone(), state.reaper());
     // J17 : sessions principales de l'hôte d'abord (onglets), puis celles
