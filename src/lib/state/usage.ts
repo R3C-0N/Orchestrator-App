@@ -2,10 +2,24 @@
 // fenêtre de contexte et coût (`turn_result`). Mis à jour à chaque
 // événement ; rien n'est inventé : une jauge sans donnée n'est pas affichée.
 
+/** Un `rate_limit` reçu. */
+export interface LimitView {
+  kind: string | null;
+  status: string;
+  utilization: number | null;
+  resetsAt: number | null;
+}
+
 /** Ce que la barre d'état montre de l'usage d'une session. */
 export interface UsageView {
   /** Dernier `rate_limit` : fenêtre la plus contraignante selon le CLI. */
-  limit: { kind: string | null; status: string; utilization: number | null; resetsAt: number | null } | null;
+  limit: LimitView | null;
+  /**
+   * Dernier `rate_limit` d'une fenêtre hebdomadaire (`seven_day*`), gardé
+   * quand le CLI repasse à la fenêtre de 5 h : le cœur ne transmet que la
+   * fenêtre la plus contraignante. Absent tant qu'aucune n'a été reçue.
+   */
+  weekly?: LimitView;
   /** Contexte du dernier tour (tokens), `null` si inconnu. */
   contextUsed: number | null;
   contextWindow: number | null;
@@ -15,6 +29,11 @@ export interface UsageView {
 
 export function emptyUsage(): UsageView {
   return { limit: null, contextUsed: null, contextWindow: null, costUsd: null };
+}
+
+/** Fenêtre hebdomadaire (`seven_day`, `seven_day_opus`…) ? */
+export function isWeekly(kind: string | null): boolean {
+  return kind?.startsWith("seven_day") ?? false;
 }
 
 /** Libellé court de la fenêtre de limite (`five_hour` → « 5h »). */

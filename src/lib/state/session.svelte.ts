@@ -28,7 +28,7 @@ import type { UserOrigin } from "../core/bindings/UserOrigin";
 import { FormsStore } from "./forms.svelte";
 import { IMPROVE_TURN_END, IMPROVE_UNMERGED, improvePromptLine, isImproveNotice } from "./improve";
 import { forgetRemote, migrateRemote, rememberRemote, remoteEntry, type BridgeView } from "./remoteControl";
-import { emptyUsage, type UsageView } from "./usage";
+import { emptyUsage, isWeekly, type UsageView } from "./usage";
 
 /** `at` : horodatage `t` de l'événement source (ms epoch), pour le rendu (heure, durée). */
 export type UserRow = { kind: "user"; id: string; text: string; origin: UserOrigin; at: number };
@@ -779,12 +779,11 @@ export class SessionStore {
       case "form_call":
         this.forms.apply(ev, ev.t);
         break;
-      case "rate_limit":
-        this.usage = {
-          ...this.usage,
-          limit: { kind: ev.limit_kind, status: ev.status, utilization: ev.utilization, resetsAt: ev.resets_at },
-        };
+      case "rate_limit": {
+        const limit = { kind: ev.limit_kind, status: ev.status, utilization: ev.utilization, resetsAt: ev.resets_at };
+        this.usage = { ...this.usage, limit, ...(isWeekly(limit.kind) ? { weekly: limit } : {}) };
         break;
+      }
       case "stderr":
         break;
       case "exited":
